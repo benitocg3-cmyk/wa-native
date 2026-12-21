@@ -254,6 +254,8 @@ pub struct MediaUi{
     direct:bool,
     desired:BTreeMap<String,Transport>,
     consent:Option<String>,
+    auto_listen:bool,
+    declined:BTreeSet<String>,
     closing:bool,
     restore:Option<State>,
     blocked:BTreeMap<String,BTreeSet<String>>,
@@ -395,6 +397,7 @@ impl MediaUi{
         else if queue.len()<128{queue.push(event);}
     }
     pub fn leave(&mut self,room:&str){
+        self.declined.remove(room);
         self.peers.remove(room);self.known.remove(room);
         self.invitations.remove(room);self.desired.remove(room);self.blocked.remove(room);
         if self.consent.as_deref()==Some(room){self.consent=None;self.restore=None;}
@@ -406,6 +409,7 @@ impl MediaUi{
         self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
     }
     fn stop_report(&mut self,session:&live::Session){
+        if let Some(room)=self.active.clone().or_else(||self.consent.clone()){self.declined.insert(room);}
         if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
         self.reported=State::default();self.consent=None;self.begin_close(false);
     }
@@ -449,10 +453,16 @@ impl MediaUi{
         let done=self.worker.as_ref().is_some_and(|w|w.done.load(Ordering::Acquire));
         if done{
             if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
-            if !self.closing{self.consent=None;self.restore=None;}
+            if !self.closing{if let Some(room)=self.active.clone(){self.declined.insert(room);}self.consent=None;self.restore=None;}
             self.reported=State::default();self.finish_stop();
         }
-        if self.worker.is_none(){if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}}
+        if self.worker.is_none(){
+            if self.consent.is_none()&&self.auto_listen{
+                let options:Vec<_>=self.desired.keys().filter(|r|!self.declined.contains(*r)&&self.available(r).is_some()).cloned().collect();
+                if options.len()==1{self.consent=Some(options[0].clone());self.restore=None;}
+            }
+            if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}
+        }
         if self.reported!=self.state&&!self.closing{
             if let Some(room)=self.active.clone(){
                 if session.command(live::Command::MediaState{room,mic:self.state.mic,camera:self.state.camera,screen:self.state.screen}).is_ok(){self.reported=self.state;}
@@ -464,16 +474,16 @@ impl MediaUi{
             if self.worker.is_none(){
                 let options:Vec<_>=self.desired.keys().filter(|room|self.available(room).is_some()).cloned().collect();
                 if self.consent.is_some(){
-                    ui.spinner();if ui.button("Annuler").clicked(){self.consent=None;self.restore=None;}
+                    ui.spinner();if ui.button("Annuler").clicked(){if let Some(room)=self.consent.take(){self.declined.insert(room);}self.restore=None;}
                 }else if options.len()==1{
                     if crate::icons::button(ui,crate::icons::Icon::Listen,"Écouter",false,true,"Rejoindre la conversation, micro et caméra coupés"){
-                        let room=options[0].clone();self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
+                        let room=options[0].clone();self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
                     }
                 }else if !options.is_empty(){
                     ui.menu_button("Écouter",|ui|{
                         for room in options{
                             if ui.button(room.chars().take(80).collect::<String>()).clicked(){
-                                self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
+                                self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
                             }
                         }
                     });
@@ -511,10 +521,13 @@ impl MediaUi{
             }
         });
     }
+    pub fn active_room(&self)->Option<&str>{if self.ready&&!self.closing{self.active.as_deref()}else{None}}
     pub fn control_notice(&self,ui:&mut egui::Ui){
         if !self.status.is_empty()&&(self.worker.is_some()||self.consent.is_some()){ui.small(&self.status);}
     }
     pub fn settings(&mut self,ui:&mut egui::Ui){
+        if ui.checkbox(&mut self.auto_listen,"Écouter automatiquement les conversations").changed()&&self.auto_listen{self.declined.clear();}
+        ui.small("Pour cette session : écoute seulement, micro et caméra restent coupés lors d’un nouvel appel.");
         if !self.status.is_empty(){ui.small(&self.status);}
         if !self.ready||self.closing{ui.weak("Périphériques disponibles après activation d’une conversation.");return;}
         let mut input=None;let mut output=None;

@@ -27,6 +27,7 @@ mod zone_features;
 mod desktop;
 mod avatar_ui;
 mod icons;
+mod meeting;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -57,6 +58,7 @@ struct Walk{request:Option<u64>,following:bool,cells:std::collections::VecDeque<
 struct NativeApp {
     shell:desktop::Shell,
     avatar_picker:avatar_ui::Picker,
+    meetings:meeting::Meetings,
     features:desktop::Features,
     world: World,
     script:script::Host,
@@ -123,7 +125,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),features:desktop::Features::default(),
+            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
@@ -336,7 +338,7 @@ impl NativeApp {
     }
     fn disconnect(&mut self) {
         self.session = None;
-        self.shell.leave();self.matrix.visible=false;
+        self.shell.leave();self.matrix.visible=false;self.meetings=meeting::Meetings::default();
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
         self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();self.files.clear();
         self.joined = false;
@@ -442,8 +444,10 @@ impl NativeApp {
                     Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
                     Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
                     Ok(live::Update::MatrixAreaGranted(id))=>{if self.features.chat&&self.features.matrix{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=false;self.shell.people=false;}}}},
-                    Ok(live::Update::SpaceOpened(name,id))=>self.social.open(name,id),
-                    Ok(live::Update::SpaceClosed(name))=>{self.social.close(&name);self.media.leave(&name);},
+                    Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
+                    Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.media.leave(&name);},
+                    Ok(live::Update::MeetingPatch(patch))=>self.meetings.patch(patch),
+                    Ok(live::Update::MeetingResult(room,ok))=>self.meetings.result(&room,ok),
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
                     Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
@@ -765,6 +769,11 @@ impl NativeApp {
             if let Some(session)=&self.session{
                 self.media.controls(ui,session);
                 self.media.control_notice(ui);
+                ui.horizontal_wrapped(|ui|{
+                    let active=self.media.active_room();
+                    let allowed=self.loaded.as_ref().zip(active).is_some_and(|((room,_),space)|zones::hand_allowed(&self.scene,room,space,self.player_px))&&self.social.zone_status!=Some(2);
+                    self.meetings.ui(ui,active,allowed,session);
+                });
             }
         });
     }

@@ -16,7 +16,7 @@ pub struct Name {
 #[derive(Clone, PartialEq, Message)]
 pub struct Query {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="QueryKind",tags="6,9,13,14,15,16")] pub kind:Option<QueryKind>,
+    #[prost(oneof="QueryKind",tags="6,9,13,14,15,16,25")] pub kind:Option<QueryKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum QueryKind {
@@ -26,6 +26,7 @@ pub enum QueryKind {
     #[prost(message, tag="14")] Join(Join),
     #[prost(message, tag="15")] Leave(Name),
     #[prost(message,tag="16")] MapStorageJwt(Empty),
+    #[prost(message,tag="25")] Meeting(crate::meeting::Query),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Join {
@@ -36,7 +37,7 @@ pub struct Join {
 #[derive(Clone, PartialEq, Message)]
 pub struct Answer {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17,18")] pub kind:Option<AnswerKind>,
+    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17,18,26")] pub kind:Option<AnswerKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum AnswerKind {
@@ -47,6 +48,7 @@ pub enum AnswerKind {
     #[prost(message,tag="16")] Join(Joined),
     #[prost(message,tag="17")] Leave(Empty),
     #[prost(message,tag="18")] MapStorageJwt(StorageJwt),
+    #[prost(message,tag="26")] Meeting(Empty),
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct StorageJwt{#[prost(string,tag="1")] pub jwt:String}
@@ -241,8 +243,8 @@ pub struct Transition {
 }
 impl Tracker {
     fn query(&mut self, pending:Pending, kind:QueryKind)->Out {
-        self.next_id=self.next_id.checked_add(1).unwrap_or(1);
-        while self.pending.contains_key(&self.next_id) { self.next_id=self.next_id.checked_add(1).unwrap_or(1); }
+        self.next_id=if self.next_id>=899_999_999{1}else{self.next_id+1};
+        while self.pending.contains_key(&self.next_id) { self.next_id=if self.next_id>=899_999_999{1}else{self.next_id+1}; }
         self.pending.insert(self.next_id,pending);
         Out::Query(Query{id:self.next_id,kind:Some(kind)})
     }

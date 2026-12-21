@@ -18,6 +18,7 @@ pub enum Update {
     FollowRequest(FollowRequest), FollowConfirm(FollowLink), FollowAbort(FollowLink),
     Announcement(Announcement), EntitySound(EntityMessage),
     FileToken(u64,Option<String>),
+    MeetingPatch(crate::meeting::Patch),MeetingResult(String,bool),
     End(String),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
@@ -39,6 +40,7 @@ pub enum Command {
     LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
     EntitySound{id:String,url:String},
     FileToken(u64),
+    RaiseHand{room:String,raised:bool},
     ZoneLock{area_id:String,property_id:String,locked:bool},
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
@@ -233,6 +235,8 @@ async fn run(
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
     let mut ice_requested=false;
+    let mut next_meeting_query=900_000_000i32;
+    let mut meeting_queries=BTreeMap::<i32,(String,std::time::Instant)>::new();
     let mut next_matrix_query=1_000_000_001i32;
     let mut next_script_query=1_500_000_000i32;
     let mut next_file_query=2_000_000_000i32;
@@ -285,6 +289,15 @@ async fn run(
                 let mut echo=None;
                 let mut script_ack=None;
                 match command {
+                    Command::RaiseHand{room,raised}=>{
+                        meeting_queries.retain(|_,(_,at)|at.elapsed()<Duration::from_secs(12));
+                        if spaces.active(&room).is_some()&&meeting_queries.len()<24&&!meeting_queries.values().any(|(r,_)|r==&room){
+                            use crate::meeting::{Query,StateQuery,Action,RaiseHand};
+                            let id=next_meeting_query;next_meeting_query=if id>=999_999_999{900_000_000}else{id+1};
+                            meeting_queries.insert(id,(room.clone(),std::time::Instant::now()));
+                            outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::Meeting(Query{room,query:Some(StateQuery{action:Some(Action::RaiseHand(RaiseHand{raised}))})}))}));
+                        }else{notify(tx,ctx,Update::MeetingResult(room,false))?;}
+                    }
                     Command::ZoneLock{area_id,property_id,locked} if !area_id.is_empty()&&area_id.len()<=128&&!property_id.is_empty()&&property_id.len()<=128=>
                         outgoing.push(Out::SetAreaVariable(AreaVariable{area_id,property_id,key:"lock".into(),value:locked.to_string()})),
                     Command::FileToken(request)=>{
@@ -383,7 +396,7 @@ async fn run(
                     }
                     Command::Edit(edit) if can_edit&&edit.encoded_len()<=128*1024=>outgoing.push(Out::MapEdit(edit)),
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
-                    Command::ExitArea(name)=>{outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
+                    Command::ExitArea(name)=>{meeting_queries.retain(|_,(r,_)|r!=&name);outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
                 }
                 for out in outgoing {sink.send(next_out(out)).await.map_err(|_|"Envoi interrompu.")?;}
@@ -430,6 +443,7 @@ async fn run(
                                 for out in spaces.request(request){sink.send(next_out(out)).await.map_err(|_|"Join espace interrompu.")?;}
                             }
                             Some(In::LeaveSpace(space)) if joined=>{
+                                meeting_queries.retain(|_,(r,_)|r!=&space.name);
                                 for out in spaces.leave(&space.name){sink.send(next_out(out)).await.map_err(|_|"Sortie espace interrompue.")?;}
                                 notify(tx,ctx,Update::SpaceClosed(space.name))?;
                             }
@@ -442,6 +456,7 @@ async fn run(
                                     };
                                     notify(tx,ctx,Update::FileToken(request,token))?;continue;
                                 }
+                                if let Some((room,_))=meeting_queries.remove(&answer.id){if spaces.active(&room).is_some(){notify(tx,ctx,Update::MeetingResult(room,matches!(answer.kind,Some(space::AnswerKind::Meeting(_)))))?;}continue;}
                                 if answer.id==1_000_000_000{
                                     if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
                                     continue;
@@ -490,10 +505,11 @@ async fn run(
                                         Event::MapEdit(edit) if joined=>notify(tx,ctx,Update::MapEdit(edit))?,
                                         Event::AreaVariable(v) if joined=>notify(tx,ctx,Update::AreaVariable(v))?,
                                         Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
+                                        Event::Meeting(mut patch) if spaces.active(&patch.room).is_some()=>{if patch.patch.len()>1024*1024{patch.patch.clear();}notify(tx,ctx,Update::MeetingPatch(patch))?;},
                                         Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
                                         Event::SpaceUser(user)|Event::SpaceUpdate(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUser(user))?,
                                         Event::SpaceUserLeft(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUserLeft(user))?,
-                                        Event::SpaceDestroyed(space)=>{spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
+                                        Event::SpaceDestroyed(space)=>{meeting_queries.retain(|_,(r,_)|r!=&space.name);spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
                                         Event::Public(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpaceEvent(event))?,
                                         Event::Private(event) if spaces.active(&event.name).is_some()=>{
                                             if !ice_requested && event.event.as_ref().and_then(|e|e.kind.as_ref()).is_some_and(|kind|matches!(kind,space::PrivateKind::WebRtcStart(_))){

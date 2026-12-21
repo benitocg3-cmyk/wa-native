@@ -87,6 +87,13 @@ fn with_legacy(scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32)->C
     if let Some(target)=p.get("exitSceneUrl").and_then(|v|v.as_str()).filter(|v|!v.is_empty()&&v.len()<=2048).and_then(|v|legacy_exit(room,map,v)){c.exits.insert(target);}
     c
 }
+pub fn hand_allowed(scene:&wam::Scene,room:&str,space:&str,p:(f32,f32))->bool{
+    !scene.areas.iter().filter(|a|a.contains(p.0,p.1)&&scene.can_enter(a)).take(128).any(|a|a.properties.iter().any(|v|{
+        if v.get("type").and_then(|v|v.as_str())!=Some("livekitRoomProperty"){return false;}
+        let n=v.get("roomName").and_then(|v|v.as_str()).filter(|n|!n.trim().is_empty()).or_else(||v.get("id").and_then(|v|v.as_str())).unwrap_or("");
+        conference_name(room,n)==space&&v.pointer("/livekitRoomConfig/raiseHandEnabled").and_then(|v|v.as_bool())==Some(false)
+    }))
+}
 impl Zones{
     pub fn prime(&mut self,scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32){
         self.exits=with_legacy(scene,world,room,map,x,y).exits;

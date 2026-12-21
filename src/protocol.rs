@@ -136,7 +136,7 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 2, 3, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 24, 25, 26, 29, 30, 31")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 2, 3, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 24, 25, 26, 29, 30, 31, 32")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
@@ -160,6 +160,7 @@ pub enum Event {
     #[prost(message, tag = "29")] Public(space::PublicIn),
     #[prost(message, tag = "30")] Private(space::PrivateIn),
     #[prost(message,tag="31")] Entity(EntityMessage),
+    #[prost(message,tag="32")] Meeting(crate::meeting::Patch),
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct EntityMessage{
