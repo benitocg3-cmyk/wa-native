@@ -25,6 +25,8 @@ mod files;
 mod property_edit;
 mod zone_features;
 mod desktop;
+mod avatar_ui;
+mod icons;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -54,6 +56,7 @@ fn main() -> eframe::Result<()> {
 struct Walk{request:Option<u64>,following:bool,cells:std::collections::VecDeque<(i32,i32)>,deadline:Instant,end:(f32,f32),speed:f32}
 struct NativeApp {
     shell:desktop::Shell,
+    avatar_picker:avatar_ui::Picker,
     features:desktop::Features,
     world: World,
     script:script::Host,
@@ -120,7 +123,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            shell:desktop::Shell::default(),features:desktop::Features::default(),
+            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
@@ -134,6 +137,7 @@ impl NativeApp {
 
     fn clear_catalogue(&mut self) {
         self.catalogue_pending=None;
+        self.avatar_picker.reset();
         self.catalogue=None;
         self.selection.clear();
     }
@@ -714,19 +718,20 @@ impl NativeApp {
                 ui.strong(if self.joined{self.title.chars().take(42).collect::<String>()}else{"WA Native".into()});
                 if !self.joined{ui.weak(if self.pending.is_some()||self.auth_pending.is_some()||self.session.is_some(){"Connexion…"}else{"Accueil"});}
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
-                    if desktop::button(ui,"Réglages",self.shell.settings,"Affichage, périphériques et diagnostics"){self.shell.settings=!self.shell.settings;}
+                    if icons::button(ui,icons::Icon::Settings,"Réglages",self.shell.settings,true,"Affichage, périphériques et diagnostics"){self.shell.settings=!self.shell.settings;}
                     if self.joined{
                         if ui.menu_button(self.player_name.chars().take(24).collect::<String>(),|ui|{
                             ui.strong(&self.player_name);
                             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(self.social.zone_status.unwrap_or(self.social.status)));ui.label("Disponibilité");});
                             if let Some(session)=&self.session{self.social.availability_ui(ui,session);}
                             ui.separator();
+                            if ui.button("Modifier le nom / avatar (reconnexion)").clicked(){self.disconnect();self.status="Choisis ton avatar puis rejoins la salle.".into();ui.close_menu();}
                             if ui.button("Quitter la salle").clicked(){self.disconnect();self.status="Déconnecté.".into();ui.close_menu();}
                         }).response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
                         if let Some(invite)=self.loaded.as_ref().and_then(|(room,_)|desktop::invitation(room)){
                             let copied=self.shell.share_notice.is_some_and(|t|t.elapsed()<Duration::from_secs(3));
                             if copied{ctx.request_repaint_after(Duration::from_secs(3));}
-                            if desktop::button(ui,if copied{"Lien copié"}else{"Inviter"},copied,"Copier le lien public de la salle (sans paramètres d’authentification)"){
+                            if icons::button(ui,icons::Icon::Invite,if copied{"Lien copié"}else{"Inviter"},copied,true,"Copier le lien public de la salle (sans paramètres d’authentification)"){
                                 ctx.copy_text(invite);self.shell.share_notice=Some(Instant::now());
                             }
                         }
@@ -741,7 +746,7 @@ impl NativeApp {
                 if self.features.chat{
                     let unread=self.social.unread();
                     let chat_label=if unread>0{format!("Chat · {unread}")}else{"Chat".into()};
-                    if desktop::button(ui,chat_label,self.social.visible||self.matrix.visible,"Conversations (F2)"){self.show_chat();}
+                    if icons::button(ui,icons::Icon::Chat,chat_label,self.social.visible||self.matrix.visible,true,"Conversations (F2)"){self.show_chat();}
                     if self.features.matrix&&self.matrix.connected(){
                         ui.menu_button("Messages",|ui|{
                             if ui.button("À proximité").clicked(){self.social.visible=true;self.matrix.visible=false;self.shell.people=false;ui.close_menu();}
@@ -749,10 +754,10 @@ impl NativeApp {
                         });
                     }
                 }
-                if self.features.people&&desktop::button(ui,format!("Participants · {}",self.peers.len()),self.shell.people,"Personnes visibles sur cette carte (F4)"){self.show_people();}
-                if desktop::button(ui,"Rechercher",self.zone_controls.search_visible,"Rechercher un lieu ou un objet (F3)"){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
+                if self.features.people&&icons::button(ui,icons::Icon::People,format!("Participants · {}",self.peers.len()),self.shell.people,true,"Personnes visibles sur cette carte (F4)"){self.show_people();}
+                if icons::button(ui,icons::Icon::Search,"Rechercher",self.zone_controls.search_visible,true,"Rechercher un lieu ou un objet (F3)"){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
                 if let Some(session)=&self.session{self.social.reaction_ui(ui,session,self.features.say);}
-                if self.editor.allowed&&self.scene.editable&&desktop::button(ui,if self.editor.visible{"Fermer l’édition"}else{"Éditer"},self.editor.visible,"Créer ou modifier la carte"){
+                if self.editor.allowed&&self.scene.editable&&icons::button(ui,icons::Icon::Edit,if self.editor.visible{"Fermer l’édition"}else{"Éditer"},self.editor.visible,true,"Créer ou modifier la carte"){
                     self.editor.visible=!self.editor.visible;
                     if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;self.shell.peer=None;}
                 }
@@ -1240,44 +1245,7 @@ impl eframe::App for NativeApp {
                         ui.label("Chargement des avatars…");
                     }
                     if let Some(catalogue)=&self.catalogue {
-                        let has_full=catalogue.choices("woka").next().is_some();
-                        let has_layers=catalogue.choices("body").next().is_some();
-                        if has_full && has_layers {
-                            if ui.checkbox(&mut self.custom_avatar,"Personnaliser l'avatar").changed() { self.selection.clear(); }
-                        }
-                        let parts:Vec<&str>=if self.custom_avatar || !has_full {live::PARTS.to_vec()}else{vec!["woka"]};
-                        let mut preview_layers=Vec::new();
-                        for part in parts {
-                            let options:Vec<_>=catalogue.choices(part).collect();
-                            if options.is_empty(){continue;}
-                            let required=part=="woka" || catalogue.parts.get(part).and_then(|p|p.required).unwrap_or(part=="body");
-                            let current=self.selection.entry(part.to_owned()).or_insert_with(||if required {options[0].id.clone()} else{String::new()});
-                            let label=options.iter().find(|t|t.id==*current).map(|t|if t.name.is_empty(){t.id.as_str()}else{t.name.as_str()}).unwrap_or("Aucun");
-                            let part_label=match part {"body"=>"Corps","eyes"=>"Yeux","hair"=>"Cheveux","clothes"=>"Tenue","hat"=>"Chapeau","accessory"=>"Accessoire",_=>"Avatar"};
-                            egui::ComboBox::from_id_salt(("avatar",part)).width(190.).selected_text(format!("{part_label} : {label}")).show_ui(ui,|ui|{
-                                if !required {ui.selectable_value(current,String::new(),"Aucun");}
-                                for option in options.iter().take(2000){
-                                    ui.selectable_value(current,option.id.clone(),if option.name.is_empty(){&option.id}else{&option.name});
-                                }
-                            });
-                            if let Some(texture)=options.iter().find(|t|t.id==*current) { preview_layers.push(texture.url.clone()); }
-                        }
-                        self.selection.retain(|_,id|!id.is_empty());
-                        let (_,painter)=ui.allocate_painter(Vec2::splat(76.),egui::Sense::hover());
-                        let pos=painter.clip_rect().center();
-                        let base=url::Url::parse(&catalogue.identity.pusher).ok();
-                        for reference in preview_layers {
-                            if reference.is_empty(){continue;}
-                            let Some(url)=base.as_ref().and_then(|base|base.join(&reference).ok()) else {continue};
-                            if base.as_ref().is_some_and(|b|b.scheme()=="https" && url.scheme()!="https"){continue;}
-                            if let Some(texture)=self.cache.get(url.as_str()) {
-                                let [w,h]=texture.size();
-                                if w>=96 && h>=128 {
-                                    painter.image(texture.id(),Rect::from_center_size(pos,Vec2::splat(64.)),
-                                        Rect::from_min_max(Pos2::new(32./w as f32,0.),Pos2::new(64./w as f32,32./h as f32)),Color32::WHITE);
-                                }
-                            }
-                        }
+                        self.avatar_picker.ui(ui,catalogue,&mut self.custom_avatar,&mut self.selection,&mut self.cache);
                     } else if self.catalogue_pending.is_none() {
                         if ui.button("Relancer le catalogue").clicked(){self.load_catalogue(ctx);}
                     }

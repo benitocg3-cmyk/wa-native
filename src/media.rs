@@ -466,7 +466,7 @@ impl MediaUi{
                 if self.consent.is_some(){
                     ui.spinner();if ui.button("Annuler").clicked(){self.consent=None;self.restore=None;}
                 }else if options.len()==1{
-                    if crate::desktop::button(ui,"Écouter",false,"Rejoindre la conversation, micro et caméra coupés"){
+                    if crate::icons::button(ui,crate::icons::Icon::Listen,"Écouter",false,true,"Rejoindre la conversation, micro et caméra coupés"){
                         let room=options[0].clone();self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
                     }
                 }else if !options.is_empty(){
@@ -479,16 +479,16 @@ impl MediaUi{
                     });
                 }
             }else if self.ready&&!self.closing{
-                if crate::desktop::button(ui,"Quitter l’appel",false,"Arrêter le média et couper tous les périphériques"){self.stop_report(session);}
+                if crate::icons::button(ui,crate::icons::Icon::Hangup,"Quitter l’appel",false,true,"Arrêter le média et couper tous les périphériques"){self.stop_report(session);}
             }else{
                 ui.spinner();if ui.button("Annuler l’appel").clicked(){self.stop_report(session);}
             }
             let ready=self.ready&&!self.closing;
             let availability=if ready{"Basculer le microphone"}else{"Rejoins une conversation pour utiliser le microphone"};
-            if ui.add_enabled(ready,egui::Button::new(if self.state.mic{"Micro actif"}else{"Micro coupé"}).selected(self.state.mic).min_size(egui::vec2(36.,32.))).on_hover_text(availability).clicked(){
+            if crate::icons::button(ui,if self.state.mic{crate::icons::Icon::Mic}else{crate::icons::Icon::MicOff},if self.state.mic{"Micro actif"}else{"Micro coupé"},self.state.mic,ready,availability){
                 self.command(Command::Mic(!self.state.mic));
             }
-            if ui.add_enabled(ready,egui::Button::new(if self.state.camera{"Caméra active"}else{"Caméra coupée"}).selected(self.state.camera).min_size(egui::vec2(36.,32.))).clicked(){
+            if crate::icons::button(ui,if self.state.camera{crate::icons::Icon::Camera}else{crate::icons::Icon::CameraOff},if self.state.camera{"Caméra active"}else{"Caméra coupée"},self.state.camera,ready,if ready{"Basculer la caméra"}else{"Rejoins une conversation pour utiliser la caméra"}){
                 self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
             }
             if self.state.screen{

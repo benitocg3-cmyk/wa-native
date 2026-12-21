@@ -1,4 +1,4 @@
-//! Compact native desktop shell. Uses egui primitives, no UI images or browser.
+//! Compact native desktop shell. Uses egui primitives, no browser or external UI resources.
 use eframe::egui::{self,Color32};
 
 pub const ACCENT:Color32=Color32::from_rgb(100,205,192);
