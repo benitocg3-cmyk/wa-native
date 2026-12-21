@@ -62,7 +62,10 @@ impl Meter {
                     self.finished = true;
                     self.start = None;
                     self.next = None;
-                } else { self.next = Some(now + INTERVAL); }
+                } else {
+                    let elapsed=now.duration_since(start).as_secs();
+                    self.next = Some(start + Duration::from_secs(elapsed + INTERVAL.as_secs()));
+                }
             }
         }
     }

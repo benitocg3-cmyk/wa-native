@@ -16,7 +16,7 @@ impl Cache {
         let (request, work) = mpsc::sync_channel::<String>(16);
         let (result, response) = mpsc::sync_channel(2);
         std::thread::spawn(move || {
-            let client = network::http_client().ok();
+            let client = network::asset_client().ok();
             while let Ok(url) = work.recv() {
                 let image = client.as_ref().and_then(|client| load(client, &url).ok());
                 if result.send((url,image)).is_err() { break; }
@@ -46,6 +46,8 @@ impl Cache {
             self.bytes += bytes;
         }
     }
+    pub fn failed(&self,url:&str)->bool{self.failed.contains(url)}
+    pub fn failed_count(&self)->usize{self.failed.len()}
     pub fn get(&mut self, url: &str) -> Option<&TextureHandle> {
         if let Some(entry) = self.entries.get_mut(url) {
             entry.touched = self.frame;

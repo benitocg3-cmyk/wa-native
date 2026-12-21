@@ -331,15 +331,12 @@ impl NativeApp {
 
     fn join(&mut self, ctx: &egui::Context) {
         if let Some((room, pusher)) = self.loaded.clone() {
-            if !self.world.can_walk(self.player.0,self.player.1) {
-                self.status="Aucun point de départ autorisé trouvé.".into();
-                return;
-            }
+            let Some(catalogue)=self.catalogue.as_ref().filter(|c|c.identity.room==room&&c.identity.pusher==pusher) else{self.status="Catalogue du salon indisponible.".into();return;};
+            let textures=match catalogue.selected_ids(&self.selection){Ok(ids)=>ids,Err(e)=>{self.status=e;return;}};
             let initial = self.location(2);
             let viewport = View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
                 right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) };
-            let token=self.identity.as_ref().filter(|id| id.room==room && id.pusher==pusher).map(|id|id.token.clone());
-            self.session = Some(live::start(room, pusher, self.player_name.trim().to_owned(), initial, viewport, ctx.clone(), token, self.selection.clone()));
+            self.session = Some(live::start(catalogue.identity.clone(),textures,self.player_name.trim().to_owned(), initial, viewport, ctx.clone()));
             self.status = "Connexion native expérimentale…".into();
         }
     }
@@ -374,6 +371,13 @@ impl NativeApp {
                     }
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
                     Ok(live::Update::AccessTags(tags))=>{self.script.tags=tags.iter().take(512).cloned().collect();self.scene.set_tags(tags,&mut self.world);},
+                    Ok(live::Update::JoinReady)=>{
+                        if !self.world.can_walk(self.player.0,self.player.1){
+                            self.world.ensure_spawn();self.player=self.world.spawn;self.player_px=tile_center(&self.world,self.player);
+                        }
+                        let position=self.world.can_walk(self.player.0,self.player.1).then(||self.location(2));
+                        if let Err(e)=session.command(live::Command::ReadyJoin(position)){self.status=e;}
+                    }
                     Ok(live::Update::Variable(v))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&v.value){self.script.dispatch("var",serde_json::json!({"name":v.name,"value":value}));}},
                     Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"name":ev.name,"data":script::from_wire(ev.data),"senderId":ev.sender})),
                     Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
@@ -654,6 +658,9 @@ impl NativeApp {
                 let mut mesh = egui::Mesh::with_texture(texture.id());
                 mesh.add_rect_with_uv(target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.)), Color32::WHITE);
                 draws.push((object.y+h as f32+object.depth_offset, egui::Shape::mesh(mesh)));
+            } else if self.cache.failed(&object.url) && rect.contains(p){
+                let marker=Rect::from_min_size(p,Vec2::new(16.*scale.x,16.*scale.y));
+                draws.push((object.y+16.+object.depth_offset,egui::Shape::rect_stroke(marker,2.,egui::Stroke::new(1.5,Color32::LIGHT_RED),egui::StrokeKind::Inside)));
             }
         }
         let base = self.loaded.as_ref().and_then(|(room,_)| url::Url::parse(room).ok());
@@ -774,7 +781,7 @@ impl eframe::App for NativeApp {
         if self.automated_benchmark && self.meter.finished(){
             self.automated_benchmark=false;print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
         }
-        if self.meter.running() { ctx.request_repaint_after(Duration::from_secs(1)); }
+        if self.meter.running() { ctx.request_repaint_after(Duration::from_millis(200)); }
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(8.0);
@@ -917,7 +924,9 @@ impl eframe::App for NativeApp {
                     ui.label(format!("{} atlas chargés · {} manquants", self.atlases.len(), self.missing_atlases));
                     ui.add(egui::Slider::new(&mut self.zoom, 0.5..=3.0).text("Zoom"));
                 });
-                if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
+                if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM sans modèle · {} chargés", self.scene.unresolved,self.scene.objects.len())); }
+                if self.scene.collection_failures>0{ui.label(format!("{} collections d’objets indisponibles",self.scene.collection_failures));}
+                if self.cache.failed_count()>0{ui.label(format!("{} textures non téléchargées ou illisibles",self.cache.failed_count()));}
                 if self.joined {
                     if let Some(session)=&self.session{self.social.toolbar(ui,session);self.media.ui(ui,session);}
                     self.map_audio.ui(ui);

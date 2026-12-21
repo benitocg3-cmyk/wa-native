@@ -16,7 +16,7 @@ struct RoomMetadata {
     redirect_url: Option<String>,
     authentication_mandatory: Option<bool>,
     room_name: Option<String>,
-    #[serde(default)] entity_collections_urls: Vec<String>,
+    #[serde(default)] entity_collections_urls: Option<Vec<String>>,
 }
 
 pub struct Preview {
@@ -88,13 +88,18 @@ struct FrontConfig {
     #[serde(rename = "PUSHER_URL")]
     pusher_url: Option<String>,
     #[serde(rename="MATRIX_PUBLIC_URI")] matrix_public_uri:Option<String>,
+    #[serde(rename="PUBLIC_MAP_STORAGE_PREFIX")] public_map_storage_prefix:Option<String>,
 }
 
-fn read_pusher_config(html: &str) -> Option<String> {
-    let (_, tail) = html.split_once("window.env = ")?;
-    let config = serde_json::Deserializer::from_str(tail.trim_start())
-        .into_iter::<FrontConfig>().next()?.ok()?;
-    config.pusher_url
+fn front_config(html: &str) -> Option<FrontConfig> {
+    let (_, tail) = html.split_once("window.env")?;
+    let tail = tail.trim_start().strip_prefix('=')?;
+    serde_json::Deserializer::from_str(tail.trim_start())
+        .into_iter::<FrontConfig>().next()?.ok()
+}
+fn read_pusher_config(html: &str) -> Option<String> { front_config(html)?.pusher_url }
+fn front_html(client: &Client, room: &Url) -> Option<String> {
+    String::from_utf8(bytes(client.get(room.clone()).send().ok()?).ok()?).ok()
 }
 
 pub(crate) fn matrix_server(client:&Client,room:&Url)->Option<String>{
@@ -122,15 +127,111 @@ pub(crate) fn resolve_pusher(client: &Client, room: &Url, supplied: &str) -> Res
 #[derive(Deserialize)]
 struct ServerVersion { version: String }
 
-pub(crate) fn api_version(client: &Client, base: &str) -> Result<&'static str, String> {
-    let target = endpoint(base, "server.json")?;
-    let data = bytes(client.get(target).send().map_err(|_| "Version serveur inaccessible.")?)?;
-    let version: ServerVersion = serde_json::from_slice(&data).map_err(|_| "Version serveur inconnue.")?;
-    match version.version.as_str() {
-        "dev" => Ok("dev"),
-        "v1.36.1" | "1.36.1" => Ok("ca56a1da"),
-        _ => Err("Version serveur non encore validée pour le transport natif.".into()),
+fn valid_hash(value:&str)->bool {
+    value=="dev" || (value.len()==8 && value.bytes().all(|b|b.is_ascii_hexdigit()))
+}
+fn attribute(tag:&str,name:&str)->Option<String>{
+    let pattern=format!(r#"(?i)(?:^|\s){}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#,regex::escape(name));
+    let re=regex::Regex::new(&pattern).ok()?;
+    let cap=re.captures(tag)?;
+    (1..=3).find_map(|i|cap.get(i).map(|m|m.as_str().to_owned()))
+}
+fn advertised_hash(html:&str)->Option<String>{
+    let meta=regex::Regex::new(r"(?i)<meta\b[^>]*>").ok()?;
+    meta.find_iter(html).find_map(|m|{
+        let tag=m.as_str();
+        if attribute(tag,"name")?.eq_ignore_ascii_case("wa-api-version"){
+            attribute(tag,"content").filter(|v|valid_hash(v))
+        }else{None}
+    })
+}
+// Older frontends don't advertise the hash in HTML. Read only the static
+// version assignment in their own scripts, never evaluate JavaScript.
+fn bundle_hash(client:&Client,room:&Url,html:&str)->Option<String>{
+    let tags=regex::Regex::new(r"(?i)<(?:script|link)\b[^>]*>").ok()?;
+    let imports=regex::Regex::new(r#"["']((?:\./|/|https://)[^"'\s]{1,250}\.js(?:\?[^"'\s]*)?)["']"#).ok()?;
+    let version=regex::Regex::new(r#"\.set\(\s*["']version["']\s*,\s*(?:["'](dev|[0-9a-fA-F]{8})["']|([A-Za-z_$][A-Za-z0-9_$]*))\s*\)"#).ok()?;
+    let mut queue=std::collections::VecDeque::new();
+    let mut seen=std::collections::HashSet::new();
+    let mut total=0usize;
+    for tag in tags.find_iter(html){
+        if let Some(path)=attribute(tag.as_str(),"src").or_else(||attribute(tag.as_str(),"href")){
+            if let Ok(url)=room.join(&path){if url.path().ends_with(".js"){queue.push_back(url);}}
+        }
     }
+    while let Some(url)=queue.pop_front(){
+        if seen.len()>=24 || total>=40*1024*1024 {break;}
+        if url.origin()!=room.origin()||validated_url(url.as_str()).is_err()||!seen.insert(url.clone()){continue;}
+        let Ok(response)=client.get(url.clone()).timeout(Duration::from_secs(5)).send() else{continue};
+        let Ok(data)=bytes(response) else{continue};
+        total+=data.len();
+        let Ok(js)=String::from_utf8(data) else{continue};
+        for cap in version.captures_iter(&js){
+            if let Some(hash)=cap.get(1){return Some(hash.as_str().to_owned());}
+            let Some(name)=cap.get(2) else{continue};
+            let pattern=format!(r#"(?:^|[;,{{}}]|\b(?:const|let|var)\s+)\s*{}\s*=\s*["'](dev|[0-9a-fA-F]{{8}})["']"#,regex::escape(name.as_str()));
+            if let Ok(re)=regex::Regex::new(&pattern){if let Some(hash)=re.captures(&js).and_then(|c|c.get(1)){return Some(hash.as_str().to_owned());}}
+            // Resolve a named import of a constant from a sibling chunk.
+            let Ok(named_import)=regex::Regex::new(r#"import\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']"#) else{continue};
+            for imp in named_import.captures_iter(&js){
+                for spec in imp[1].split(','){
+                    let bits:Vec<_>=spec.split_whitespace().collect();
+                    if bits.last().copied()!=Some(name.as_str()){continue;}
+                    let Some(export)=bits.first() else{continue};
+                    let Ok(chunk)=url.join(&imp[2]) else{continue};
+                    if chunk.origin()!=room.origin()||validated_url(chunk.as_str()).is_err(){continue;}
+                    let Ok(response)=client.get(chunk).timeout(Duration::from_secs(5)).send() else{continue};
+                    let Ok(data)=bytes(response) else{continue};
+                    total+=data.len();
+                    let Ok(source)=String::from_utf8(data) else{continue};
+                    let Ok(exports)=regex::Regex::new(r"export\s*\{([^}]*)\}") else{continue};
+                    for ex in exports.captures_iter(&source){
+                        for item in ex[1].split(','){
+                            let parts:Vec<_>=item.split_whitespace().collect();
+                            if parts.last().copied()!=Some(*export){continue;}
+                            if let Some(local)=parts.first(){
+                                let p=format!(r#"(?:^|[;,{{}}]|\b(?:const|let|var)\s+)\s*{}\s*=\s*["'](dev|[0-9a-fA-F]{{8}})["']"#,regex::escape(local));
+                                if let Ok(re)=regex::Regex::new(&p){if let Some(hash)=re.captures(&source).and_then(|c|c.get(1)){return Some(hash.as_str().to_owned());}}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for cap in imports.captures_iter(&js){
+            if let Ok(url)=url.join(&cap[1]){
+                if seen.contains(&url){continue;}
+                let lower=url.path().to_ascii_lowercase();
+                if lower.contains("roomconnection")||lower.contains("gamescene")||lower.contains("connectionmanager")||lower.contains("apiversion"){queue.push_front(url);}
+                else if queue.len()<256{queue.push_back(url);}
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn api_version(client: &Client, base: &str, room:&Url) -> Result<String, String> {
+    let html=front_html(client,room);
+    if let Some(hash)=html.as_deref().and_then(advertised_hash){return Ok(hash);}
+    let version=endpoint(base,"server.json").ok().and_then(|url|client.get(url).send().ok())
+        .and_then(|response|bytes(response).ok()).and_then(|body|serde_json::from_slice::<ServerVersion>(&body).ok());
+    if let Some(v)=version.as_ref(){match v.version.as_str(){
+        "dev"=>return Ok("dev".into()),
+        "v1.36.1"|"1.36.1"=>return Ok("ca56a1da".into()),
+        _=>{}
+    }}
+    if let Some(hash)=html.as_deref().and_then(|h|bundle_hash(client,room,h)){return Ok(hash);}
+    Err("Empreinte du protocole non trouvée dans le client publié par ce serveur.".into())
+}
+
+pub(crate) fn asset_client()->Result<Client,String>{
+    Client::builder().timeout(Duration::from_secs(12)).connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::custom(|attempt|{
+            if attempt.previous().len()>=4 || validated_url(attempt.url().as_str()).is_err()
+                || attempt.previous().last().is_some_and(|prev|prev.scheme()=="https"&&attempt.url().scheme()!="https"){
+                attempt.stop()
+            }else{attempt.follow()}
+        })).build().map_err(|_|"Client de ressources inaccessible.".into())
 }
 
 pub fn discover(room: &str, pusher: &str) -> Result<Preview, String> {
@@ -178,7 +279,8 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
         }
         let wam = if let Some(reference) = meta.wam_url.as_deref() {
             let url = validated_url(room_url.join(reference).map_err(|_| "URL WAM invalide.")?.as_str())?;
-            let document = crate::wam::Document::load(client, &url)?;
+            let assets=asset_client()?;
+            let document = crate::wam::Document::load(&assets, &url)?;
             Some((url, document))
         } else { None };
         let map_url = match &wam {
@@ -187,10 +289,27 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
                 .map_err(|_| "URL de carte invalide.")?,
         };
         let map_url = validated_url(map_url.as_str())?;
-        let map_bytes = bytes(client.get(map_url.clone()).send().map_err(|_| "Carte inaccessible.")?)?;
+        let assets=asset_client()?;
+        let map_bytes = bytes(assets.get(map_url.clone()).send().map_err(|_| "Carte inaccessible.")?)?;
         let mut world = World::from_tiled(&map_bytes)?;
-        let (atlases, missing_atlases) = crate::assets::load(client, &map_url, &mut world);
-        let scene = if let Some((url,document))=wam{document.instantiate(client,&url,&meta.entity_collections_urls,&mut world)}else{
+        let (atlases, missing_atlases) = crate::assets::load(&assets, &map_url, &mut world);
+        let scene = if let Some((url,document))=wam{
+            let mut custom=Vec::new();
+            if document.has_entities(){
+                let prefix=front_html(client,&room_url).as_deref().and_then(front_config).and_then(|c|c.public_map_storage_prefix);
+                if let Some(prefix)=prefix{
+                    let root=format!("{}/",prefix.trim_end_matches('/'));
+                    if let Ok(root)=url.join(&root){if let Ok(custom_url)=root.join("assets/entities/entities.json"){custom.push(custom_url.to_string());}}
+                }else{
+                    // Some deployments expose map-storage behind a path prefix.
+                    if let Some((prefix,_))=url.path().split_once("/map-storage/"){
+                        if let Ok(custom_url)=url.join(&format!("{prefix}/map-storage/assets/entities/entities.json")){custom.push(custom_url.to_string());}
+                    }
+                    if let Ok(custom_url)=url.join("/assets/entities/entities.json"){custom.push(custom_url.to_string());}
+                }
+            }
+            document.instantiate(&assets,&url,&room_url,meta.entity_collections_urls.as_deref().unwrap_or(&[]),&custom,&mut world)
+        }else{
             if let Some(spawn)=world.legacy_spawn("start"){world.spawn=spawn;}else{world.ensure_spawn();}
             crate::wam::Scene{base_obstacles:world.obstacles.clone(),..Default::default()}
         };
@@ -211,7 +330,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let expected = base.clone();
         let server = std::thread::spawn(move || {
-            for _ in 0..5 {
+            for _ in 0..7 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut reader = BufReader::new(&socket);
@@ -225,11 +344,15 @@ mod tests {
                 let body = if first.starts_with("GET /map?playUri=") {
                     format!(r#"{{"wamUrl":"{expected}/world.wam"}}"#).into_bytes()
                 } else if first.starts_with("GET /world.wam ") {
-                    br#"{"mapUrl":"room.json","entityCollections":[{"url":"collection.json","type":"marketplace"}],"entities":{"desk":{"x":16,"y":16,"prefabRef":{"collectionName":"fixture","id":"desk"}}},"areas":[]}"#.to_vec()
+                    br#"{"mapUrl":"room.json","entityCollections":[{"url":"collection.json","type":"marketplace"}],"entities":{"desk":{"x":16,"y":16,"prefabRef":{"collectionName":"old collection name","id":"fixture:Desk:Brown:Down"}},"custom":{"x":0,"y":0,"prefabRef":{"collectionName":"custom entities","id":"custom-id"}}},"areas":[]}"#.to_vec()
                 } else if first.starts_with("GET /room.json ") {
                     br#"{"width":2,"height":2,"orientation":"orthogonal","tilesets":[{"firstgid":1,"image":"tiles.png","tilewidth":16,"tileheight":16,"columns":1}],"layers":[{"type":"tilelayer","width":2,"height":2,"data":[1,1,1,1]}]}"#.to_vec()
-                } else if first.starts_with("GET /collection.json ") {
-                    br#"{"collectionName":"fixture","collection":[{"id":"desk","imagePath":"desk.png","collisionGrid":[[1]],"depthOffset":3}]}"#.to_vec()
+                } else if first.starts_with("GET /_/global/room ") {
+                    br#"<script>window.env = {"PUBLIC_MAP_STORAGE_PREFIX":"/map-storage"}</script>"#.to_vec()
+                } else if first.starts_with("GET /_/global/collection.json ") {
+                    br#"{"collectionName":"fixture","collection":[{"name":"Desk","color":"Brown","direction":"Down","imagePath":"desk.png","collisionGrid":[[1]],"depthOffset":3},{"name":"Broken"}]}"#.to_vec()
+                } else if first.starts_with("GET /map-storage/assets/entities/entities.json ") {
+                    br#"{"version":"1.0","collectionName":"Custom","collection":[{"id":"custom-id","imagePath":"images/custom.png","collisionGrid":null,"depthOffset":null}]}"#.to_vec()
                 } else {
                     assert!(first.starts_with("GET /tiles.png "));
                     let mut image = Cursor::new(Vec::new());
@@ -241,9 +364,10 @@ mod tests {
             }
         });
         let result = discover(&format!("{base}/_/global/room"), &base).unwrap();
-        assert_eq!(result.scene.objects.len(), 1);
+        assert_eq!(result.scene.objects.len(), 2);
         assert_eq!(result.scene.unresolved, 0);
-        assert!(result.scene.objects[0].url.ends_with("/desk.png"));
+        assert!(result.scene.objects.iter().any(|o|o.url.ends_with("/desk.png")));
+        assert!(result.scene.objects.iter().any(|o|o.url.ends_with("/map-storage/assets/entities/images/custom.png")));
         assert!(!result.world.can_walk(1,1));
         assert_eq!(result.atlases.len(), 1);
         assert_eq!(result.atlases[0].rgba.len(), 1024);
@@ -287,6 +411,11 @@ mod tests {
         let html = r#"<script>window.env = {"PUSHER_URL":"/api/","OTHER":"test"} window.capabilities = {}</script>"#;
         assert_eq!(read_pusher_config(html).as_deref(), Some("/api/"));
         assert_eq!(read_pusher_config("window.env = fetch('unknown')"), None);
+    }
+    #[test]
+    fn reads_advertised_protocol_hash() {
+        assert_eq!(advertised_hash("<meta content='a1b2c3d4' name=\"wa-api-version\">").as_deref(),Some("a1b2c3d4"));
+        assert_eq!(advertised_hash("<meta name='wa-api-version' content='broken'>"),None);
     }
     #[test]
     fn endpoint_keeps_prefix_and_encodes_room() {

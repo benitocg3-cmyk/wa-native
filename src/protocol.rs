@@ -78,7 +78,7 @@ pub enum In {
     #[prost(message, tag = "10")] Teleport(Teleport),
     #[prost(message, tag = "20")] Expired(Empty),
     #[prost(message, tag = "24")] InvalidAvatar(Empty),
-    #[prost(message, tag = "26")] Rejected(Empty),
+    #[prost(message, tag = "26")] Rejected(ErrorScreen),
     #[prost(message, tag = "28")] Answer(space::Answer),
     #[prost(message, tag = "31")] MoveTo(MoveTo),
     #[prost(message, tag = "33")] JoinSpace(space::Request),
@@ -89,6 +89,8 @@ pub enum In {
 #[derive(Clone, PartialEq, Message)]
 pub struct Joined {
     #[prost(int32, tag = "4")] pub id: i32,
+    #[prost(string,repeated,tag="5")] pub legacy_tags:Vec<String>,
+    #[prost(message,optional,tag="13")] pub legacy_changes:Option<crate::mapedit::Changes>,
     #[prost(message,repeated,tag="6")] pub variables:Vec<Variable>,
     #[prost(message,repeated,tag="10")] pub player_variables:Vec<Variable>,
     #[prost(message, repeated, tag = "8")] pub textures: Vec<CharacterTexture>,
@@ -98,6 +100,22 @@ pub struct Joined {
 pub struct CharacterTexture {
     #[prost(string, tag = "1")] pub url: String,
     #[prost(string, tag = "2")] pub id: String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct ErrorScreen {
+    #[prost(string,tag="1")] pub kind:String,
+    #[prost(message,optional,tag="2")] pub code:Option<StringValue>,
+}
+#[derive(Clone,PartialEq,Message)]
+struct LegacyJoinFrame{
+    #[prost(message,optional,tag="3")] joined:Option<Joined>,
+}
+/// The pre-nonce room protocol places the joined message at field 3.
+pub fn decode_legacy(data:&[u8])->Result<Option<In>,prost::DecodeError>{
+    if data.first()==Some(&0x1a){
+        return Ok(LegacyJoinFrame::decode(data)?.joined.map(In::Joined));
+    }
+    Ok(Server::decode(data)?.kind)
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
@@ -199,6 +217,12 @@ mod tests {
         let frame = Inbound::decode(&[8, 7, 18, 4, 34, 2, 32, 13][..]).unwrap();
         assert_eq!(frame.nonce, 7);
         assert!(matches!(frame.payload.unwrap().kind, Some(In::Joined(Joined { id: 13, .. }))));
+    }
+    #[test]
+    fn legacy_join_and_raw_move_wire_bytes(){
+        let frame=decode_legacy(&[26,2,32,13]).unwrap();
+        assert!(matches!(frame,Some(In::Joined(Joined{id:13,..}))));
+        assert_eq!(Client{kind:Some(Out::Pong(Empty{}))}.encode_to_vec(),vec![170,1,0]);
     }
     #[test]
     fn unknown_fields_are_ignored() {

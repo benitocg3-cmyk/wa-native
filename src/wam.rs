@@ -22,16 +22,17 @@ struct Entity {
 #[serde(rename_all = "camelCase")]
 struct PrefabRef { collection_name: String, id: String }
 #[derive(Deserialize)]
-struct CollectionSource { url: String, #[serde(rename = "type")] kind: String }
+struct CollectionSource { url: String }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Collection { collection_name: String, collection: Vec<Prefab> }
+struct Collection { collection_name: String, version:Option<String>, collection: Vec<serde_json::Value> }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Prefab {
-    id: String, image_path: String,
-    #[serde(default)] collision_grid: Vec<Vec<u8>>,
-    #[serde(default)] depth_offset: f32,
+    id: Option<String>, image_path: String,
+    name:Option<String>,color:Option<String>,direction:Option<String>,
+    collision_grid: Option<Vec<Vec<u8>>>,
+    depth_offset: Option<f32>,
 }
 #[derive(Clone,Deserialize)]
 pub struct Area {
@@ -48,11 +49,12 @@ impl Area {
     pub fn permitted(&self,tags:&[String])->bool{
         if !self.restricted(){return true;}
         self.properties.iter().all(|p|match p.get("type").and_then(|v|v.as_str()){
-            Some("personalAreaPropertyData"|"lockableAreaPropertyData"|"maxUsersInAreaPropertyData")=>false,
+            Some("personalAreaPropertyData"|"lockableAreaPropertyData")=>false,
+            Some("maxUsersInAreaPropertyData")=>p.get("maxUsers").and_then(|v|v.as_u64())!=Some(0),
             Some("restrictedRightsPropertyData")=>{
                 let read=p.get("readTags").and_then(|v|v.as_array());
                 let write=p.get("writeTags").and_then(|v|v.as_array());
-                if read.is_none()||write.is_none(){return false;}
+
                 let mut rights=read.into_iter().flatten().chain(write.into_iter().flatten()).filter_map(|v|v.as_str()).peekable();
                 rights.peek().is_none()||rights.any(|right|tags.iter().any(|tag|tag==right))
             }
@@ -63,6 +65,7 @@ impl Area {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
 }
+#[derive(Clone)]
 pub(crate) struct PreparedPrefab{depth_offset:f32,blocked:Vec<(u8,u8)>}
 pub struct Object { pub id:String,pub x: f32, pub y: f32, pub depth_offset: f32, pub url: String, prefab:(String,String) }
 #[derive(Default)]
@@ -70,6 +73,8 @@ pub struct Scene {
     pub objects:Vec<Object>, pub areas:Vec<Area>, pub unresolved:usize,
     pub(crate) prefabs:BTreeMap<(String,String),(PreparedPrefab,String)>,
     pub(crate) base_obstacles:Vec<bool>,
+    pub(crate) prefab_ids:BTreeMap<String,(String,String)>,
+    pub collection_failures:usize,
     pub editable:bool,
     pub(crate) tags:Vec<String>,
 }
@@ -88,31 +93,69 @@ fn fetch<T: serde::de::DeserializeOwned>(client: &Client, url: &Url) -> Result<T
 impl Document {
     pub fn load(client: &Client, url: &Url) -> Result<Self, String> { fetch(client, url) }
     pub fn tiled_url(&self, base: &Url) -> Result<Url, String> { resource(base, &self.map_url) }
-    pub fn instantiate(self, client: &Client, base: &Url, additional_collections: &[String], world: &mut World) -> Scene {
+    pub fn has_entities(&self)->bool{!self.entities.is_empty()}
+    pub fn instantiate(self, client: &Client, base: &Url, room:&Url, additional_collections: &[String], custom_collections:&[String], world: &mut World) -> Scene {
         let mut scene = Scene { areas: self.areas.into_iter().take(10000).collect(), base_obstacles:world.obstacles.clone(),editable:true,..Scene::default() };
         let mut prefabs = BTreeMap::new();
         let mut collision_budget=0usize;
-        let declared = self.entity_collections.into_iter().filter(|s| matches!(s.kind.as_str(), "file" | "marketplace")).map(|s| s.url);
-        for reference in declared.chain(additional_collections.iter().cloned()).take(32) {
-            let Ok(url) = resource(base, &reference) else { continue };
-            let Ok(collection) = fetch::<Collection>(client, &url) else { continue };
-            for prefab in collection.collection.into_iter().take(5000) {
+        let mut ids=BTreeMap::new();
+        let mut seen=std::collections::BTreeSet::new();
+        let declared = self.entity_collections.into_iter().map(|s| s.url);
+        for (reference,custom) in declared.chain(additional_collections.iter().cloned()).map(|r|(r,false))
+            .chain(custom_collections.iter().cloned().map(|r|(r,true))).take(40) {
+            // Custom collection is implicit. Only request it when a placed
+            // object actually requires a prefab not present in the declared catalogues.
+            if custom && self.entities.values().all(|e|e.prefab_ref.as_ref().is_some_and(|r|ids.contains_key(&r.id))){break;}
+            let mut candidates=Vec::new();
+            for origin in [room,base]{
+                if let Ok(url)=resource(origin,&reference){if !candidates.contains(&url){candidates.push(url);}}
+            }
+            let mut loaded=None;
+            let mut tried=false;
+            for url in candidates{
+                if !seen.insert(url.clone()){continue;}
+                tried=true;
+                let Ok(response)=client.get(url).send() else{continue};
+                let final_url=response.url().clone();
+                let Ok(data)=network::bytes(response) else{continue};
+                let Ok(collection)=serde_json::from_slice::<Collection>(&data) else{continue};
+                loaded=Some((final_url,collection));break;
+            }
+            let Some((url,collection))=loaded else{if tried && !custom{scene.collection_failures+=1;}continue;};
+            let legacy=collection.version.as_deref().unwrap_or("0.0")=="0.0";
+            for raw in collection.collection.into_iter().take(5000) {
                 if prefabs.len() >= 10_000 { break; }
+                let Ok(prefab)=serde_json::from_value::<Prefab>(raw) else{continue;};
+                let mut keys=Vec::new();
+                if let Some(id)=prefab.id.as_ref(){if !id.is_empty(){keys.push(id.clone());}}
+                if legacy{
+                    if let (Some(name),Some(color),Some(direction))=(&prefab.name,&prefab.color,&prefab.direction){
+                        let id=format!("{}:{name}:{color}:{direction}",collection.collection_name);
+                        if !keys.contains(&id){keys.push(id);}
+                    }
+                }
+                if keys.is_empty(){continue;}
                 let Ok(image) = resource(&url, &prefab.image_path) else { continue };
                 let mut blocked=Vec::new();
-                for (y,row) in prefab.collision_grid.iter().take(128).enumerate(){
+                for (y,row) in prefab.collision_grid.as_deref().unwrap_or(&[]).iter().take(128).enumerate(){
                     for (x,value) in row.iter().take(128).enumerate(){if *value==1{blocked.push((x as u8,y as u8));}}
                 }
-                if collision_budget.saturating_add(blocked.len())>1_000_000{continue;}
-                collision_budget+=blocked.len();
-                prefabs.insert((collection.collection_name.clone(),prefab.id),(PreparedPrefab{depth_offset:prefab.depth_offset,blocked},image.to_string()));
+                let cost=blocked.len().saturating_mul(keys.len());
+                if collision_budget.saturating_add(cost)>1_000_000{continue;}
+                collision_budget+=cost;
+                let prepared=PreparedPrefab{depth_offset:prefab.depth_offset.unwrap_or(0.),blocked};
+                for id in keys{
+                    let key=(collection.collection_name.clone(),id.clone());
+                    ids.insert(id,key.clone());
+                    prefabs.insert(key,(prepared.clone(),image.to_string()));
+                }
             }
         }
         let entity_count = self.entities.len();
         scene.unresolved += entity_count.saturating_sub(10_000);
         for (id, entity) in self.entities.into_iter().take(10_000) {
             let Some(reference) = entity.prefab_ref else { scene.unresolved += 1; continue };
-            let key=(reference.collection_name,reference.id);
+            let key=ids.get(&reference.id).cloned().unwrap_or((reference.collection_name,reference.id));
             let Some((prefab, image)) = prefabs.get(&key) else {
                 scene.unresolved += 1; continue;
             };
@@ -120,7 +163,7 @@ impl Document {
             scene.objects.push(Object { id,x: entity.x, y: entity.y,
                 depth_offset: prefab.depth_offset, url: image.clone(),prefab:key });
         }
-        scene.prefabs=prefabs;scene.refresh_collisions(world);
+        scene.prefabs=prefabs;scene.prefab_ids=ids;scene.refresh_collisions(world);
         // Prefer a default WAM start area with a walkable tile.
         if let Some(area) = scene.areas.iter().find(|a| a.properties.iter().any(|p|
             p.get("type").and_then(|v| v.as_str()) == Some("start") &&
@@ -153,7 +196,7 @@ impl Scene{
     }
     pub fn upsert_object(&mut self,id:String,x:i32,y:i32,collection:String,prefab_id:String)->bool{
         if self.objects.len()>=10000&&!self.objects.iter().any(|o|o.id==id){return false;}
-        let key=(collection,prefab_id);
+        let key=self.prefab_ids.get(&prefab_id).cloned().unwrap_or((collection,prefab_id));
         let Some((prefab,url))=self.prefabs.get(&key) else{return false};
         let object=Object{id:id.clone(),x:x as f32,y:y as f32,depth_offset:prefab.depth_offset,url:url.clone(),prefab:key};
         if let Some(old)=self.objects.iter_mut().find(|o|o.id==id){*old=object;}else{self.objects.push(object);}

@@ -354,7 +354,7 @@ impl World {
     }
     pub fn ensure_spawn(&mut self) {
         if self.can_walk(self.spawn.0, self.spawn.1) { return; }
-        if let Some(idx) = self.tiles.iter().enumerate().find(|(i, gid)| **gid != 0 && !self.obstacles[*i]).map(|(i, _)| i) {
+        if let Some(idx) = self.tiles.iter().enumerate().find(|(i, gid)| **gid != 0 && !self.obstacles[*i]).map(|(i, _)| i).or_else(||self.obstacles.iter().position(|v|!*v)) {
             self.spawn = ((idx % self.width) as i32, (idx / self.width) as i32);
         }
     }

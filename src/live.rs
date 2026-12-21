@@ -15,7 +15,7 @@ pub enum Update {
     Move(PeerPosition),
     Leave(i32),
     End(String),
-    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>),
+    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady,
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
     SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
@@ -31,6 +31,7 @@ pub fn retryable(reason:&str)->bool{
         "Join espace interrompu."|"Sortie espace interrompue."|"Espace interrompu."|"Envoi pong impossible."|"ICE indisponible.")
 }
 pub enum Command {
+    ReadyJoin(Option<Position>),
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
@@ -136,20 +137,21 @@ struct Connection {
     token: String,
 }
 
-fn prepare(room: &str, pusher: &str, token: Option<String>, selection: BTreeMap<String,String>) -> Result<Connection, String> {
-    let catalogue=catalogue(room,pusher,token)?;
-    let room = network::validated_url(room)?;
-    let base = catalogue.identity.pusher.clone();
+fn prepare(identity:crate::auth::Identity, textures:Vec<String>, name:&str, initial:Position,view:View) -> Result<Connection, String> {
+    let room = network::validated_url(&identity.room)?;
+    let base = identity.pusher;
     let client=network::http_client()?;
-    let version = network::api_version(&client, &base)?;
-    let selection=if selection.is_empty() { catalogue.default_selection() } else { selection };
-    let textures=catalogue.selected_ids(&selection)?;
+    let version = network::api_version(&client, &base, &room)?;
     let mut socket = network::endpoint(&base, "ws/room")?;
     let scheme = if socket.scheme() == "https" { "wss" } else { "ws" };
     socket.set_scheme(scheme).map_err(|_| "URL WebSocket invalide.")?;
     let mut query = socket.query_pairs_mut();
     query.append_pair("roomId", room.as_str())
-        .append_pair("version", version)
+        .append_pair("version", &version)
+        // Required by pre-nonce servers; ignored by the current pusher.
+        .append_pair("name",name).append_pair("x",&initial.x.to_string()).append_pair("y",&initial.y.to_string())
+        .append_pair("top",&view.top.to_string()).append_pair("bottom",&view.bottom.to_string())
+        .append_pair("left",&view.left.to_string()).append_pair("right",&view.right.to_string()).append_pair("availabilityStatus","1")
         .append_pair("chatID", "").append_pair("roomName", "")
         .append_pair("cameraState", "false").append_pair("microphoneState", "false")
         .append_pair("screenSharingState", "false")
@@ -157,7 +159,7 @@ fn prepare(room: &str, pusher: &str, token: Option<String>, selection: BTreeMap<
         .append_pair("connectionId", &Uuid::new_v4().to_string());
     for id in textures { query.append_pair("characterTextureIds", &id); }
     drop(query);
-    Ok(Connection { url: socket, token: catalogue.identity.token })
+    Ok(Connection { url: socket, token: identity.token })
 }
 
 fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Result<(), String> {
@@ -166,13 +168,13 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
     Ok(())
 }
 
-pub fn start(room: String, pusher: String, name: String, initial: Position, view: View, ctx: egui::Context, token: Option<String>, selection: BTreeMap<String,String>) -> Session {
+pub fn start(identity:crate::auth::Identity, textures:Vec<String>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
     let (stop, cancel) = watch::channel(false);
     let (commands,cmd_rx)=tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
-        let result = prepare(&room, &pusher, token, selection).and_then(|connection| {
+        let result = prepare(identity, textures, &name, initial, view).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;
             rt.block_on(run(connection, name, initial, view, positions, cancel, cmd_rx, &tx, &ctx))
@@ -183,7 +185,7 @@ pub fn start(room: String, pusher: String, name: String, initial: Position, view
 }
 
 async fn run(
-    connection: Connection, name: String, initial: Position, view: View,
+    connection: Connection, name: String, _initial: Position, _view: View,
     mut positions: watch::Receiver<Position>, mut cancel: watch::Receiver<bool>,
     mut commands: tokio::sync::mpsc::Receiver<Command>,
     tx: &SyncSender<Update>, ctx: &egui::Context,
@@ -196,13 +198,17 @@ async fn run(
     let (socket, _) = tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async_with_config(request, Some(config), true))
         .await.map_err(|_| "Délai de connexion WebSocket dépassé.")?
         .map_err(|error|match error{
-            tokio_tungstenite::tungstenite::Error::Io(_)|tokio_tungstenite::tungstenite::Error::ConnectionClosed=> "Réseau WebSocket inaccessible.",
-            _=>"Connexion WebSocket rejetée (version, avatar ou accès).",
+            tokio_tungstenite::tungstenite::Error::Io(_)|tokio_tungstenite::tungstenite::Error::ConnectionClosed=> "Réseau WebSocket inaccessible.".to_owned(),
+            tokio_tungstenite::tungstenite::Error::Http(response)=>format!("Connexion WebSocket : HTTP {}.",response.status()),
+            _=>"Connexion WebSocket rejetée (version, avatar ou accès).".into(),
         })?;
     let (mut sink, mut stream) = socket.split();
     let mut nonce = 1u32;
     let mut incoming = 0u32;
     let mut local_join_requested = false;
+    let mut connected_received=false;
+    let legacy=std::cell::Cell::new(false);
+    let mut wire_known=false;
     let mut joined = false;
     let mut can_edit=false;
     let mut spaces=space::Tracker::default();
@@ -214,8 +220,8 @@ async fn run(
     let mut script_rate=std::time::Instant::now();let mut script_count=0u32;
     let mut matrix_queries=BTreeMap::<i32,String>::new();
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let mut next_out = move |body: Out| {
-        let frame = encode(nonce, body);
+    let mut next_out = |body: Out| {
+        let frame = if legacy.get(){Client{kind:Some(body)}.encode_to_vec()}else{encode(nonce, body)};
         nonce = nonce.wrapping_add(1);
         Message::Binary(frame.into())
     };
@@ -233,6 +239,15 @@ async fn run(
             }
             command = commands.recv() => {
                 let Some(command)=command else {return Ok(())};
+                if let Command::ReadyJoin(position)=&command{
+                    if connected_received&&!local_join_requested&&!joined{
+                        let Some(position)=*position else{return Err("Aucun point de départ autorisé pour ce compte.".into());};
+                        local_join_requested=true;
+                        let viewport=View{left:position.x.saturating_sub(320),top:position.y.saturating_sub(240),right:position.x.saturating_add(320),bottom:position.y.saturating_add(240)};
+                        sink.send(next_out(Out::Join(Join{position:Some(position),viewport:Some(viewport),name:name.clone(),availability:1}))).await.map_err(|_|"Envoi du join impossible.")?;
+                    }
+                    continue;
+                }
                 if !joined {continue;}
                 let mut outgoing=Vec::new();
                 let mut echo=None;
@@ -326,20 +341,34 @@ async fn run(
                 let message = message.ok_or("Serveur déconnecté.")?.map_err(|_| "Transport interrompu.")?;
                 match message {
                     Message::Binary(data) => {
-                        let frame = Inbound::decode(data.as_ref()).map_err(|_| "Trame Protobuf incompatible.")?;
-                        if frame.nonce <= incoming { continue; }
-                        incoming = frame.nonce;
+                        if !wire_known{
+                            // A nonce field uses varint wire type; raw server
+                            // messages use length-delimited oneof fields.
+                            legacy.set(data.first()!=Some(&0x08));
+                            wire_known=true;
+                        }
+                        let payload=if legacy.get(){
+                            decode_legacy(data.as_ref()).map_err(|_|"Trame Protobuf ancienne incompatible.")?
+                        }else{
+                            let frame=Inbound::decode(data.as_ref()).map_err(|_|"Trame Protobuf incompatible.")?;
+                            if frame.nonce<=incoming{continue;}
+                            incoming=frame.nonce;
+                            frame.payload.and_then(|payload|payload.kind)
+                        };
                         deadline = tokio::time::Instant::now() + if joined { Duration::from_secs(65) } else { Duration::from_secs(15) };
-                        match frame.payload.and_then(|payload| payload.kind) {
-                            Some(In::Connected(connected)) if !local_join_requested => {
+                        match payload {
+                            Some(In::Connected(connected)) if !connected_received => {
+                                connected_received=true;
                                 can_edit=connected.can_edit;
                                 notify(tx,ctx,Update::AccessTags(connected.tags))?;
                                 if let Some(mut changes)=connected.changes{changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
-                                local_join_requested = true;
-                                sink.send(next_out(Out::Join(Join { position: Some(initial), viewport: Some(view), name: name.clone(), availability: 1 }))).await
-                                    .map_err(|_| "Envoi du join impossible.")?;
+                                notify(tx,ctx,Update::JoinReady)?;
                             }
-                            Some(In::Joined(user)) if local_join_requested => {
+                            Some(In::Joined(mut user)) if local_join_requested||legacy.get() => {
+                                if legacy.get(){
+                                    notify(tx,ctx,Update::AccessTags(std::mem::take(&mut user.legacy_tags)))?;
+                                    if let Some(mut changes)=user.legacy_changes.take(){changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
+                                }
                                 joined = true;can_edit=user.can_edit;
                                 local_textures=user.textures.clone();
                                 notify(tx, ctx, Update::Joined(user))?;
@@ -402,7 +431,12 @@ async fn run(
                             }
                             Some(In::Expired(_)) => return Err("Identité expirée.".into()),
                             Some(In::InvalidAvatar(_)) => return Err("Avatar refusé.".into()),
-                            Some(In::Rejected(_) | In::Error(_) | In::Duplicate(_) | In::Closed(_)) => return Err("Session refusée ou interrompue par le serveur.".into()),
+                            Some(In::Rejected(screen))=>{
+                                let code=screen.code.map(|v|v.value).filter(|v|!v.is_empty()&&v.len()<=64&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'));
+                                return Err(code.map(|v|format!("Salon refusé par le serveur ({v}).")).unwrap_or_else(||"Salon refusé par le serveur.".into()));
+                            }
+                            Some(In::Duplicate(_))=>return Err("Ce compte est déjà connecté au salon.".into()),
+                            Some(In::Error(_) | In::Closed(_)) => return Err("Session refusée ou interrompue par le serveur.".into()),
                             _ => {}
                         }
                     }
@@ -467,7 +501,7 @@ mod tests {
         let initial = Position { x: 16, y: 16, direction: 2, moving: false };
         let (move_tx, move_rx) = watch::channel(initial);
         let (_stop_tx, stop_rx) = watch::channel(false);
-        let (_commands, cmd_rx)=tokio::sync::mpsc::channel(64);
+        let (commands, cmd_rx)=tokio::sync::mpsc::channel(64);
         let ctx = egui::Context::default();
         let session = async {
             run(Connection { url: url::Url::parse(&format!("ws://{address}")).unwrap(), token: "fixture-token".into() },
@@ -476,6 +510,7 @@ mod tests {
         let movement = async {
             loop {
                 match inbox.try_recv() {
+                    Ok(Update::JoinReady)=>commands.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
                     Ok(Update::Joined(Joined { id: 13, .. })) => break,
                     Ok(_) | Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(5)).await,
                     Err(mpsc::TryRecvError::Disconnected) => panic!("missing join"),
@@ -537,6 +572,7 @@ mod tests {
             let mut received=false;
             loop{
                 match inbox.try_recv(){
+                    Ok(Update::JoinReady)=>cmd.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
                     Ok(Update::SpaceOpened(name,id))=>{assert_eq!(id,"me");cmd.send(Command::Chat{room:name,text:"Bonjour".into(),quote:None}).await.unwrap();}
                     Ok(Update::SpaceEvent(event)) if event.sender=="peer"=>{assert!(matches!(event.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Salut"));received=true;}
                     Ok(Update::SpaceClosed(name)) if name=="bubble"=>{assert!(received);break;}
