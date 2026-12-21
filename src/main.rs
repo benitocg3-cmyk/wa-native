@@ -6,8 +6,11 @@ mod live;
 mod world;
 mod assets;
 mod benchmark;
+mod wam;
+mod sprites;
+mod auth;
 
-use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use world::World;
@@ -24,7 +27,7 @@ fn main() -> eframe::Result<()> {
     };
     eframe::run_native("WA Native", options, Box::new(|cc| {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        Ok(Box::new(NativeApp::new()))
+        Ok(Box::new(NativeApp::new(cc.egui_ctx.clone())))
     }))
 }
 
@@ -37,11 +40,19 @@ struct NativeApp {
     title: String,
     status: String,
     pending: Option<Receiver<Result<network::Preview, String>>>,
+    auth_pending: Option<Receiver<Result<(auth::Identity, network::Preview), String>>>,
+    auth_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    identity: Option<auth::Identity>,
     last_step: Instant,
     meter: benchmark::Meter,
     atlases: Vec<assets::Atlas>,
     missing_atlases: usize,
-    wam_base_only: bool,
+    scene: wam::Scene,
+    cache: sprites::Cache,
+    textures: Vec<protocol::CharacterTexture>,
+    direction: i32,
+    moving: bool,
+    animation_start: Instant,
     zoom: f32,
     loaded: Option<(String, String)>,
     session: Option<live::Session>,
@@ -51,20 +62,67 @@ struct NativeApp {
 }
 
 impl NativeApp {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
         Self {
             world: World::demo(), player: (2, 2), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
-            pending: None,
+            pending: None, auth_pending: None, auth_cancel: None, identity: None,
             last_step: Instant::now(),
-            meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, wam_base_only: false, zoom: 1.0,
+            meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
             loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(),
         }
     }
 
+    fn sign_in(&mut self, ctx: &egui::Context) {
+        let room = self.room.clone();
+        let pusher = self.pusher.clone();
+        let (tx,rx)=mpsc::channel();
+        let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.auth_cancel=Some(cancel.clone());
+        self.auth_pending=Some(rx);
+        self.identity=None;
+        self.loaded=None;
+        self.status="Connexion dans le navigateur système…".into();
+        let ctx=ctx.clone();
+        std::thread::spawn(move || {
+            let result=auth::sign_in(&room,&pusher,cancel).and_then(|identity| {
+                let preview=network::discover_authenticated(&identity)?;
+                Ok((identity,preview))
+            });
+            let _=tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_auth(&mut self, ctx: &egui::Context) {
+        let result=self.auth_pending.as_ref().map(Receiver::try_recv);
+        match result {
+            Some(Ok(Ok((mut identity,preview)))) => {
+                identity.room=preview.room_url.clone();
+                self.identity=Some(identity);
+                self.room=preview.room_url.clone();
+                self.accept_preview(ctx,preview);
+                self.status="Compte connecté · carte chargée.".into();
+                self.auth_pending=None;
+                self.auth_cancel=None;
+            }
+            Some(Ok(Err(e))) => {
+                self.status=e;
+                self.auth_pending=None;
+                self.auth_cancel=None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.status="Connexion interrompue.".into();
+                self.auth_pending=None;
+                self.auth_cancel=None;
+            }
+            _=>{}
+        }
+    }
     fn load(&mut self, ctx: &egui::Context) {
+        self.identity=None;
         let room = self.room.clone();
         let pusher = self.pusher.clone();
         let (tx, rx) = mpsc::channel();
@@ -80,9 +138,10 @@ impl NativeApp {
     fn demo(&mut self) {
         self.disconnect();
         self.loaded = None;
+        self.identity = None;
         self.atlases.clear();
         self.missing_atlases = 0;
-        self.wam_base_only = false;
+        self.scene = wam::Scene::default();
         self.zoom = 1.0;
         self.world = World::demo();
         self.remote = false;
@@ -91,21 +150,26 @@ impl NativeApp {
         self.status = "Hors ligne · aucun serveur contacté".into();
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        let result = self.pending.as_ref().map(Receiver::try_recv);
-        match result {
-            Some(Ok(Ok(preview))) => {
+    fn accept_preview(&mut self,ctx: &egui::Context,preview: network::Preview) {
                 self.title = preview.name;
                 self.world = preview.world;
                 self.atlases.clear();
                 self.atlases = preview.atlases.into_iter().map(|a| a.upload(ctx)).collect();
                 self.missing_atlases = preview.missing_atlases;
-                self.wam_base_only = preview.wam_base_only;
+                self.scene = preview.scene;
+                self.cache = sprites::Cache::new(ctx.clone());
                 self.zoom = 1.0;
                 self.player = self.world.spawn;
                 self.loaded = Some((preview.room_url, preview.pusher_url));
                 self.remote = true;
                 self.status = "Carte chargée · aperçu statique, sans connexion multijoueur".into();
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let result = self.pending.as_ref().map(Receiver::try_recv);
+        match result {
+            Some(Ok(Ok(preview))) => {
+                self.accept_preview(ctx,preview);
                 self.pending = None;
             }
             Some(Ok(Err(e))) => {
@@ -124,11 +188,13 @@ impl NativeApp {
         self.session = None;
         self.joined = false;
         self.peers.clear();
+        self.textures.clear();
+        self.moving = false;
     }
 
     fn location(&self, direction: i32) -> Position {
         Position { x: self.player.0 * self.world.tile_width + self.world.tile_width / 2,
-            y: self.player.1 * self.world.tile_height + self.world.tile_height / 2, direction, moving: false }
+            y: self.player.1 * self.world.tile_height + self.world.tile_height / 2, direction, moving: self.moving }
     }
 
     fn join(&mut self, ctx: &egui::Context) {
@@ -136,7 +202,8 @@ impl NativeApp {
             let initial = self.location(2);
             let viewport = View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
                 right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) };
-            self.session = Some(live::start(room, pusher, self.player_name.trim().to_owned(), initial, viewport, ctx.clone()));
+            let token=self.identity.as_ref().filter(|id| id.room==room && id.pusher==pusher).map(|id|id.token.clone());
+            self.session = Some(live::start(room, pusher, self.player_name.trim().to_owned(), initial, viewport, ctx.clone(), token));
             self.status = "Connexion native expérimentale…".into();
         }
     }
@@ -146,7 +213,8 @@ impl NativeApp {
         if let Some(session) = self.session.as_ref() {
             for _ in 0..256 {
                 match session.inbox.try_recv() {
-                    Ok(live::Update::Joined(_id)) => {
+                    Ok(live::Update::Joined(user)) => {
+                        self.textures = user.textures;
                         self.joined = true;
                         self.status = "Connecté au salon · présence uniquement ; média non implémenté".into();
                     }
@@ -182,15 +250,20 @@ impl NativeApp {
                 if self.world.can_walk(candidate.0, candidate.1) {
                     self.player = candidate;
                     let direction = match delta { (0, -1) => 0, (1, 0) => 1, (0, 1) => 2, _ => 3 };
+                    self.direction = direction;
+                    self.moving = true;
                     if let Some(session) = &self.session { session.move_to(self.location(direction)); }
                 }
                 self.last_step = Instant::now();
             }
             ctx.request_repaint_after(Duration::from_millis(32));
+        } else if self.moving {
+            self.moving = false;
+            if let Some(session) = &self.session { session.move_to(self.location(self.direction)); }
         }
     }
 
-    fn render_world(&self, ui: &mut egui::Ui) {
+    fn render_world(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (_, painter) = ui.allocate_painter(available, egui::Sense::hover());
         let rect = painter.clip_rect();
@@ -248,29 +321,68 @@ impl NativeApp {
                 }
             }
         }
-        for peer in self.peers.values() {
-            if let Some(position) = peer.position {
-                let x = position.x as f32 / self.world.tile_width as f32;
-                let y = position.y as f32 / self.world.tile_height as f32;
-                if x < 0.0 || y < 0.0 || x >= self.world.width as f32 || y >= self.world.height as f32 { continue; }
-                let point = origin + Vec2::new(x * tile, y * tile);
-                painter.circle_filled(point, (tile * 0.28).max(2.0), Color32::from_rgb(241, 174, 85));
-                if tile >= 12.0 { painter.text(point + Vec2::new(0.0, -tile * 0.45), egui::Align2::CENTER_BOTTOM,
-                    &peer.name, egui::FontId::proportional(11.0), Color32::WHITE); }
+        let scale = Vec2::new(tile / self.world.tile_width as f32, tile / self.world.tile_height as f32);
+        let point = |x: f32, y: f32| origin + Vec2::new(x*scale.x, y*scale.y);
+        // Keep only visible textures in the working set, with depth order shared by people and objects.
+        let mut draws: Vec<(f32, egui::Shape)> = Vec::new();
+        for object in &self.scene.objects {
+            let p = point(object.x, object.y);
+            // The margin covers the maximum supported object texture dimensions.
+            if !rect.expand(2048.0 * scale.x.max(scale.y)).contains(p) { continue; }
+            if let Some(texture) = self.cache.get(&object.url) {
+                let [w,h] = texture.size();
+                let target = Rect::from_min_size(p, Vec2::new(w as f32*scale.x,h as f32*scale.y));
+                if !rect.intersects(target) { continue; }
+                let mut mesh = egui::Mesh::with_texture(texture.id());
+                mesh.add_rect_with_uv(target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.)), Color32::WHITE);
+                draws.push((object.y+h as f32+object.depth_offset, egui::Shape::mesh(mesh)));
             }
         }
-        if !self.remote || self.joined {
-            let p = origin + Vec2::new((self.player.0 as f32 + 0.5) * tile, (self.player.1 as f32 + 0.5) * tile);
-            let radius = tile * 0.30;
-            painter.circle_filled(p, radius, Color32::from_rgb(93, 220, 184));
-            painter.circle_stroke(p, radius, Stroke::new(1.5, Color32::WHITE));
+        let base = self.loaded.as_ref().and_then(|(room,_)| url::Url::parse(room).ok());
+        let tick = (self.animation_start.elapsed().as_millis()/100) as usize;
+        let mut avatars = Vec::new();
+        for peer in self.peers.values() {
+            if let Some(p) = peer.position { avatars.push((p, &peer.textures[..], peer.name.as_str(), false)); }
         }
+        if !self.remote || self.joined {
+            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true));
+        }
+        for (position, textures, name, local) in avatars {
+            let p = point(position.x as f32, position.y as f32);
+            if !rect.expand(tile*2.).contains(p) { continue; }
+            let target = Rect::from_center_size(p,Vec2::new(32.*scale.x,32.*scale.y));
+            let row = match position.direction { 0 => 3., 1 => 2., 3 => 1., _ => 0. };
+            let col = if position.moving { [0.,1.,2.,1.][tick%4] } else { 1. };
+            let mut visible = 0;
+            for layer in textures.iter().take(16) {
+                let url = base.as_ref().and_then(|b| b.join(&layer.url).ok()).or_else(|| url::Url::parse(&layer.url).ok());
+                let Some(url) = url else { continue };
+                if base.as_ref().is_some_and(|b| b.scheme()=="https" && url.scheme()!="https") { continue; }
+                let Some(texture) = self.cache.get(url.as_str()) else { continue };
+                let [w,h] = texture.size();
+                if w<96 || h<128 { continue; }
+                let uv = Rect::from_min_max(Pos2::new(col*32./w as f32,row*32./h as f32),Pos2::new((col+1.)*32./w as f32,(row+1.)*32./h as f32));
+                let mut mesh = egui::Mesh::with_texture(texture.id());
+                mesh.add_rect_with_uv(target,uv,Color32::WHITE);
+                draws.push((position.y as f32+16.,egui::Shape::mesh(mesh)));
+                visible += 1;
+            }
+            if visible == 0 {
+                draws.push((position.y as f32+16.,egui::Shape::circle_filled(p,(tile*0.28).max(2.),if local {Color32::from_rgb(93,220,184)} else {Color32::from_rgb(241,174,85)})));
+            }
+            if position.moving { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
+            if tile >= 12. && !local { painter.text(p+Vec2::new(0.,-tile*0.6),egui::Align2::CENTER_BOTTOM,name,egui::FontId::proportional(11.),Color32::WHITE); }
+        }
+        draws.sort_by(|a,b| a.0.total_cmp(&b.0));
+        for (_,shape) in draws { painter.add(shape); }
     }
 }
 
 impl eframe::App for NativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.poll_auth(ctx);
+        self.cache.poll(ctx);
         self.poll_live();
         self.move_player(ctx);
         let scenario = if self.pending.is_some() { "loading" } else if self.joined { "native-room-no-media" }
@@ -286,7 +398,7 @@ impl eframe::App for NativeApp {
             ui.horizontal(|ui| {
                 ui.heading("WA Native");
                 ui.separator();
-                ui.label("Prototype 0.3 · rendu natif et benchmark");
+                ui.label("Développement · rendu natif");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("SANS WEBVIEW").color(Color32::from_rgb(93, 220, 184)));
                 });
@@ -303,16 +415,25 @@ impl eframe::App for NativeApp {
             ui.label("Pusher (optionnel)");
             ui.add(egui::TextEdit::singleline(&mut self.pusher).hint_text("https://…/").desired_width(f32::INFINITY));
             ui.label("Laisse vide : détection automatique.");
-            let enabled = self.pending.is_none() && self.session.is_none() && !self.room.trim().is_empty();
+            let enabled = self.pending.is_none() && self.auth_pending.is_none() && self.session.is_none() && !self.room.trim().is_empty();
             if ui.add_enabled(enabled, egui::Button::new("Charger un aperçu")).clicked() {
                 self.loaded = None;
                 self.load(ctx);
             }
-            if ui.add_enabled(self.pending.is_none(), egui::Button::new("Démonstration locale")).clicked() {
+            if ui.add_enabled(enabled, egui::Button::new("Se connecter à son compte")).clicked() { self.sign_in(ctx); }
+            if self.auth_pending.is_some() {
+                ui.spinner();
+                if ui.button("Annuler la connexion").clicked() {
+                    if let Some(cancel)=self.auth_cancel.take() { cancel.store(true,std::sync::atomic::Ordering::Relaxed); }
+                    self.auth_pending=None;
+                    self.status="Connexion annulée.".into();
+                }
+            }
+            if ui.add_enabled(self.pending.is_none() && self.auth_pending.is_none(), egui::Button::new("Démonstration locale")).clicked() {
                 self.demo();
             }
             if self.pending.is_some() { ui.spinner(); }
-            if self.remote && self.loaded.is_some() {
+            if self.remote && self.loaded.is_some() && self.auth_pending.is_none() {
                 ui.separator();
                 ui.label("Nom public de ton avatar");
                 ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24));
@@ -358,7 +479,27 @@ impl eframe::App for NativeApp {
                     ui.label(format!("{} atlas chargés · {} manquants", self.atlases.len(), self.missing_atlases));
                     ui.add(egui::Slider::new(&mut self.zoom, 1.0..=4.0).text("Zoom"));
                 });
-                if self.wam_base_only { ui.label("WAM : carte de base uniquement (entités et zones non intégrées)."); }
+                if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
+                if self.joined {
+                    let pos = self.location(self.direction);
+                    for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)) {
+                        if !area.name.is_empty() { ui.label(&area.name); }
+                        for prop in &area.properties {
+                            if prop.get("type").and_then(|v| v.as_str())==Some("tooltipPropertyData") {
+                                if let Some(content)=prop.get("content").and_then(|v|v.as_str()) { ui.label(content); }
+                            }
+                            if prop.get("type").and_then(|v|v.as_str())==Some("openWebsite") {
+                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()) {
+                                    let target = self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok())
+                                        .and_then(|base|base.join(link).ok()).and_then(|url|network::validated_url(url.as_str()).ok());
+                                    if let Some(target)=target {
+                                        if ui.button("Ouvrir le site dans le navigateur").clicked() { if let Err(e)=auth::launch(&target) { self.status=e; } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if self.missing_atlases > 0 { ui.label("Atlas non pris en charge : couleurs de remplacement."); }
                 ui.label("Présence expérimentale · collisions simples · pas d’audio/vidéo.");
             } else {

@@ -10,7 +10,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::{header, H
 use uuid::Uuid;
 
 pub enum Update {
-    Joined(i32),
+    Joined(Joined),
     Enter(Peer),
     Move(PeerPosition),
     Leave(i32),
@@ -46,16 +46,16 @@ struct Connection {
     token: String,
 }
 
-fn prepare(room: &str, pusher: &str) -> Result<Connection, String> {
+fn prepare(room: &str, pusher: &str, token: Option<String>) -> Result<Connection, String> {
     let room = network::validated_url(room)?;
     if room.query().is_some() || room.fragment().is_some() { return Err("URL de salon sans jeton requise.".into()); }
     let client = network::http_client()?;
     let base = network::resolve_pusher(&client, &room, pusher)?;
     let version = network::api_version(&client, &base)?;
     let auth_url = network::endpoint(&base, "anonymLogin")?;
-    let identity: Identity = serde_json::from_slice(&network::bytes(client.post(auth_url).send()
+    let identity: Identity = if let Some(token) = token { Identity { token } } else { serde_json::from_slice(&network::bytes(client.post(auth_url).send()
         .map_err(|_| "Connexion anonyme indisponible.")?)?)
-        .map_err(|_| "Réponse d'identité incompatible.")?;
+        .map_err(|_| "Réponse d'identité incompatible.")? };
     // Only the configured pusher receives its own temporary token.
     let mut skins = network::endpoint(&base, "woka/list")?;
     skins.query_pairs_mut().append_pair("roomUrl", room.as_str());
@@ -98,12 +98,12 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
     Ok(())
 }
 
-pub fn start(room: String, pusher: String, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
+pub fn start(room: String, pusher: String, name: String, initial: Position, view: View, ctx: egui::Context, token: Option<String>) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
     let (stop, cancel) = watch::channel(false);
     std::thread::spawn(move || {
-        let result = prepare(&room, &pusher).and_then(|connection| {
+        let result = prepare(&room, &pusher, token).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;
             rt.block_on(run(connection, name, initial, view, positions, cancel, &tx, &ctx))
@@ -165,7 +165,7 @@ async fn run(
                             }
                             Some(In::Joined(user)) if local_join_requested => {
                                 joined = true;
-                                notify(tx, ctx, Update::Joined(user.id))?;
+                                notify(tx, ctx, Update::Joined(user))?;
                             }
                             Some(In::Batch(batch)) => {
                                 for event in batch.events.into_iter().filter_map(|s| s.event) {
@@ -238,7 +238,7 @@ mod tests {
         let movement = async {
             loop {
                 match inbox.try_recv() {
-                    Ok(Update::Joined(13)) => break,
+                    Ok(Update::Joined(Joined { id: 13, .. })) => break,
                     Ok(_) | Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(5)).await,
                     Err(mpsc::TryRecvError::Disconnected) => panic!("missing join"),
                 }

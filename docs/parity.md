@@ -1,0 +1,28 @@
+# Critères de livraison d'un client natif complet
+
+Une compilation ou une connexion WebSocket seule ne constitue pas de parité.
+Le client doit fonctionner sur des instances officielles, authentifiées et anonymes,
+avec des cartes et utilisateurs de référence, sans demander à un utilisateur final de
+valider des prototypes. Aucun de ces critères ne doit être déclaré réussi sans preuve.
+
+| Domaine | Critère de validation |
+|---|---|
+| Connexion | Découverte, redirections, compte, invitations, expiration/reconnexion, déconnexion, droits et versions de serveur prises en charge |
+| Cartes | Tiled/WAM complets, collections et marketplace, entités, collisions, animations, couches, zones et téléportations, mises à jour en temps réel |
+| Avatars | Catalogue, choix et personnalisation, textures ordonnées, animations, mouvement/interpolation et présence |
+| Interactions | Tous les types de propriétés de cartes et d'objets, accès, notifications, statuts, liens, fichiers, actions et scripting des cartes |
+| Conversations | Chat privé/public, salons et historique, présence, pièces jointes, intégration Matrix et SSO selon la configuration |
+| Médias | Micro, caméra, écran, audio spatial/proximité, conférences Jitsi/LiveKit selon le serveur, périphériques, mute, permissions et reconnexion |
+| Édition | Modifications des cartes si autorisées, commandes, synchronisation, annulation et droits |
+| Bureau | Paramètres, raccourcis, notifications système, liens externes, mises à jour et accessibilité |
+| Mémoire | Comparaison avec le client officiel sur le même OS, salle, nombre de participants, état caméra/micro/partage et résolution; médiane et pic de l'arbre de processus au repos et en session de 30 min |
+| Compatibilité | Scénarios reproductibles avec une instance officielle, plusieurs configurations et deux utilisateurs; compilation et exécution sur Windows, Linux et macOS |
+
+## Situation de la branche
+
+Le rendu et une partie du transport sont natifs. L'identité desktop, le rendu des objets
+WAM de collections de fichiers et avatars sont en cours de validation. Les zones avec
+contrôle d'accès ne sont pas autorisées localement sans interprétation des droits.
+Les médias, le chat, les scripts, l'éditeur et la compatibilité complète sont absents.
+Le navigateur système n'est utilisé que pour les liens et l'authentification.
+Les tests unitaires ne prouvent pas la parité, ni l'objectif de RAM.

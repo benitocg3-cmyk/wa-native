@@ -2,9 +2,13 @@
 
 Client de bureau Rust indépendant, expérimental, conçu pour explorer une interopérabilité avec WorkAdventure sans Electron, Chromium, moteur WebView ni navigateur embarqué.
 
-**Statut : prototype v0.3, pas un remplacement complet de WorkAdventure.** Le transport anonyme natif est expérimental et testé contre une fixture locale ; le serveur officiel, l’identité OIDC, les avatars complets, les zones et entités WAM, les scripts, le chat et l’audio/vidéo restent à valider ou implémenter. Aucun résultat RAM comparable n’a encore été mesuré.
+**Statut : développement interne, pas une livraison de parité.** L'objectif est un remplacement fonctionnel complet de WorkAdventure, sans navigateur embarqué et avec une mémoire inférieure à 400 Mo à charge identique. Ce seuil et la compatibilité avec une vraie instance restent à mesurer.
 
-## Tester
+La branche de développement intègre un lecteur WAM avec collections de fichiers, collisions d'entités et zones de départ, un cache borné de sprites chargés à la demande, les textures d'avatars de la session et un adaptateur de connexion desktop avec callback local. Ces fonctionnalités doivent être validées sur une instance de référence. Les zones de droits restent fermées par défaut en l'absence de droits interprétés. Ne pas considérer les artefacts CI comme une version finale.
+
+Les critères de livraison sont recensés dans [docs/parity.md](docs/parity.md).
+
+## Développement et validation interne
 
 Installer Rust stable depuis rustup. Sur Debian/Ubuntu, installer les dépendances natives nécessaires à OpenGL et à X11/Wayland (p. ex. `libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev`).
 
@@ -14,9 +18,9 @@ cargo test
 ```
 
 - **Démonstration locale** : monde de tuiles original, déplacement avec les flèches et collisions locales. Aucun serveur requis.
-- **Aperçu distant** : saisir l'URL de salon ; le pusher est détecté depuis la configuration HTTP de l’instance sans exécuter JavaScript. Un champ optionnel permet de corriger les installations atypiques. Le client résout la salle via GET `map?playUri=...`, puis tente de lire une carte Tiled JSON (orthogonale, finie, données de couches sous forme de tableaux). Les atlas PNG/JPEG/WebP intégrés ou référencés par JSON sont chargés si compatibles, avec rendu par lots et culling ; une couleur de remplacement apparaît pour une texture manquante. Couches Base64/zlib/gzip prises en charge. La carte de base des WAM peut être résolue, sans leurs entités et zones.
+- **Aperçu distant** : saisir l'URL de salon ; le pusher est détecté depuis la configuration HTTP de l’instance sans exécuter JavaScript. Un champ optionnel permet de corriger les installations atypiques. Le client résout la salle via GET `map?playUri=...`, puis tente de lire une carte Tiled JSON (orthogonale, finie, données de couches sous forme de tableaux). Les atlas PNG/JPEG/WebP intégrés ou référencés par JSON sont chargés si compatibles, avec rendu par lots et culling ; une couleur de remplacement apparaît pour une texture manquante. Couches Base64/zlib/gzip prises en charge. Les cartes WAM chargent également les collections de fichiers, les entités résolues, leurs collisions et les zones de départ.
 - **Rejoindre en natif (expérimental)** : après l’aperçu, demander une identité anonyme au pusher sélectionné, choisir un avatar par défaut autorisé et échanger des trames WebSocket/Protobuf natives. Présence, entrées/sorties, position et ping/pong sont implémentés ; pas d’audio/vidéo. Les déplacements restent expérimentaux ; les propriétés de collision simples sont traitées, pas toutes les règles serveur et zones.
-- Aucun mot de passe, permission micro/caméra ni jeton personnel demandé. Le jeton anonyme temporaire reste en RAM. Les salles exigeant une connexion OIDC ne sont pas encore prises en charge.
+- Aucun mot de passe, permission micro/caméra ni jeton personnel demandé. Le jeton anonyme temporaire reste en RAM. Un adaptateur de connexion via le navigateur système est en développement pour les salles OIDC; il ne persiste pas le jeton.
 - Protocole expérimental ciblé : `dev` et version amont `v1.36.1` (empreinte API dérivée des sources étiquetées ; à vérifier sur l’image officielle). Les autres versions sont explicitement refusées plutôt que de simuler la compatibilité.
 - HTTPS obligatoire sauf loopback pour le développement; requêtes réseau sur un thread séparé, délais et taille des réponses bornés.
 

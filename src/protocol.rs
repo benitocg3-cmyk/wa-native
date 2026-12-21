@@ -69,7 +69,15 @@ pub enum In {
     #[prost(message, tag = "42")] Closed(Empty),
 }
 #[derive(Clone, PartialEq, Message)]
-pub struct Joined { #[prost(int32, tag = "4")] pub id: i32 }
+pub struct Joined {
+    #[prost(int32, tag = "4")] pub id: i32,
+    #[prost(message, repeated, tag = "8")] pub textures: Vec<CharacterTexture>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct CharacterTexture {
+    #[prost(string, tag = "1")] pub url: String,
+    #[prost(string, tag = "2")] pub id: String,
+}
 #[derive(Clone, PartialEq, Message)]
 pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
@@ -92,6 +100,7 @@ pub struct PeerPosition {
 pub struct Peer {
     #[prost(int32, tag = "1")] pub id: i32,
     #[prost(string, tag = "3")] pub name: String,
+    #[prost(message, repeated, tag = "4")] pub textures: Vec<CharacterTexture>,
     #[prost(message, optional, tag = "5")] pub position: Option<Position>,
 }
 #[derive(Clone, PartialEq, Message)]
@@ -112,7 +121,7 @@ mod tests {
     fn room_join_confirmation_wire_bytes() {
         let frame = Inbound::decode(&[8, 7, 18, 4, 34, 2, 32, 13][..]).unwrap();
         assert_eq!(frame.nonce, 7);
-        assert!(matches!(frame.payload.unwrap().kind, Some(In::Joined(Joined { id: 13 }))));
+        assert!(matches!(frame.payload.unwrap().kind, Some(In::Joined(Joined { id: 13, .. }))));
     }
     #[test]
     fn unknown_fields_are_ignored() {

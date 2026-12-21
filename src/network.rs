@@ -16,6 +16,7 @@ struct RoomMetadata {
     redirect_url: Option<String>,
     authentication_mandatory: Option<bool>,
     room_name: Option<String>,
+    #[serde(default)] entity_collections_urls: Vec<String>,
 }
 
 pub struct Preview {
@@ -25,13 +26,13 @@ pub struct Preview {
     pub pusher_url: String,
     pub atlases: Vec<crate::assets::AtlasPayload>,
     pub missing_atlases: usize,
-    pub wam_base_only: bool,
+    pub scene: crate::wam::Scene,
 }
 
 pub(crate) fn validated_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value.trim()).map_err(|_| "URL invalide.")?;
     let loopback = match url.host() {
-        Some(Host::Domain("localhost")) => true,
+        Some(Host::Domain(domain)) => domain == "localhost" || domain.ends_with(".localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         _ => false,
@@ -129,7 +130,7 @@ pub fn discover(room: &str, pusher: &str) -> Result<Preview, String> {
     }
     let client = http_client()?;
     let pusher = resolve_pusher(&client, &room_url, pusher)?;
-    discover_inner(&client, room_url, &pusher)
+    discover_inner(&client, room_url, &pusher, None)
 }
 
 pub(crate) fn http_client() -> Result<Client, String> {
@@ -140,16 +141,22 @@ pub(crate) fn http_client() -> Result<Client, String> {
         .build().map_err(|_| "Impossible d'initialiser le client HTTP.".into())
 }
 
-fn discover_inner(client: &Client, mut room_url: Url, pusher: &str) -> Result<Preview, String> {
+pub fn discover_authenticated(identity: &crate::auth::Identity) -> Result<Preview, String> {
+    let client = http_client()?;
+    discover_inner(&client, validated_url(&identity.room)?, &identity.pusher, Some(&identity.token))
+}
+
+fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Option<&str>) -> Result<Preview, String> {
     for _ in 0..5 {
-        let endpoint = metadata_url(pusher, &room_url)?;
+        let mut endpoint = metadata_url(pusher, &room_url)?;
+        if let Some(token) = token { endpoint.query_pairs_mut().append_pair("authToken", token); }
         let response = client.get(endpoint.clone()).send()
             .map_err(|_| "Le pusher est inaccessible. Vérifie son URL.")?;
         let body = bytes(response)?;
         let meta: RoomMetadata = serde_json::from_slice(&body)
             .map_err(|_| "Le pusher n'a pas renvoyé les métadonnées JSON attendues.")?;
-        if meta.authentication_mandatory == Some(true) {
-            return Err("Ce salon requiert une authentification non encore implémentée.".into());
+        if meta.authentication_mandatory == Some(true) && token.is_none() {
+            return Err("Ce salon requiert une connexion au compte.".into());
         }
         if let Some(redirect) = meta.redirect_url {
             let redirected = room_url.join(&redirect).map_err(|_| "Redirection invalide.")?;
@@ -159,28 +166,23 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str) -> Result<Pr
             room_url = validated_url(redirected.as_str())?;
             continue;
         }
-        let mut wam_base_only = false;
-        let map_url = match meta.map_url {
-            Some(url) if !url.is_empty() => room_url.join(&url).map_err(|_| "URL de la carte invalide.")?,
-            _ if meta.wam_url.is_some() => {
-                #[derive(Deserialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Wam { map_url: String }
-                wam_base_only = true;
-                let wam = room_url.join(&meta.wam_url.unwrap()).map_err(|_| "URL WAM invalide.")?;
-                let wam = validated_url(wam.as_str())?;
-                let data = bytes(client.get(wam.clone()).send().map_err(|_| "WAM inaccessible.")?)?;
-                let file: Wam = serde_json::from_slice(&data).map_err(|_| "WAM incompatible.")?;
-                wam.join(&file.map_url).map_err(|_| "Carte WAM invalide.")?
-            }
-            _ => return Err("Aucune carte Tiled exposée par le pusher.".into()),
+        let wam = if let Some(reference) = meta.wam_url.as_deref() {
+            let url = validated_url(room_url.join(reference).map_err(|_| "URL WAM invalide.")?.as_str())?;
+            let document = crate::wam::Document::load(client, &url)?;
+            Some((url, document))
+        } else { None };
+        let map_url = match &wam {
+            Some((url, document)) => document.tiled_url(url)?,
+            None => room_url.join(meta.map_url.as_deref().ok_or("Carte non exposée.")?)
+                .map_err(|_| "URL de carte invalide.")?,
         };
         let map_url = validated_url(map_url.as_str())?;
         let map_bytes = bytes(client.get(map_url.clone()).send().map_err(|_| "Carte inaccessible.")?)?;
         let mut world = World::from_tiled(&map_bytes)?;
         let (atlases, missing_atlases) = crate::assets::load(client, &map_url, &mut world);
+        let scene = wam.map(|(url, document)| document.instantiate(client, &url, &meta.entity_collections_urls, &mut world)).unwrap_or_default();
         return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
-            room_url: room_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, wam_base_only });
+            room_url: room_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, scene });
     }
     Err("Trop de redirections internes.".into())
 }
@@ -195,7 +197,7 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let expected = base.clone();
         let server = std::thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
                 let mut reader = BufReader::new(&socket);
@@ -209,9 +211,11 @@ mod tests {
                 let body = if first.starts_with("GET /map?playUri=") {
                     format!(r#"{{"wamUrl":"{expected}/world.wam"}}"#).into_bytes()
                 } else if first.starts_with("GET /world.wam ") {
-                    br#"{"mapUrl":"room.json"}"#.to_vec()
+                    br#"{"mapUrl":"room.json","entityCollections":[{"url":"collection.json","type":"file"}],"entities":{"desk":{"x":16,"y":16,"prefabRef":{"collectionName":"fixture","id":"desk"}}},"areas":[]}"#.to_vec()
                 } else if first.starts_with("GET /room.json ") {
                     br#"{"width":2,"height":2,"orientation":"orthogonal","tilesets":[{"firstgid":1,"image":"tiles.png","tilewidth":16,"tileheight":16,"columns":1}],"layers":[{"type":"tilelayer","width":2,"height":2,"data":[1,1,1,1]}]}"#.to_vec()
+                } else if first.starts_with("GET /collection.json ") {
+                    br#"{"collectionName":"fixture","collection":[{"id":"desk","imagePath":"desk.png","collisionGrid":[[1]],"depthOffset":3}]}"#.to_vec()
                 } else {
                     assert!(first.starts_with("GET /tiles.png "));
                     let mut image = Cursor::new(Vec::new());
@@ -223,7 +227,10 @@ mod tests {
             }
         });
         let result = discover(&format!("{base}/_/global/room"), &base).unwrap();
-        assert!(result.wam_base_only);
+        assert_eq!(result.scene.objects.len(), 1);
+        assert_eq!(result.scene.unresolved, 0);
+        assert!(result.scene.objects[0].url.ends_with("/desk.png"));
+        assert!(!result.world.can_walk(1,1));
         assert_eq!(result.atlases.len(), 1);
         assert_eq!(result.atlases[0].rgba.len(), 1024);
         server.join().unwrap();
