@@ -13,6 +13,7 @@ mod space;
 mod social;
 mod matrix;
 mod matrix_media;
+mod matrix_relations;
 mod media;
 mod p2p;
 mod capture;

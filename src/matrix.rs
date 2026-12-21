@@ -1,21 +1,21 @@
 //! Native Matrix client. The official SDK processes sync and encrypted events;
 //! authentication is an existing desktop SSO login token, never a password.
-use crate::{auth::MatrixLogin,matrix_media::{self,Attachment,Download}};
+use crate::{auth::MatrixLogin,matrix_media::{self,Attachment,Download},matrix_relations::{self,Event,Relation,Relations,Compose}};
 use eframe::egui;
 use matrix_sdk::{Client, Room, RoomState, config::SyncSettings, room::MessagesOptions,
-    ruma::{RoomId, UserId, events::room::message::{OriginalSyncRoomMessageEvent, RoomMessageEventContent}}};
-use std::{collections::{BTreeMap,VecDeque},time::Duration};
+    ruma::{RoomId, UserId, EventId, events::{AnySyncTimelineEvent,AnySyncEphemeralRoomEvent},serde::Raw}};
+use std::{collections::{BTreeMap,VecDeque},time::{Duration,Instant}};
 
 #[derive(Clone,PartialEq,Eq)]
 pub struct RoomInfo{pub id:String,pub name:String,pub invited:bool}
 #[derive(Clone)]
-pub struct Line{pub id:String,pub sender:String,pub text:String,pub timestamp:u64,pub attachment:Option<Attachment>}
+pub struct Line{pub id:String,pub sender:String,pub text:String,pub timestamp:u64,pub attachment:Option<Attachment>,pub reply:Option<String>,pub editable:bool,pub encrypted:bool,pub redacted:bool}
 enum Update{
-    LoggedIn(String),Rooms(Vec<RoomInfo>),Message(String,Line),
-    History(String,Vec<Line>,Option<String>),Select(String),Error(String),
+    LoggedIn(String),Rooms(Vec<RoomInfo>),Message(String,Event),Typing(String,Vec<String>),
+    History(String,Vec<Event>,Option<String>),Select(String),Error(String),
     Transfer(Result<Option<Download>,String>),
 }
-enum Command{Send(String,String),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool),Upload(String,String),Download(String,Attachment)}
+enum Command{Post(String,serde_json::Value),React(String,String,String),Redact(String,String),Typing(String,bool),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool),Upload(String,String),Download(String,Attachment)}
 struct Worker{
     send:tokio::sync::mpsc::Sender<Command>,
     recv:tokio::sync::mpsc::Receiver<Update>,
@@ -56,15 +56,25 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
     }
     notify(&tx,&ctx,Update::LoggedIn(user));
     let event_tx=tx.clone();let event_ctx=ctx.clone();
-    client.add_event_handler(move |event:OriginalSyncRoomMessageEvent,room:Room|{
+    client.add_event_handler(move |event:Raw<AnySyncTimelineEvent>,room:Room|{
         let tx=event_tx.clone();let ctx=event_ctx.clone();
         async move{
-            if room.state()!=RoomState::Joined{return;}
-            if let Ok(content)=serde_json::to_value(&event.content){
-                let timestamp:u64=event.origin_server_ts.0.into();
-                let value=serde_json::json!({"type":"m.room.message","content":content,"event_id":event.event_id.as_str(),
-                    "sender":event.sender.as_str(),"origin_server_ts":timestamp});
-                if let Some(line)=parse_line(&value){notify(&tx,&ctx,Update::Message(room.room_id().to_string(),line));}
+            if room.state()!=RoomState::Joined||event.json().get().len()>65536{return;}
+            if let Ok(value)=serde_json::from_str(event.json().get()){
+                if let Some(event)=matrix_relations::parse(&value){notify(&tx,&ctx,Update::Message(room.room_id().to_string(),event));}
+            }
+        }
+    });
+    let event_tx=tx.clone();let event_ctx=ctx.clone();
+    client.add_event_handler(move |event:Raw<AnySyncEphemeralRoomEvent>,room:Room|{
+        let tx=event_tx.clone();let ctx=event_ctx.clone();
+        async move{
+            if room.state()!=RoomState::Joined||event.json().get().len()>65536{return;}
+            if let Ok(value)=serde_json::from_str::<serde_json::Value>(event.json().get()){
+                if value.get("type").and_then(|v|v.as_str())==Some("m.typing"){
+                    let users=value.pointer("/content/user_ids").and_then(|v|v.as_array()).into_iter().flatten().filter_map(|v|v.as_str()).take(100).map(|s|s.chars().take(200).collect()).collect();
+                    notify(&tx,&ctx,Update::Typing(room.room_id().to_string(),users));
+                }
             }
         }
     });
@@ -145,12 +155,27 @@ async fn handle(client:&Client,command:Command,tx:&tokio::sync::mpsc::Sender<Upd
             }.await;
             let _=tx.send(Update::Transfer(result)).await;ctx.request_repaint();
         }
-        Command::Send(id,text)=>{
+        Command::Post(id,content)=>{
             let room=find(client,&id)?;
             if room.state()!=RoomState::Joined{return Err("Rejoins d'abord ce salon.".into());}
-            if text.trim().is_empty() || text.len()>16384{return Err("Message vide ou trop long.".into());}
-            // SDK checks encryption state and encrypts before sending when required.
-            room.send(RoomMessageEventContent::text_plain(text)).await.map_err(|_|"Message non envoyé.".to_owned())?;
+            if content.get("body").and_then(|v|v.as_str()).is_none_or(|t|t.trim().is_empty()||t.len()>20000)||serde_json::to_string(&content).map_or(true,|s|s.len()>40000){return Err("Message vide ou trop long.".into());}
+            // Matrix SDK encrypts message-like events when required by the room.
+            room.send_raw("m.room.message",content).await.map_err(|_|"Message non envoyé.".to_owned())?;
+        }
+        Command::React(id,target,key)=>{
+            let room=find(client,&id)?;
+            if room.state()!=RoomState::Joined||!matrix_relations::valid_id(&target)||key.is_empty()||key.len()>64{return Err("Réaction invalide.".into());}
+            room.send_raw("m.reaction",serde_json::json!({"m.relates_to":{"rel_type":"m.annotation","event_id":target,"key":key}})).await
+                .map_err(|_|"Réaction non envoyée.".to_owned())?;
+        }
+        Command::Redact(id,target)=>{
+            let room=find(client,&id)?;
+            if room.state()!=RoomState::Joined||!matrix_relations::valid_id(&target){return Err("Message invalide.".into());}
+            let event_id=EventId::parse(target).map_err(|_|"Événement Matrix invalide.")?;
+            room.redact(&event_id,None,None).await.map_err(|_|"Suppression refusée.".to_owned())?;
+        }
+        Command::Typing(id,typing)=>{
+            if let Ok(room)=find(client,&id){let _=room.typing_notice(typing).await;}
         }
         Command::Direct(user)=>{
             let user=UserId::parse(user).map_err(|_|"Identifiant Matrix invalide.")?;
@@ -179,9 +204,10 @@ async fn handle(client:&Client,command:Command,tx:&tokio::sync::mpsc::Sender<Upd
             let result=room.messages(options).await.map_err(|_|"Historique indisponible.")?;
             let mut lines=Vec::new();
             for event in result.chunk{
+                if event.raw().json().get().len()>65536{continue;}
                 // SDK exposes a decrypted event when its keys are available; ciphertext is never rendered as text.
                 if let Ok(value)=serde_json::from_str::<serde_json::Value>(event.raw().json().get()){
-                    if let Some(line)=parse_line(&value){lines.push(line);}
+                    if let Some(event)=matrix_relations::parse(&value){lines.push(event);}
                 }
             }
             notify(tx,ctx,Update::History(id,lines,result.end));
@@ -189,19 +215,8 @@ async fn handle(client:&Client,command:Command,tx:&tokio::sync::mpsc::Sender<Upd
     }
     Ok(())
 }
-fn parse_line(v:&serde_json::Value)->Option<Line>{
-    let kind=v.get("type")?.as_str()?;
-    let id=v.get("event_id")?.as_str()?.to_owned();
-    let sender=v.get("sender")?.as_str()?.chars().take(200).collect();
-    let timestamp=v.get("origin_server_ts").and_then(|v|v.as_u64()).unwrap_or_default();
-    let attachment=if kind=="m.room.message"{Attachment::from_content(v.get("content")?)}else{None};
-    let text=match kind{
-        "m.room.message"=>v.get("content")?.get("body")?.as_str()?.chars().take(4000).collect(),
-        "m.room.encrypted"=>"[Message chiffré : clé de cette session indisponible]".into(),
-        _=>return None,
-    };
-    Some(Line{id,sender,text,timestamp,attachment})
-}
+#[cfg(test)]
+fn parse_line(value:&serde_json::Value)->Option<Line>{match matrix_relations::parse(value)?{Event::Line(line)=>Some(line),_=>None}}
 
 #[derive(Default)]
 pub struct MatrixUi{
@@ -211,6 +226,8 @@ pub struct MatrixUi{
     selected:Option<String>,
     messages:BTreeMap<String,VecDeque<Line>>,
     pagination:BTreeMap<String,Option<String>>,
+    relations:BTreeMap<String,Relations>,typing:BTreeMap<String,(Vec<String>,Instant)>,
+    compose:Option<Compose>,typing_room:Option<String>,last_typed:Option<Instant>,last_typing:Option<Instant>,
     draft:String,
     recipient:String,
     status:String,
@@ -227,7 +244,10 @@ impl MatrixUi{
     pub fn connected(&self)->bool{self.worker.is_some()}
     pub fn note(&mut self,note:String){self.status=note;}
     pub fn poll(&mut self,ctx:&egui::Context){
-        if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();}
+        if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.stop_typing();}
+        if self.last_typed.is_some_and(|t|t.elapsed()>Duration::from_secs(4)){self.stop_typing();}
+        self.typing.retain(|_,(_,at)|at.elapsed()<Duration::from_secs(10));
+        if self.last_typed.is_some()||!self.typing.is_empty(){ctx.request_repaint_after(Duration::from_millis(250));}
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{for _ in 0..256{match worker.recv.try_recv(){Ok(update)=>updates.push(update),Err(_)=>break}}}
         for update in updates{
@@ -235,22 +255,28 @@ impl MatrixUi{
                 Update::LoggedIn(user)=>{self.user=Some(user);self.status="Matrix connecté".into();}
                 Update::Rooms(rooms)=>{
                     self.messages.retain(|id,_|rooms.iter().any(|r|&r.id==id));
+                    self.relations.retain(|id,_|rooms.iter().any(|r|&r.id==id));
+                    self.typing.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.rooms=rooms;
                     if self.selected.as_ref().is_none_or(|id|!self.rooms.iter().any(|r|&r.id==id)){
-                        self.selected=self.rooms.first().map(|r|r.id.clone());
+                        self.stop_typing();self.compose=None;self.draft.clear();self.selected=self.rooms.first().map(|r|r.id.clone());
                     }
                 }
-                Update::Message(id,line)=>self.insert(id,line),
+                Update::Message(id,event)=>self.insert_event(id,event,false),
+                Update::Typing(id,users)=>{
+                    let users=users.into_iter().filter(|u|self.user.as_ref()!=Some(u)).collect::<Vec<_>>();
+                    if users.is_empty(){self.typing.remove(&id);}else if self.typing.len()<40||self.typing.contains_key(&id){self.typing.insert(id,(users,Instant::now()));}
+                }
                 Update::History(id,lines,next)=>{
                     self.pending_history=false;
                     self.pagination.insert(id.clone(),next);
-                    for line in lines{self.insert_history(id.clone(),line);}
+                    for event in lines{self.insert_event(id.clone(),event,true);}
                     if let Some(messages)=self.messages.get_mut(&id){
                         messages.make_contiguous().sort_by(|a,b|a.timestamp.cmp(&b.timestamp).then(a.id.cmp(&b.id)));
                         while messages.len()>100{messages.pop_back();}
                     }
                 }
-                Update::Select(id)=>{self.selected=Some(id);self.visible=true;}
+                Update::Select(id)=>{self.stop_typing();self.compose=None;self.draft.clear();self.selected=Some(id);self.visible=true;}
                 Update::Error(error)=>{self.status=error;self.pending_history=false;}
                 Update::Transfer(result)=>{
                     self.transfer_pending=false;
@@ -272,23 +298,41 @@ impl MatrixUi{
     fn room_buffer(&mut self,id:String)->&mut VecDeque<Line>{
         if !self.messages.contains_key(&id) && self.messages.len()>=40{
             if let Some(evict)=self.messages.keys().find(|key|self.selected.as_ref()!=Some(*key)).cloned(){
-                self.messages.remove(&evict);self.pagination.remove(&evict);
+                self.messages.remove(&evict);self.pagination.remove(&evict);self.relations.remove(&evict);self.typing.remove(&evict);
             }
         }
         self.messages.entry(id).or_default()
     }
-    fn insert_history(&mut self,id:String,line:Line){
-        let room=self.room_buffer(id);
-        if let Some(old)=room.iter_mut().find(|m|m.id==line.id){*old=line;return;}
-        room.push_back(line);
+    fn insert_event(&mut self,id:String,event:Event,history:bool){
+        match event{
+            Event::Relation(relation)=>{
+                let _=self.room_buffer(id.clone());
+                if let Relation::Redact{target}=&relation{
+                    if let Some(line)=self.messages.get_mut(&id).and_then(|room|room.iter_mut().find(|line|&line.id==target)){
+                        line.text.clear();line.attachment=None;line.redacted=true;
+                    }
+                    if self.selected.as_ref()==Some(&id)&&self.compose.as_ref().is_some_and(|c|c.target()==target){self.compose=None;self.draft.clear();}
+                }
+                self.relations.entry(id).or_default().insert(relation);
+            }
+            Event::Line(mut line)=>{
+                if self.relations.get(&id).is_some_and(|r|r.is_redacted(&line.id)){line.text.clear();line.attachment=None;line.redacted=true;}
+                let room=self.room_buffer(id);
+                if let Some(old)=room.iter_mut().find(|m|m.id==line.id){
+                    if !old.redacted&&(!line.encrypted||old.encrypted){*old=line;}
+                    return;
+                }
+                room.push_back(line);
+                if !history{
+                    room.make_contiguous().sort_by(|a,b|a.timestamp.cmp(&b.timestamp).then(a.id.cmp(&b.id)));
+                    while room.len()>100{room.pop_front();}
+                }
+            }
+        }
     }
-    fn insert(&mut self,id:String,line:Line){
-        let room=self.room_buffer(id);
-        if let Some(old)=room.iter_mut().find(|m|m.id==line.id){*old=line;return;}
-        room.push_back(line);
-        room.make_contiguous().sort_by(|a,b|a.timestamp.cmp(&b.timestamp).then(a.id.cmp(&b.id)));
-        // Bounded working set; file contents are never retained in message history.
-        while room.len()>100{room.pop_front();}
+    fn stop_typing(&mut self){
+        if let Some(room)=self.typing_room.take(){self.send(Command::Typing(room,false));}
+        self.last_typed=None;self.last_typing=None;
     }
     fn send(&mut self,command:Command)->bool{
         if let Some(worker)=&self.worker{
@@ -325,7 +369,7 @@ impl MatrixUi{
                         ui.selectable_value(&mut self.selected,Some(room.id.clone()),if room.invited{format!("Invitation : {}",room.name)}else{room.name.clone()});
                     }
                 });
-            if old!=self.selected{self.draft.clear();self.upload_open=false;self.upload_path.clear();}
+            if old!=self.selected{self.stop_typing();self.compose=None;self.draft.clear();self.upload_open=false;self.upload_path.clear();}
             let Some(id)=self.selected.clone() else{return};
             let invited=self.rooms.iter().find(|r|r.id==id).is_some_and(|r|r.invited);
             if invited{
@@ -343,19 +387,59 @@ impl MatrixUi{
                 let from=self.pagination.get(&id).cloned().flatten();
                 self.pending_history=self.send(Command::History(id.clone(),from));
             }
-            let mut download=None;
-            let height=(ui.available_height()-if self.upload_open{175.}else{105.}).max(60.);
+            let mut download=None;let mut compose=None;let mut command=None;
+            let height=(ui.available_height()-if self.upload_open{190.}else{130.}).max(60.);
             egui::ScrollArea::vertical().stick_to_bottom(true).max_height(height).show(ui,|ui|{
                 if let Some(messages)=self.messages.get(&id){
+                    let empty=Relations::default();let relations=self.relations.get(&id).unwrap_or(&empty);
+                    let own=self.user.as_deref().unwrap_or("");
                     for line in messages{
-                        ui.strong(&line.sender);ui.label(&line.text);
-                        if let Some(a)=&line.attachment{
-                            if ui.add_enabled(!self.transfer_pending&&a.allowed(),egui::Button::new(format!("Télécharger {}",a.label()))).clicked(){download=Some(a.clone());}
-                        }
-                        ui.add_space(6.);
+                        ui.push_id(&line.id,|ui|{
+                            let redacted=line.redacted||relations.is_redacted(&line.id);
+                            let (text,edited)=relations.text(line);
+                            ui.strong(&line.sender);
+                            if let Some(reply)=line.reply.as_ref(){
+                                let quoted=messages.iter().find(|m|&m.id==reply).map(|m|relations.text(m).0.chars().take(100).collect::<String>()).unwrap_or("Message précédent".into());
+                                if !redacted{ui.weak(format!("↪ {quoted}"));}
+                            }
+                            ui.label(text);if edited{ui.small("modifié");}
+                            if !redacted{
+                                if let Some(a)=&line.attachment{
+                                    if ui.add_enabled(!self.transfer_pending&&a.allowed(),egui::Button::new(format!("Télécharger {}",a.label()))).clicked(){download=Some(a.clone());}
+                                }
+                                if !line.encrypted{
+                                    let reactions=relations.reactions(line,own);
+                                    ui.horizontal_wrapped(|ui|{
+                                        for key in ["👍","❤️","😂"]{
+                                            let (count,reacted)=reactions.get(key).cloned().unwrap_or_default();
+                                            if ui.add(egui::Button::new(format!("{key} {count}")).selected(reacted.is_some()).small()).clicked(){
+                                                command=Some(if let Some(event)=reacted{Command::Redact(id.clone(),event)}else{Command::React(id.clone(),line.id.clone(),key.into())});
+                                            }
+                                        }
+                                        for (key,(count,reacted)) in reactions.iter().filter(|(k,_)|!matches!(k.as_str(),"👍"|"❤️"|"😂")){
+                                            if ui.add(egui::Button::new(format!("{key} {count}")).selected(reacted.is_some()).small()).clicked(){
+                                                command=Some(if let Some(event)=reacted{Command::Redact(id.clone(),event.clone())}else{Command::React(id.clone(),line.id.clone(),key.clone())});
+                                            }
+                                        }
+                                        if ui.small_button("Répondre").clicked(){
+                                            compose=Some((Compose::Reply{target:line.id.clone(),sender:line.sender.clone(),excerpt:text.chars().take(240).collect()},None));
+                                        }
+                                        if line.sender==own{
+                                            ui.menu_button("⋯",|ui|{
+                                                if line.editable&&ui.button("Modifier").clicked(){compose=Some((Compose::Edit{target:line.id.clone()},Some(text.to_owned())));ui.close_menu();}
+                                                if ui.button("Supprimer définitivement").clicked(){command=Some(Command::Redact(id.clone(),line.id.clone()));ui.close_menu();}
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                            ui.add_space(6.);
+                        });
                     }
                 }
             });
+            if let Some(command)=command{self.send(command);}
+            if let Some((new,text))=compose{self.compose=Some(new);if let Some(text)=text{self.draft=text;}}
             if let Some(a)=download{
                 if self.send(Command::Download(id.clone(),a)){
                     self.downloaded=None;self.download_texture=None;self.transfer_pending=true;
@@ -374,10 +458,24 @@ impl MatrixUi{
                     }
                 }
             }
+            if let Some(compose)=&self.compose{
+                let label=compose.label();
+                ui.horizontal(|ui|{ui.small(label);if ui.small_button("Annuler").clicked(){self.compose=None;}});
+            }
+            if self.typing.get(&id).is_some_and(|(users,_)|!users.is_empty()){ui.small("Quelqu’un écrit…");}
             let response=ui.add(egui::TextEdit::singleline(&mut self.draft).hint_text("Message…").char_limit(4000).desired_width(f32::INFINITY));
+            if response.changed(){
+                if self.draft.trim().is_empty(){self.stop_typing();}
+                else{
+                    self.last_typed=Some(Instant::now());
+                    if self.last_typing.is_none_or(|t|t.elapsed()>Duration::from_secs(3))&&self.send(Command::Typing(id.clone(),true)){
+                        self.typing_room=Some(id.clone());self.last_typing=Some(Instant::now());
+                    }
+                }
+            }
             let enter=response.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
             if (enter||ui.add_enabled(!self.draft.trim().is_empty(),egui::Button::new("Envoyer")).clicked())&&!self.draft.trim().is_empty(){
-                if self.send(Command::Send(id,self.draft.trim().to_owned())){self.draft.clear();response.request_focus();}
+                if self.send(Command::Post(id,matrix_relations::message(self.draft.trim(),self.compose.as_ref()))){self.draft.clear();self.compose=None;self.stop_typing();response.request_focus();}
             }
         });
     }

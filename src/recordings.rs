@@ -261,7 +261,7 @@ mod tests{
     use super::*;
     #[test]fn request_scope_and_wire(){
         assert!(!name("../x.mp4"));assert!(name("recording-2026.mp4"));
-        assert!(Request::Delete("../x").query().is_none());
+        assert!(Request::Delete("../x".into()).query().is_none());
         let Some(crate::space::QueryKind::RecordingList(list))=Request::List.query()else{panic!()};
         assert!(list.uuid.is_none());
         let list=ListAnswer{recordings:vec![Recording{video_file:Some(VideoFile{key:"user/file.mp4".into(),filename:"file.mp4".into(),size:Some(12)}),..Default::default()}]};
