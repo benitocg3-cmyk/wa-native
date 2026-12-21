@@ -83,6 +83,9 @@ struct NativeApp {
     loaded: Option<(String, String)>,
     session: Option<live::Session>,
     joined: bool,
+    reconnect_at:Option<Instant>,
+    reconnect_attempt:u8,
+    joined_at:Option<Instant>,
     player_name: String,
     peers: BTreeMap<i32, protocol::Peer>,
     social: social::Social,
@@ -107,7 +110,7 @@ impl NativeApp {
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
+            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
 
@@ -144,6 +147,7 @@ impl NativeApp {
         }
     }
     fn sign_in(&mut self, ctx: &egui::Context) {
+        self.reconnect_at=None;self.reconnect_attempt=0;
         self.clear_catalogue();
         self.matrix.clear();
         self.matrix_announced=None;
@@ -195,6 +199,7 @@ impl NativeApp {
         }
     }
     fn load(&mut self, ctx: &egui::Context) {
+        self.reconnect_at=None;self.reconnect_attempt=0;
         self.join_after_load=false;self.travel_area=None;self.travel_selection=None;
         self.clear_catalogue();
         self.identity=None;self.account_connected=false;
@@ -303,6 +308,7 @@ impl NativeApp {
     }
     fn disconnect(&mut self) {
         self.session = None;
+        self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
         self.script.clear();self.script_path=None;self.outline=None;self.map_audio.clear();
         self.joined = false;
         self.peers.clear();
@@ -343,7 +349,7 @@ impl NativeApp {
                 match session.inbox.try_recv() {
                     Ok(live::Update::Joined(user)) => {
                         self.textures = user.textures;
-                        self.joined = true;
+                        self.joined = true;self.joined_at=Some(Instant::now());self.reconnect_at=None;
                         self.social.reset();
                         self.social.self_id=user.id;self.editor.allowed=user.can_edit;
                         if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;session.move_to(self.location(self.direction));}
@@ -406,7 +412,21 @@ impl NativeApp {
                 }
             }
         }
-        if let Some(reason) = ended { self.disconnect(); self.status = reason; }
+        if let Some(reason) = ended {
+            let retry=(self.joined||self.reconnect_attempt>0)&&live::retryable(&reason)&&self.reconnect_attempt<5&&self.loaded.is_some();
+            let attempt=self.reconnect_attempt+1;
+            self.disconnect();
+            if retry{
+                // Cached map and avatar remain; the server will send fresh access tags.
+                // Microphone, camera and screen are not silently reactivated.
+                let delay=Duration::from_secs(2u64.pow(u32::from(attempt-1)));
+                self.reconnect_attempt=attempt;self.reconnect_at=Some(Instant::now()+delay);
+                self.world.ensure_spawn();if !self.world.can_walk(self.player.0,self.player.1){self.player=self.world.spawn;}
+                self.status=format!("Connexion perdue · reconnexion {attempt}/5 dans {} s",delay.as_secs());ctx.request_repaint_after(delay);
+            }else{self.status=reason;}
+        }
+        if self.joined_at.is_some_and(|at|at.elapsed()>Duration::from_secs(30)){self.reconnect_attempt=0;}
+
     }
 
     fn poll_script(&mut self,ctx:&egui::Context){
@@ -667,6 +687,10 @@ impl eframe::App for NativeApp {
         if self.join_after_load && self.catalogue.is_some() && self.loaded.is_some() && self.session.is_none(){self.join_after_load=false;self.join(ctx);}
         self.cache.poll(ctx);
         self.poll_live(ctx);
+        if let Some(at)=self.reconnect_at{
+            if Instant::now()>=at&&self.session.is_none(){self.reconnect_at=None;self.join(ctx);}
+            else{ctx.request_repaint_after(at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));}
+        }
         self.matrix.poll();
         if let Some(session)=&self.session{
             if self.joined{
@@ -741,7 +765,7 @@ impl eframe::App for NativeApp {
             ui.label("Pusher (optionnel)");
             ui.add(egui::TextEdit::singleline(&mut self.pusher).hint_text("https://…/").desired_width(f32::INFINITY));
             ui.label("Laisse vide : détection automatique.");
-            let enabled = self.pending.is_none() && self.auth_pending.is_none() && self.session.is_none() && !self.room.trim().is_empty();
+            let enabled = self.pending.is_none() && self.auth_pending.is_none() && self.session.is_none()&&self.reconnect_at.is_none() && !self.room.trim().is_empty();
             if ui.add_enabled(enabled, egui::Button::new("Charger un aperçu")).clicked() {
                 self.loaded = None;
                 self.load(ctx);
@@ -810,8 +834,9 @@ impl eframe::App for NativeApp {
                     } else if self.catalogue_pending.is_none() {
                         if ui.button("Relancer le catalogue").clicked(){self.load_catalogue(ctx);}
                     }
-                    let ready=!self.player_name.trim().is_empty() && self.catalogue.is_some();
-                    if ui.add_enabled(ready, egui::Button::new("Rejoindre en natif (expérimental)")).clicked() { self.join(ctx); }
+                    if self.reconnect_at.is_some()&&ui.button("Annuler la reconnexion").clicked(){self.reconnect_at=None;self.reconnect_attempt=0;self.status="Déconnecté.".into();}
+                    let ready=!self.player_name.trim().is_empty() && self.catalogue.is_some()&&self.reconnect_at.is_none();
+                    if ui.add_enabled(ready, egui::Button::new("Rejoindre en natif (expérimental)")).clicked() { self.reconnect_attempt=0;self.join(ctx); }
                 } else {
                     if ui.button("Déconnecter").clicked() { self.disconnect(); self.status = "Déconnecté.".into(); }
                     ui.label(format!("{} personnes visibles", self.peers.len()));

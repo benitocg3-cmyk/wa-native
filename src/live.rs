@@ -22,6 +22,14 @@ pub enum Update {
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
 }
 
+/// Only transport failures are retryable. Refused identities, duplicate sessions,
+/// protocol versions and permission errors are deliberately not retried.
+pub fn retryable(reason:&str)->bool{
+    matches!(reason,"Aucune réponse attendue du serveur."|"Envoi interrompu."|"Serveur déconnecté."|
+        "Transport interrompu."|"Connexion interrompue."|"Délai de connexion WebSocket dépassé."|
+        "Réseau WebSocket inaccessible."|"Serveur momentanément indisponible."|"Envoi du join impossible."|
+        "Join espace interrompu."|"Sortie espace interrompue."|"Espace interrompu."|"Envoi pong impossible."|"ICE indisponible.")
+}
 pub enum Command {
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
@@ -187,7 +195,10 @@ async fn run(
     let config = WebSocketConfig::default().read_buffer_size(16 * 1024).write_buffer_size(8 * 1024).max_write_buffer_size(256 * 1024).max_message_size(Some(2 * 1024 * 1024)).max_frame_size(Some(2 * 1024 * 1024));
     let (socket, _) = tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async_with_config(request, Some(config), true))
         .await.map_err(|_| "Délai de connexion WebSocket dépassé.")?
-        .map_err(|_| "Connexion WebSocket rejetée (version, avatar ou accès).")?;
+        .map_err(|error|match error{
+            tokio_tungstenite::tungstenite::Error::Io(_)|tokio_tungstenite::tungstenite::Error::ConnectionClosed=> "Réseau WebSocket inaccessible.",
+            _=>"Connexion WebSocket rejetée (version, avatar ou accès).",
+        })?;
     let (mut sink, mut stream) = socket.split();
     let mut nonce = 1u32;
     let mut incoming = 0u32;
@@ -396,7 +407,10 @@ async fn run(
                         }
                     }
                     Message::Ping(data) => { sink.send(Message::Pong(data)).await.map_err(|_| "Connexion interrompue.")?; }
-                    Message::Close(_) => return Ok(()),
+                    Message::Close(frame) => {
+                        let code=frame.map(|f|u16::from(f.code));
+                        return if matches!(code,Some(1001|1006|1011|1012|1013|1014)){Err("Serveur momentanément indisponible.".into())}else{Ok(())};
+                    },
                     _ => {}
                 }
             }
