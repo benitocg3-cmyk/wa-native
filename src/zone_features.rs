@@ -152,7 +152,7 @@ fn destination(world:&World,player:(i32,i32),bounds:(f32,f32,f32,f32),object:boo
 mod tests{
     #[test]fn visual_respects_zone_and_smallest_focus(){
         let a=serde_json::from_str(r#"{"x":0,"y":0,"width":200,"height":200,"properties":[{"type":"focusable","zoom_margin":20}]}"#).unwrap();
-        let b=serde_json::from_str(r#"{"x":20,"y":20,"width":60,"height":40,"properties":[{"type":"focusable"},{"type":"highlight","color":"#124578"}]}"#).unwrap();
+        let b=serde_json::from_str(r##"{"x":20,"y":20,"width":60,"height":40,"properties":[{"type":"focusable"},{"type":"highlight","color":"#124578"}]}"##).unwrap();
         let scene=crate::wam::Scene{areas:vec![a,b],..Default::default()};
         let v=super::visual(&scene,(30.,30.));assert_eq!(v.focus.unwrap().size,(60.,40.));assert_eq!(v.highlight.unwrap().rgb,[18,69,120]);
         assert!(super::visual(&scene,(250.,250.)).focus.is_none());
