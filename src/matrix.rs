@@ -10,6 +10,22 @@ use std::{collections::{BTreeMap,VecDeque},time::{Duration,Instant}};
 pub struct RoomInfo{pub id:String,pub name:String,pub invited:bool}
 #[derive(Clone)]
 pub struct Line{pub id:String,pub sender:String,pub text:String,pub timestamp:u64,pub attachment:Option<Attachment>,pub reply:Option<String>,pub editable:bool,pub encrypted:bool,pub redacted:bool}
+const ROOM_HISTORY_BYTES:usize=384*1024;
+const TOTAL_HISTORY_BYTES:usize=8*1024*1024;
+impl Line{
+    fn retained_bytes(&self)->usize{
+        std::mem::size_of::<Self>()+self.id.capacity()+self.sender.capacity()+self.text.capacity()+self.reply.as_ref().map_or(0,String::capacity)+self.attachment.as_ref().map_or(0,Attachment::retained_bytes)
+    }
+}
+fn trim_lines(lines:&mut VecDeque<Line>,oldest:bool){
+    let mut bytes=lines.iter().map(Line::retained_bytes).sum::<usize>();
+    while lines.len()>100||bytes>ROOM_HISTORY_BYTES{
+        let old=if oldest{lines.pop_front()}else{lines.pop_back()};
+        if let Some(line)=old{bytes=bytes.saturating_sub(line.retained_bytes());}else{break;}
+    }
+    if lines.capacity()>lines.len().saturating_mul(2).max(16){lines.shrink_to_fit();}
+}
+
 enum Update{
     LoggedIn(String),Rooms(Vec<RoomInfo>),Message(String,Event),Typing(String,Vec<String>),
     History(String,Vec<Event>,Option<String>),Select(String),Error(String),
@@ -250,12 +266,14 @@ impl MatrixUi{
         if self.last_typed.is_some()||!self.typing.is_empty(){ctx.request_repaint_after(Duration::from_millis(250));}
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{for _ in 0..256{match worker.recv.try_recv(){Ok(update)=>updates.push(update),Err(_)=>break}}}
+        let received=!updates.is_empty();
         for update in updates{
             match update{
                 Update::LoggedIn(user)=>{self.user=Some(user);self.status="Matrix connecté".into();}
                 Update::Rooms(rooms)=>{
                     self.messages.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.relations.retain(|id,_|rooms.iter().any(|r|&r.id==id));
+                    self.pagination.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.typing.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.rooms=rooms;
                     if self.selected.as_ref().is_none_or(|id|!self.rooms.iter().any(|r|&r.id==id)){
@@ -273,7 +291,7 @@ impl MatrixUi{
                     for event in lines{self.insert_event(id.clone(),event,true);}
                     if let Some(messages)=self.messages.get_mut(&id){
                         messages.make_contiguous().sort_by(|a,b|a.timestamp.cmp(&b.timestamp).then(a.id.cmp(&b.id)));
-                        while messages.len()>100{messages.pop_back();}
+                        trim_lines(messages,false);
                     }
                 }
                 Update::Select(id)=>{self.stop_typing();self.compose=None;self.draft.clear();self.selected=Some(id);self.visible=true;}
@@ -294,12 +312,28 @@ impl MatrixUi{
                 }
             }
         }
+        if received{self.trim_memory();}
+    }
+    fn evict_room(&mut self,id:&str){
+        self.messages.remove(id);self.pagination.remove(id);self.relations.remove(id);self.typing.remove(id);
+    }
+    fn stale_room(&self)->Option<String>{
+        self.messages.iter().filter(|(id,_)|self.selected.as_ref()!=Some(*id))
+            .min_by_key(|(_,lines)|lines.back().map_or(0,|line|line.timestamp))
+            .map(|(id,_)|id.clone())
+    }
+    fn trim_memory(&mut self){
+        let cost=|lines:&VecDeque<Line>|lines.iter().map(Line::retained_bytes).sum::<usize>();
+        let mut bytes=self.messages.values().map(cost).sum::<usize>();
+        while bytes>TOTAL_HISTORY_BYTES{
+            let Some(id)=self.stale_room()else{break;};
+            bytes=bytes.saturating_sub(self.messages.get(&id).map_or(0,cost));
+            self.evict_room(&id);
+        }
     }
     fn room_buffer(&mut self,id:String)->&mut VecDeque<Line>{
         if !self.messages.contains_key(&id) && self.messages.len()>=40{
-            if let Some(evict)=self.messages.keys().find(|key|self.selected.as_ref()!=Some(*key)).cloned(){
-                self.messages.remove(&evict);self.pagination.remove(&evict);self.relations.remove(&evict);self.typing.remove(&evict);
-            }
+            if let Some(evict)=self.stale_room(){self.evict_room(&evict);}
         }
         self.messages.entry(id).or_default()
     }
@@ -309,23 +343,24 @@ impl MatrixUi{
                 let _=self.room_buffer(id.clone());
                 if let Relation::Redact{target}=&relation{
                     if let Some(line)=self.messages.get_mut(&id).and_then(|room|room.iter_mut().find(|line|&line.id==target)){
-                        line.text.clear();line.attachment=None;line.redacted=true;
+                        line.text=String::new();line.attachment=None;line.redacted=true;
                     }
                     if self.selected.as_ref()==Some(&id)&&self.compose.as_ref().is_some_and(|c|c.target()==target){self.compose=None;self.draft.clear();}
                 }
                 self.relations.entry(id).or_default().insert(relation);
             }
             Event::Line(mut line)=>{
-                if self.relations.get(&id).is_some_and(|r|r.is_redacted(&line.id)){line.text.clear();line.attachment=None;line.redacted=true;}
+                if self.relations.get(&id).is_some_and(|r|r.is_redacted(&line.id)){line.text=String::new();line.attachment=None;line.redacted=true;}
                 let room=self.room_buffer(id);
                 if let Some(old)=room.iter_mut().find(|m|m.id==line.id){
                     if !old.redacted&&(!line.encrypted||old.encrypted){*old=line;}
+                    if !history{trim_lines(room,true);}
                     return;
                 }
                 room.push_back(line);
                 if !history{
                     room.make_contiguous().sort_by(|a,b|a.timestamp.cmp(&b.timestamp).then(a.id.cmp(&b.id)));
-                    while room.len()>100{room.pop_front();}
+                    trim_lines(room,true);
                 }
             }
         }
@@ -502,5 +537,20 @@ mod tests{
     #[test]fn encrypted_payload_is_not_displayed(){
         let line=parse_line(&serde_json::json!({"type":"m.room.encrypted","event_id":"$event","sender":"@alice:test","origin_server_ts":123,"content":{"ciphertext":"secret"}})).unwrap();
         assert!(!line.text.contains("secret"));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests{
+    use super::*;
+    fn line(id:usize)->Line{Line{id:id.to_string(),sender:"user".into(),text:"🧪".repeat(4000),timestamp:id as u64,attachment:None,reply:None,editable:true,encrypted:false,redacted:false}}
+    #[test]fn history_keeps_selected_and_caps_payload(){
+        let mut ui=MatrixUi::default();ui.selected=Some("chosen".into());
+        for i in 0..40{let id=if i==0{"chosen".into()}else{i.to_string()};for n in 0..100{ui.insert_event(id.clone(),Event::Line(line(n)),false);}}
+        ui.trim_memory();
+        assert!(ui.messages.contains_key("chosen"));
+        assert!(ui.messages.values().map(|r|r.iter().map(Line::retained_bytes).sum::<usize>()).sum::<usize>()<=TOTAL_HISTORY_BYTES);
+        assert!(ui.messages.values().all(|r|r.iter().map(Line::retained_bytes).sum::<usize>()<=ROOM_HISTORY_BYTES));
+        assert_eq!(ui.messages["chosen"].back().unwrap().timestamp,99);
     }
 }

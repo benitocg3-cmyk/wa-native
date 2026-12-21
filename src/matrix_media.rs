@@ -45,6 +45,7 @@ impl Attachment{
         let size=content.get("info").and_then(|v|v.get("size")).and_then(Value::as_u64);
         Some(Self{name,size,server,id,encrypted})
     }
+    pub(crate) fn retained_bytes(&self)->usize{self.name.capacity()+self.server.capacity()+self.id.capacity()+self.encrypted.as_ref().map_or(0,|s|s.len())+128}
     pub fn label(&self)->String{
         let size=self.size.map(|n|format!(" · {:.1} Mio",n as f64/1048576.)).unwrap_or_default();
         format!("{}{}",self.name,size)

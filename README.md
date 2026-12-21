@@ -83,3 +83,5 @@ La messagerie Matrix native gère aussi les réponses liées à un événement, 
 Les bureaux personnels dynamiques WAM disposent également d'une attribution/libération native avec confirmation serveur et contrôle des tags du compte (les bureaux fixes ne sont pas modifiés automatiquement).
 
 Le menu Salons et la recherche de contacts du monde utilisent l'annuaire serveur à la demande ; accès aux fiches, cartes de visite et messages privés Matrix sans charger d'interface web.
+
+Les caches de discussion sont bornés par taille (8 Mio pour les lignes Matrix, 512 Kio par conversation de proximité), en préservant la conversation Matrix sélectionnée et le chargement à la demande de l'historique.

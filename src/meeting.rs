@@ -150,14 +150,14 @@ impl Meetings{
         if let Some(a)=action{self.send(room,a,Completed::Other,session);}
     }
     pub fn reset_canvas(&mut self){self.canvas.reset();}
-    pub fn toggle_activities(&mut self,ui:&mut egui::Ui){
-        if self.rooms.values().any(|s|s.activities.is_some()){
+    pub fn toggle_activities(&mut self,ui:&mut egui::Ui,blocked:&std::collections::BTreeSet<String>){
+        if self.rooms.iter().any(|(room,s)|s.activities.is_some()&&!blocked.contains(room)){
             if ui.button("Activités").clicked(){self.activity_ui.visible=!self.activity_ui.visible;}
         }
     }
-    pub fn activities_window(&mut self,ctx:&egui::Context,rooms:&BTreeMap<String,crate::space::Conversation>,session:&crate::live::Session){
+    pub fn activities_window(&mut self,ctx:&egui::Context,rooms:&BTreeMap<String,crate::space::Conversation>,blocked:&std::collections::BTreeSet<String>,session:&crate::live::Session){
         if !self.activity_ui.visible{return;}
-        let available=self.rooms.iter().filter(|(_,s)|s.activities.is_some()).map(|(r,_)|r.clone()).collect::<Vec<_>>();
+        let available=self.rooms.iter().filter(|(room,s)|s.activities.is_some()&&!blocked.contains(*room)).map(|(r,_)|r.clone()).collect::<Vec<_>>();
         let mut target=self.activity_ui.room.as_ref().filter(|r|available.contains(r)).cloned().or_else(||available.first().cloned());
         let mut open=true;let mut action=None;
         egui::Window::new("Activités de conversation").id(egui::Id::new("native-activities")).open(&mut open).default_width(430.).collapsible(false).show(ctx,|ui|{

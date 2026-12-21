@@ -1,13 +1,14 @@
 //! Map-declared area behavior. Server permission checks remain authoritative.
 use crate::{wam,world::World,live,space};
 use std::collections::{BTreeMap,BTreeSet};
-use unicode_normalization::{UnicodeNormalization,char::is_combining_mark};
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Default)]
 pub struct Zones{
     pub broadcast:crate::broadcast::Broadcasts,
     pub matrix:BTreeMap<String,bool>,
     meetings:BTreeSet<String>,
+    chat_disabled:BTreeSet<String>,
     exits:BTreeSet<String>,
     pub imposed:Option<i32>,
     sent_status:Option<i32>,
@@ -16,6 +17,7 @@ pub struct Zones{
 struct Current{
     matrix:BTreeMap<String,bool>,
     meetings:BTreeSet<String>,
+    chat_disabled:BTreeSet<String>,
     exits:BTreeSet<String>,
     silent:bool,
 }
@@ -27,13 +29,12 @@ fn base36(mut x:u32)->String{
 /// Public room identifier convention: signed 32-bit UTF-16 polynomial hash and Latin slug.
 fn conference_name(room:&str,name:&str)->String{
     let hash=room.encode_utf16().fold(0i32,|h,c|h.wrapping_mul(31).wrapping_add(c as i32));
-    let raw=format!("{}-{name}",base36(hash.unsigned_abs()));
+    let raw=format!("{}-{name}",if room.is_empty(){String::new()}else{base36(hash.unsigned_abs())});
+    let folded: String=raw.nfd().filter(|c|!matches!(c,'\u{0300}'..='\u{036f}')).flat_map(char::to_lowercase).collect();
     let mut out=String::new();let mut space=false;
-    for c in raw.nfd().filter(|c|!is_combining_mark(*c)).flat_map(char::to_lowercase){
-        if c==' '{space=true;continue;}
-        if c.is_ascii_lowercase()||c.is_ascii_digit()||c=='-'||c=='_'{
-            if space&&!out.is_empty(){out.push('-');}space=false;out.push(c);
-        }
+    for c in folded.trim().chars(){
+        if c==' '{if !space{out.push('-');}space=true;continue;}
+        if c.is_ascii_lowercase()||c.is_ascii_digit()||c=='-'||c=='_'{space=false;out.push(c);}
     }
     out
 }
@@ -47,7 +48,13 @@ fn properties(scene:&wam::Scene,room:&str,x:f32,y:f32)->Current{
                 "livekitRoomProperty"=>{
                     let name=text("roomName");
                     let name=if name.trim().is_empty(){text("id")}else{name};
-                    if !name.is_empty()&&name.len()<=256{c.meetings.insert(conference_name(room,name));}
+                    if !name.is_empty()&&name.len()<=256{
+                        let space=conference_name(room,name);
+                        if p.pointer("/livekitRoomConfig/disableChat").and_then(|v|v.as_bool())==Some(true){
+                            c.chat_disabled.insert(space.clone());
+                        }
+                        c.meetings.insert(space);
+                    }
                 }
                 "matrixRoomPropertyData"=>{
                     if let Some(id)=p.get("serverData").and_then(|v|v.get("matrixRoomId")).and_then(|v|v.as_str()).filter(|id|id.starts_with('!')&&id.len()<=1024){
@@ -96,12 +103,14 @@ pub fn hand_allowed(scene:&wam::Scene,room:&str,space:&str,p:(f32,f32))->bool{
     }))
 }
 impl Zones{
+    pub fn blocked_chat(&self)->BTreeSet<String>{self.broadcast.blocked_chat().into_iter().chain(self.chat_disabled.iter().cloned()).collect()}
     pub fn prime(&mut self,scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32){
         self.exits=with_legacy(scene,world,room,map,x,y).exits;
     }
     /// Reconcile overlapping zones instead of triggering enter actions every frame.
     pub fn update(&mut self,scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32,status:i32,matrix_ready:bool,session:&live::Session)->(Option<String>,Vec<String>){
         let now=with_legacy(scene,world,room,map,x,y);
+        self.chat_disabled=now.chat_disabled.clone();
         for name in self.meetings.difference(&now.meetings).cloned().collect::<Vec<_>>(){
             if session.command(live::Command::ExitArea(name.clone())).is_ok(){self.meetings.remove(&name);}
         }
@@ -137,7 +146,14 @@ pub fn spawn_at(scene:&wam::Scene,world:&World,name:&str)->Option<(i32,i32)>{
 }
 #[cfg(test)]
 mod tests{
-    #[test]fn room_prefix(){assert_eq!(super::conference_name("abc","Réunion A"),"22ci-reunion-a");}
+    #[test]fn room_prefix(){assert_eq!(super::conference_name("abc","Réunion A"),"22ci-reunion-a");assert_eq!(super::conference_name("abc","Réunion !"),"22ci-reunion-");}
+    #[test]fn meeting_chat_disabled(){
+        let a=serde_json::from_str(r#"{"x":0,"y":0,"width":100,"height":100,"properties":[{"type":"livekitRoomProperty","roomName":"Salle","livekitRoomConfig":{"disableChat":true}}]}"#).unwrap();
+        let scene=crate::wam::Scene{areas:vec![a],..Default::default()};
+        let c=super::properties(&scene,"abc",10.,10.);
+        assert!(c.meetings.contains("22ci-salle"));
+        assert!(c.chat_disabled.contains("22ci-salle"));
+    }
     #[test]fn legacy_map_exit(){
         assert_eq!(super::legacy_exit("https://play.example/_/world/maps.example/a.json","https://maps.example/a.json","b.json#entry").as_deref(),Some("https://play.example/_/world/maps.example/b.json#entry"));
     }

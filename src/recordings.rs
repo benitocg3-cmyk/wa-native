@@ -174,7 +174,7 @@ impl Library{
         match result{
             Some(Ok(result))=>{
                 let task=self.preview_task.take().unwrap();
-                if self.selected.as_ref()==Some(&task.id){match result{
+                if self.visible&&self.selected.as_ref()==Some(&task.id){match result{
                     Ok(Some(p))=>self.preview=Some(ctx.load_texture("recording-preview",egui::ColorImage::from_rgba_unmultiplied(p.size,&p.rgba),egui::TextureOptions::LINEAR)),
                     Ok(None)=>self.status="Aperçu non disponible.".into(),Err(e)=>self.status=e,
                 }}
@@ -185,7 +185,7 @@ impl Library{
         if self.pending.is_some()||self.transfer.is_some()||self.preview_task.is_some(){ctx.request_repaint_after(Duration::from_millis(200));}
     }
     pub fn ui(&mut self,ctx:&egui::Context,session:&live::Session){
-        if !self.visible{return;}
+        if !self.visible{self.preview=None;return;}
         if !self.loaded&&self.pending.is_none()&&self.status.is_empty(){self.request(session,Request::List,PendingKind::List);}
         let mut open=true;let mut selected=self.selected.clone();
         egui::Window::new("Mes enregistrements").id(egui::Id::new("recording-library")).open(&mut open).default_width(510.).show(ctx,|ui|{

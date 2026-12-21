@@ -340,6 +340,12 @@ pub struct Line {
     pub id:String,pub sender:String,pub text:String,pub quote:Option<Quote>,
     pub mine:bool,pub reactions:BTreeMap<String,Vec<String>>,
 }
+const CONVERSATION_BYTES:usize=512*1024;
+const REACTION_BYTES:usize=16*1024;
+impl Line{
+    fn reactions_bytes(&self)->usize{self.reactions.iter().map(|(key,users)|key.capacity()+64+users.capacity()*std::mem::size_of::<String>()+users.iter().map(String::capacity).sum::<usize>()).sum()}
+    fn retained_bytes(&self)->usize{std::mem::size_of::<Self>()+self.id.capacity()+self.sender.capacity()+self.text.capacity()+self.quote.as_ref().map_or(0,|q|q.id.capacity()+q.excerpt.capacity()+q.sender.as_ref().map_or(0,String::capacity))+self.reactions_bytes()}
+}
 #[derive(Default)]
 pub struct Conversation {
     pub self_id:String,
@@ -348,23 +354,30 @@ pub struct Conversation {
     pub typing:BTreeMap<String,std::time::Instant>,
 }
 impl Conversation {
+    fn trim_messages(&mut self){
+        let mut bytes=self.messages.iter().map(Line::retained_bytes).sum::<usize>();
+        while self.messages.len()>200||bytes>CONVERSATION_BYTES{
+            if let Some(old)=self.messages.pop_front(){bytes=bytes.saturating_sub(old.retained_bytes());}else{break;}
+        }
+    }
     pub fn insert(&mut self, sender:String, c:Chat)->bool{
         let id=c.id.unwrap_or_else(||uuid::Uuid::new_v4().to_string());
         if id.len()>128 || self.messages.iter().any(|m|m.id==id){return false;}
         let name=self.users.get(&sender).map(|u|u.name.clone()).or(c.sender_name).unwrap_or_else(||"Participant".into());
         self.messages.push_back(Line{id,sender:name.chars().take(100).collect(),text:c.text.chars().take(4000).collect(),quote:c.quote.map(|q|Quote{id:q.id.chars().take(128).collect(),excerpt:q.excerpt.chars().take(300).collect(),sender:q.sender.map(|s|s.chars().take(100).collect())}),mine:sender==self.self_id,reactions:BTreeMap::new()});
-        while self.messages.len()>200{self.messages.pop_front();}
+        self.trim_messages();
         true
     }
     pub fn reaction(&mut self,sender:String,r:Reaction){
-        if r.emoji.len()>64{return;}
+        if r.emoji.len()>64||sender.len()>512{return;}
         if let Some(line)=self.messages.iter_mut().find(|m|m.id==r.message_id){
-            if line.reactions.len()>=32 && !line.reactions.contains_key(&r.emoji){return;}
+            if r.added&&(line.reactions_bytes()+sender.capacity()+r.emoji.capacity()+256>REACTION_BYTES || (line.reactions.len()>=32&&!line.reactions.contains_key(&r.emoji))){return;}
             let users=line.reactions.entry(r.emoji.clone()).or_default();
             if r.added && users.len()<100 && !users.contains(&sender){users.push(sender);}
             else if !r.added{users.retain(|s|s!=&sender);}
             if users.is_empty(){line.reactions.remove(&r.emoji);}
         }
+        self.trim_messages();
     }
     pub fn change(&mut self,change:UserChange){
         let Some(user)=change.user else{return};
@@ -402,6 +415,12 @@ mod tests {
         assert!(reply.opened.is_none());
         assert!(matches!(reply.outgoing.as_slice(),[Out::RemoveFilter(_),Out::Query(_)]));
         assert!(t.active("bubble").is_none());
+    }
+    #[test] fn conversation_payload_is_bounded(){
+        let mut room=Conversation::default();
+        for n in 0..200{room.insert("u".into(),Chat{id:Some(n.to_string()),text:"🧪".repeat(4000),..Default::default()});}
+        assert!(room.messages.iter().map(Line::retained_bytes).sum::<usize>()<=CONVERSATION_BYTES);
+        assert_eq!(room.messages.back().unwrap().id,"199");
     }
     #[test] fn join_adds_filter_and_message_ids_are_unique(){
         let mut t=Tracker::default();

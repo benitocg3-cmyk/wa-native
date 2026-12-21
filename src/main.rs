@@ -805,7 +805,7 @@ impl NativeApp {
                     let can_record=self.account_connected&&self.features.recording&&active.is_some_and(|room|self.scene.settings.can_record(&self.scene.tags,self.zones.broadcast.is_broadcast(room)));
                     self.meetings.ui(ui,active,allowed&&hand,host,admin,can_record,session);
                     if self.media.sharing_screen(){if let Some(room)=active{self.meetings.screen_controls(ui,room,session);}}
-                    if self.features.chat{self.meetings.toggle_activities(ui);}
+                    if self.features.chat{self.meetings.toggle_activities(ui,&self.social.blocked_chat);}
                 });
             }
         });
@@ -1246,8 +1246,8 @@ impl eframe::App for NativeApp {
                 self.zones.broadcast.update(&self.scene,room,(pos.x as f32,pos.y as f32),&self.meetings,&self.social.rooms,session);
                 let permission=self.media.target_room().and_then(|room|self.zones.broadcast.permissions(room,&self.meetings));
                 self.media.set_publish_permissions(permission);
-                self.social.blocked_chat=self.zones.broadcast.blocked_chat();
                 let (exit,left)=self.zones.update(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32,self.social.status,self.features.chat&&self.features.matrix&&self.matrix_announced.is_some(),session);
+                self.social.blocked_chat=self.zones.blocked_chat();
                 self.social.zone_status=self.zones.imposed;
                 for id in left{self.matrix.hide_area(&id);}
                 area_exit=exit;
@@ -1422,7 +1422,7 @@ impl eframe::App for NativeApp {
             }
             self.render_world(ui);
         });
-        if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,session);}}
+        if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,&self.social.blocked_chat,session);}}
         let directory_action=if self.joined{if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){self.directory.ui(ctx,room,self.account_connected&&self.features.people,self.features.chat&&self.features.matrix&&self.matrix.user.is_some(),session)}else{None}}else{None};
         if let Some(action)=directory_action{match action{
             directory::Action::Travel(target)=>{self.teleport=Some(target);},
