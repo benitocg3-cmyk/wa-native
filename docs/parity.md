@@ -21,7 +21,7 @@ valider des prototypes. Aucun de ces critères ne doit être déclaré réussi s
 ## Situation de la branche
 
 Le rendu et une partie du transport sont natifs. L'identité desktop, le rendu des objets
-WAM de collections de fichiers et avatars sont en cours de validation. Les zones avec
+WAM de collections de fichiers, la sélection d'avatars dans le catalogue et leurs textures sont en cours de validation. Les zones avec
 contrôle d'accès ne sont pas autorisées localement sans interprétation des droits.
 Les médias, le chat, les scripts, l'éditeur et la compatibilité complète sont absents.
 Le navigateur système n'est utilisé que pour les liens et l'authentification.

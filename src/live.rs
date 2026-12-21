@@ -34,48 +34,85 @@ struct Identity {
     #[serde(rename = "authToken")]
     token: String,
 }
-#[derive(Deserialize)]
-struct Texture { id: String }
-#[derive(Deserialize)]
-struct Collection { textures: Vec<Texture> }
-#[derive(Deserialize)]
-struct Part { collections: Vec<Collection>, required: Option<bool> }
+#[derive(Clone, Deserialize)]
+pub struct Texture {
+    pub id: String,
+    #[serde(default)] pub name: String,
+    #[serde(default)] pub url: String,
+}
+#[derive(Clone, Deserialize)]
+pub struct Collection { #[serde(default)] pub name: String, pub textures: Vec<Texture> }
+#[derive(Clone, Deserialize)]
+pub struct Part { pub collections: Vec<Collection>, pub required: Option<bool> }
+pub const PARTS: [&str;6] = ["body", "eyes", "hair", "clothes", "hat", "accessory"];
+pub struct Catalogue {
+    pub parts: BTreeMap<String, Part>,
+    pub identity: crate::auth::Identity,
+}
+impl Catalogue {
+    pub fn choices(&self, part: &str) -> impl Iterator<Item=&Texture> {
+        self.parts.get(part).into_iter().flat_map(|p| p.collections.iter()).flat_map(|c| c.textures.iter())
+    }
+    pub fn default_selection(&self) -> BTreeMap<String,String> {
+        let mut selected=BTreeMap::new();
+        if let Some(full)=self.choices("woka").next() {
+            selected.insert("woka".into(),full.id.clone());
+        } else {
+            for part in PARTS {
+                if self.parts.get(part).and_then(|p|p.required).unwrap_or(part=="body") {
+                    if let Some(texture)=self.choices(part).next() { selected.insert(part.into(),texture.id.clone()); }
+                }
+            }
+        }
+        selected
+    }
+    pub fn selected_ids(&self, selected: &BTreeMap<String,String>) -> Result<Vec<String>,String> {
+        if let Some(id)=selected.get("woka") {
+            if self.choices("woka").any(|texture| &texture.id==id) { return Ok(vec![id.clone()]); }
+        }
+        let mut textures=Vec::new();
+        for part in PARTS {
+            let chosen=selected.get(part).filter(|id|self.choices(part).any(|texture| &texture.id==*id));
+            if let Some(id)=chosen { textures.push(id.clone()); }
+            else if self.parts.get(part).and_then(|p|p.required).unwrap_or(part=="body") {
+                let first=self.choices(part).next().ok_or("Avatar requis indisponible.")?;
+                textures.push(first.id.clone());
+            }
+        }
+        if textures.is_empty() { return Err("Aucun avatar utilisable.".into()); }
+        Ok(textures)
+    }
+}
+pub fn catalogue(room: &str, pusher: &str, token: Option<String>) -> Result<Catalogue, String> {
+    let room = network::validated_url(room)?;
+    if room.query().is_some() || room.fragment().is_some() { return Err("URL de salon sans jeton requise.".into()); }
+    let client = network::http_client()?;
+    let base = network::resolve_pusher(&client, &room, pusher)?;
+    let auth_url = network::endpoint(&base, "anonymLogin")?;
+    let identity: Identity = if let Some(token) = token { Identity { token } } else { serde_json::from_slice(&network::bytes(client.post(auth_url).send()
+        .map_err(|_| "Connexion anonyme indisponible.")?)?)
+        .map_err(|_| "Réponse d'identité incompatible.")? };
+    let mut skins = network::endpoint(&base, "woka/list")?;
+    skins.query_pairs_mut().append_pair("roomUrl", room.as_str());
+    let available: BTreeMap<String, Part> = serde_json::from_slice(&network::bytes(client.get(skins)
+        .header("Authorization", identity.token.as_str()).send().map_err(|_| "Catalogue d'avatars inaccessible.")?)?)
+        .map_err(|_| "Catalogue d'avatars incompatible.")?;
+    Ok(Catalogue { parts:available, identity:crate::auth::Identity { token:identity.token, room:room.to_string(), pusher:base } })
+}
 
 struct Connection {
     url: url::Url,
     token: String,
 }
 
-fn prepare(room: &str, pusher: &str, token: Option<String>) -> Result<Connection, String> {
+fn prepare(room: &str, pusher: &str, token: Option<String>, selection: BTreeMap<String,String>) -> Result<Connection, String> {
+    let catalogue=catalogue(room,pusher,token)?;
     let room = network::validated_url(room)?;
-    if room.query().is_some() || room.fragment().is_some() { return Err("URL de salon sans jeton requise.".into()); }
-    let client = network::http_client()?;
-    let base = network::resolve_pusher(&client, &room, pusher)?;
+    let base = catalogue.identity.pusher.clone();
+    let client=network::http_client()?;
     let version = network::api_version(&client, &base)?;
-    let auth_url = network::endpoint(&base, "anonymLogin")?;
-    let identity: Identity = if let Some(token) = token { Identity { token } } else { serde_json::from_slice(&network::bytes(client.post(auth_url).send()
-        .map_err(|_| "Connexion anonyme indisponible.")?)?)
-        .map_err(|_| "Réponse d'identité incompatible.")? };
-    // Only the configured pusher receives its own temporary token.
-    let mut skins = network::endpoint(&base, "woka/list")?;
-    skins.query_pairs_mut().append_pair("roomUrl", room.as_str());
-    let available: BTreeMap<String, Part> = serde_json::from_slice(&network::bytes(client.get(skins)
-        .header("Authorization", identity.token.as_str()).send().map_err(|_| "Catalogue d'avatars inaccessible.")?)?)
-        .map_err(|_| "Catalogue d'avatars incompatible.")?;
-    let mut textures = Vec::new();
-    if let Some(full) = available.get("woka").and_then(|part| part.collections.iter().flat_map(|x| &x.textures).next()) {
-        textures.push(full.id.clone());
-    } else {
-        for name in ["body", "eyes", "hair", "clothes", "hat", "accessory"] {
-            if let Some(part) = available.get(name) {
-                if part.required.unwrap_or(false) || name == "body" {
-                    let first = part.collections.iter().flat_map(|x| &x.textures).next().ok_or("Avatar requis indisponible.")?;
-                    textures.push(first.id.clone());
-                }
-            }
-        }
-        if textures.is_empty() { return Err("Aucun avatar par défaut utilisable.".into()); }
-    }
+    let selection=if selection.is_empty() { catalogue.default_selection() } else { selection };
+    let textures=catalogue.selected_ids(&selection)?;
     let mut socket = network::endpoint(&base, "ws/room")?;
     let scheme = if socket.scheme() == "https" { "wss" } else { "ws" };
     socket.set_scheme(scheme).map_err(|_| "URL WebSocket invalide.")?;
@@ -89,7 +126,7 @@ fn prepare(room: &str, pusher: &str, token: Option<String>) -> Result<Connection
         .append_pair("connectionId", &Uuid::new_v4().to_string());
     for id in textures { query.append_pair("characterTextureIds", &id); }
     drop(query);
-    Ok(Connection { url: socket, token: identity.token })
+    Ok(Connection { url: socket, token: catalogue.identity.token })
 }
 
 fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Result<(), String> {
@@ -98,12 +135,12 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
     Ok(())
 }
 
-pub fn start(room: String, pusher: String, name: String, initial: Position, view: View, ctx: egui::Context, token: Option<String>) -> Session {
+pub fn start(room: String, pusher: String, name: String, initial: Position, view: View, ctx: egui::Context, token: Option<String>, selection: BTreeMap<String,String>) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
     let (stop, cancel) = watch::channel(false);
     std::thread::spawn(move || {
-        let result = prepare(&room, &pusher, token).and_then(|connection| {
+        let result = prepare(&room, &pusher, token, selection).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;
             rt.block_on(run(connection, name, initial, view, positions, cancel, &tx, &ctx))
@@ -198,6 +235,20 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn avatar_catalogue_validates_layer_ids_and_order() {
+        let parts=serde_json::from_str(r#"{
+            "body":{"required":true,"collections":[{"textures":[{"id":"body-a"},{"id":"body-b"}]}]},
+            "eyes":{"required":true,"collections":[{"textures":[{"id":"eyes-a"}]}]},
+            "hat":{"collections":[{"textures":[{"id":"hat-a"}]}]},
+            "woka":{"collections":[{"textures":[{"id":"full-a"}]}]}
+        }"#).unwrap();
+        let catalogue=Catalogue {parts,identity:crate::auth::Identity{token:String::new(),room:String::new(),pusher:String::new()}};
+        assert_eq!(catalogue.selected_ids(&catalogue.default_selection()).unwrap(),vec!["full-a"]);
+        let selected=BTreeMap::from([("body".into(),"body-b".into()),("hat".into(),"hat-a".into()),("eyes".into(),"invalid".into())]);
+        assert_eq!(catalogue.selected_ids(&selected).unwrap(),vec!["body-b","eyes-a","hat-a"]);
+    }
+
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     #[tokio::test(flavor = "current_thread")]

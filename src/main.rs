@@ -43,6 +43,10 @@ struct NativeApp {
     auth_pending: Option<Receiver<Result<(auth::Identity, network::Preview), String>>>,
     auth_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     identity: Option<auth::Identity>,
+    catalogue_pending: Option<Receiver<Result<live::Catalogue,String>>>,
+    catalogue: Option<live::Catalogue>,
+    selection: BTreeMap<String,String>,
+    custom_avatar: bool,
     last_step: Instant,
     meter: benchmark::Meter,
     atlases: Vec<assets::Atlas>,
@@ -68,14 +72,46 @@ impl NativeApp {
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
-            pending: None, auth_pending: None, auth_cancel: None, identity: None,
+            pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
             loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(),
         }
     }
 
+    fn clear_catalogue(&mut self) {
+        self.catalogue_pending=None;
+        self.catalogue=None;
+        self.selection.clear();
+    }
+    fn load_catalogue(&mut self,ctx:&egui::Context) {
+        self.clear_catalogue();
+        let Some((room,pusher))=self.loaded.clone() else { return };
+        let token=self.identity.as_ref().filter(|id|id.room==room && id.pusher==pusher).map(|id|id.token.clone());
+        let (tx,rx)=mpsc::channel();
+        self.catalogue_pending=Some(rx);
+        let ctx=ctx.clone();
+        std::thread::spawn(move || {
+            let _=tx.send(live::catalogue(&room,&pusher,token));
+            ctx.request_repaint();
+        });
+    }
+    fn poll_catalogue(&mut self) {
+        match self.catalogue_pending.as_ref().map(Receiver::try_recv) {
+            Some(Ok(Ok(catalogue))) => {
+                self.selection=catalogue.default_selection();
+                self.custom_avatar=!self.selection.contains_key("woka");
+                self.identity=Some(catalogue.identity.clone());
+                self.catalogue=Some(catalogue);
+                self.catalogue_pending=None;
+            }
+            Some(Ok(Err(e)))=>{self.status=e;self.catalogue_pending=None;}
+            Some(Err(mpsc::TryRecvError::Disconnected))=>{self.catalogue_pending=None;}
+            _=>{}
+        }
+    }
     fn sign_in(&mut self, ctx: &egui::Context) {
+        self.clear_catalogue();
         let room = self.room.clone();
         let pusher = self.pusher.clone();
         let (tx,rx)=mpsc::channel();
@@ -122,6 +158,7 @@ impl NativeApp {
         }
     }
     fn load(&mut self, ctx: &egui::Context) {
+        self.clear_catalogue();
         self.identity=None;
         let room = self.room.clone();
         let pusher = self.pusher.clone();
@@ -138,6 +175,7 @@ impl NativeApp {
     fn demo(&mut self) {
         self.disconnect();
         self.loaded = None;
+        self.clear_catalogue();
         self.identity = None;
         self.atlases.clear();
         self.missing_atlases = 0;
@@ -163,6 +201,7 @@ impl NativeApp {
                 self.loaded = Some((preview.room_url, preview.pusher_url));
                 self.remote = true;
                 self.status = "Carte chargée · aperçu statique, sans connexion multijoueur".into();
+                self.load_catalogue(ctx);
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -207,7 +246,7 @@ impl NativeApp {
             let viewport = View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
                 right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) };
             let token=self.identity.as_ref().filter(|id| id.room==room && id.pusher==pusher).map(|id|id.token.clone());
-            self.session = Some(live::start(room, pusher, self.player_name.trim().to_owned(), initial, viewport, ctx.clone(), token));
+            self.session = Some(live::start(room, pusher, self.player_name.trim().to_owned(), initial, viewport, ctx.clone(), token, self.selection.clone()));
             self.status = "Connexion native expérimentale…".into();
         }
     }
@@ -394,6 +433,7 @@ impl eframe::App for NativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_auth(ctx);
+        self.poll_catalogue();
         self.cache.poll(ctx);
         self.poll_live();
         self.move_player(ctx);
@@ -450,7 +490,54 @@ impl eframe::App for NativeApp {
                 ui.label("Nom public de ton avatar");
                 ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24));
                 if self.session.is_none() {
-                    if ui.add_enabled(!self.player_name.trim().is_empty(), egui::Button::new("Rejoindre en natif (expérimental)")).clicked() { self.join(ctx); }
+                    if self.catalogue_pending.is_some() {
+                        ui.spinner();
+                        ui.label("Chargement des avatars…");
+                    }
+                    if let Some(catalogue)=&self.catalogue {
+                        let has_full=catalogue.choices("woka").next().is_some();
+                        let has_layers=catalogue.choices("body").next().is_some();
+                        if has_full && has_layers {
+                            if ui.checkbox(&mut self.custom_avatar,"Personnaliser l'avatar").changed() { self.selection.clear(); }
+                        }
+                        let parts:Vec<&str>=if self.custom_avatar || !has_full {live::PARTS.to_vec()}else{vec!["woka"]};
+                        let mut preview_layers=Vec::new();
+                        for part in parts {
+                            let options:Vec<_>=catalogue.choices(part).collect();
+                            if options.is_empty(){continue;}
+                            let required=part=="woka" || catalogue.parts.get(part).and_then(|p|p.required).unwrap_or(part=="body");
+                            let current=self.selection.entry(part.to_owned()).or_insert_with(||if required {options[0].id.clone()} else{String::new()});
+                            let label=options.iter().find(|t|t.id==*current).map(|t|if t.name.is_empty(){t.id.as_str()}else{t.name.as_str()}).unwrap_or("Aucun");
+                            let part_label=match part {"body"=>"Corps","eyes"=>"Yeux","hair"=>"Cheveux","clothes"=>"Tenue","hat"=>"Chapeau","accessory"=>"Accessoire",_=>"Avatar"};
+                            egui::ComboBox::from_id_salt(("avatar",part)).width(190.).selected_text(format!("{part_label} : {label}")).show_ui(ui,|ui|{
+                                if !required {ui.selectable_value(current,String::new(),"Aucun");}
+                                for option in options.iter().take(2000){
+                                    ui.selectable_value(current,option.id.clone(),if option.name.is_empty(){&option.id}else{&option.name});
+                                }
+                            });
+                            if let Some(texture)=options.iter().find(|t|t.id==*current) { preview_layers.push(texture.url.clone()); }
+                        }
+                        self.selection.retain(|_,id|!id.is_empty());
+                        let (_,painter)=ui.allocate_painter(Vec2::splat(76.),egui::Sense::hover());
+                        let pos=painter.clip_rect().center();
+                        let base=url::Url::parse(&catalogue.identity.pusher).ok();
+                        for reference in preview_layers {
+                            if reference.is_empty(){continue;}
+                            let Some(url)=base.as_ref().and_then(|base|base.join(&reference).ok()) else {continue};
+                            if base.as_ref().is_some_and(|b|b.scheme()=="https" && url.scheme()!="https"){continue;}
+                            if let Some(texture)=self.cache.get(url.as_str()) {
+                                let [w,h]=texture.size();
+                                if w>=96 && h>=128 {
+                                    painter.image(texture.id(),Rect::from_center_size(pos,Vec2::splat(64.)),
+                                        Rect::from_min_max(Pos2::new(32./w as f32,0.),Pos2::new(64./w as f32,32./h as f32)),Color32::WHITE);
+                                }
+                            }
+                        }
+                    } else if self.catalogue_pending.is_none() {
+                        if ui.button("Relancer le catalogue").clicked(){self.load_catalogue(ctx);}
+                    }
+                    let ready=!self.player_name.trim().is_empty() && self.catalogue.is_some();
+                    if ui.add_enabled(ready, egui::Button::new("Rejoindre en natif (expérimental)")).clicked() { self.join(ctx); }
                 } else {
                     if ui.button("Déconnecter").clicked() { self.disconnect(); self.status = "Déconnecté.".into(); }
                     ui.label(format!("{} personnes visibles", self.peers.len()));
