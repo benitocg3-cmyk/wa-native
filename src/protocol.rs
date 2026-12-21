@@ -95,6 +95,7 @@ pub struct Joined {
     #[prost(message,repeated,tag="10")] pub player_variables:Vec<Variable>,
     #[prost(message, repeated, tag = "8")] pub textures: Vec<CharacterTexture>,
     #[prost(bool,tag="16")] pub can_edit:bool,
+    #[prost(message,repeated,tag="19")] pub area_variables:Vec<AreaVariable>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct CharacterTexture {
@@ -122,7 +123,7 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 25, 29, 30")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 25, 26, 29, 30")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
@@ -139,6 +140,7 @@ pub enum Event {
     #[prost(message, tag = "18")] SpaceUserLeft(space::UserLeft),
     #[prost(message, tag = "23")] SpaceDestroyed(space::Name),
     #[prost(message, tag = "25")] SpaceUsers(space::Users),
+    #[prost(message, tag = "26")] AreaVariable(AreaVariable),
     #[prost(message, tag = "29")] Public(space::PublicIn),
     #[prost(message, tag = "30")] Private(space::PrivateIn),
 }
@@ -251,4 +253,12 @@ pub struct SendScriptEvent{
     #[prost(string,tag="1")] pub name:String,
     #[prost(message,optional,tag="2")] pub data:Option<prost_types::Value>,
     #[prost(int32,repeated,tag="3")] pub targets:Vec<i32>,
+}
+
+#[derive(Clone,PartialEq,Message)]
+pub struct AreaVariable{
+    #[prost(string,tag="1")] pub area_id:String,
+    #[prost(string,tag="2")] pub property_id:String,
+    #[prost(string,tag="3")] pub key:String,
+    #[prost(string,tag="4")] pub value:String,
 }

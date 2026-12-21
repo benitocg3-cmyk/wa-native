@@ -47,18 +47,12 @@ impl Area {
             Some("restrictedRightsPropertyData" | "personalAreaPropertyData" | "lockableAreaPropertyData" | "maxUsersInAreaPropertyData")))
     }
     pub fn permitted(&self,tags:&[String])->bool{
-        if !self.restricted(){return true;}
-        self.properties.iter().all(|p|match p.get("type").and_then(|v|v.as_str()){
-            Some("personalAreaPropertyData"|"lockableAreaPropertyData")=>false,
-            Some("maxUsersInAreaPropertyData")=>p.get("maxUsers").and_then(|v|v.as_u64())!=Some(0),
-            Some("restrictedRightsPropertyData")=>{
-                let read=p.get("readTags").and_then(|v|v.as_array());
-                let write=p.get("writeTags").and_then(|v|v.as_array());
-
-                let mut rights=read.into_iter().flatten().chain(write.into_iter().flatten()).filter_map(|v|v.as_str()).peekable();
-                rights.peek().is_none()||rights.any(|right|tags.iter().any(|tag|tag==right))
-            }
-            _=>true,
+        self.properties.iter().all(|p|{
+            if p.get("type").and_then(|v|v.as_str())!=Some("restrictedRightsPropertyData"){return true;}
+            let read=p.get("readTags").and_then(|v|v.as_array());
+            let write=p.get("writeTags").and_then(|v|v.as_array());
+            read.into_iter().flatten().chain(write.into_iter().flatten()).filter_map(|v|v.as_str())
+                .any(|right|tags.iter().any(|tag|tag==right))
         })
     }
     pub fn contains(&self, x: f32, y: f32) -> bool {
@@ -77,6 +71,9 @@ pub struct Scene {
     pub collection_failures:usize,
     pub editable:bool,
     pub(crate) tags:Vec<String>,
+    pub(crate) access_editor:bool,
+    pub(crate) area_state:BTreeMap<(String,String,String),bool>,
+    pub(crate) area_exit_allowed:std::collections::BTreeSet<String>,
 }
 
 fn resource(base: &Url, reference: &str) -> Result<Url, String> {
@@ -182,8 +179,52 @@ impl Document {
     }
 }
 impl Scene{
-    pub fn can_enter(&self,area:&Area)->bool{area.permitted(&self.tags)}
+    fn dynamically_blocked(&self,area:&Area)->bool{
+        area.properties.iter().any(|p|{
+            let kind=p.get("type").and_then(|v|v.as_str());
+            let key=match kind{
+                Some("lockableAreaPropertyData")=>"lock",
+                Some("maxUsersInAreaPropertyData")=>{
+                    if p.get("maxUsers").and_then(|v|v.as_u64())==Some(0){return true;} "maxUsersReached"
+                },
+                _=>return false,
+            };
+            let Some(id)=p.get("id").and_then(|v|v.as_str()) else{return false;};
+            self.area_state.get(&(area.id.clone(),id.into(),key.into())).copied().unwrap_or(false)
+        })
+    }
+    pub fn can_enter(&self,area:&Area)->bool{
+        (self.access_editor||area.permitted(&self.tags))&&
+            (!self.dynamically_blocked(area)||self.area_exit_allowed.contains(&area.id))
+    }
     pub fn set_tags(&mut self,tags:Vec<String>,world:&mut World){self.tags=tags.into_iter().take(512).collect();self.refresh_collisions(world);}
+    pub fn set_editor_access(&mut self,allowed:bool,world:&mut World){self.access_editor=allowed;self.refresh_collisions(world);}
+    pub fn clear_access(&mut self,world:&mut World){
+        self.tags.clear();self.access_editor=false;self.area_state.clear();self.area_exit_allowed.clear();self.refresh_collisions(world);
+    }
+    pub fn apply_area_variables(&mut self,vars:Vec<crate::protocol::AreaVariable>,world:&mut World,pos:(f32,f32)){
+        let mut changed=false;
+        for v in vars.into_iter().take(20000){
+            if !matches!(v.key.as_str(),"lock"|"maxUsersReached")||v.area_id.len()>128||v.property_id.len()>128{continue;}
+            let Ok(value)=serde_json::from_str::<bool>(&v.value) else{continue;};
+            let Some(area)=self.areas.iter().find(|a|a.id==v.area_id) else{continue;};
+            if !area.properties.iter().any(|p|p.get("id").and_then(|x|x.as_str())==Some(v.property_id.as_str())
+                &&matches!((p.get("type").and_then(|x|x.as_str()),v.key.as_str()),(Some("lockableAreaPropertyData"),"lock")|(Some("maxUsersInAreaPropertyData"),"maxUsersReached"))){continue;}
+            let key=(v.area_id,v.property_id,v.key);
+            if self.area_state.len()>=20000&&!self.area_state.contains_key(&key){continue;}
+            if self.area_state.insert(key,value)!=Some(value){
+                changed=true;
+                if value&&area.contains(pos.0,pos.1){self.area_exit_allowed.insert(area.id.clone());}
+            }
+        }
+        if changed{self.refresh_collisions(world);}
+    }
+    pub fn update_access_position(&mut self,world:&mut World,pos:(f32,f32)){
+        if self.area_exit_allowed.is_empty(){return;}
+        let old=self.area_exit_allowed.len();
+        self.area_exit_allowed.retain(|id|self.areas.iter().any(|a|&a.id==id&&a.contains(pos.0,pos.1)));
+        if self.area_exit_allowed.len()!=old{self.refresh_collisions(world);}
+    }
     pub fn refresh_collisions(&self,world:&mut World){
         if self.base_obstacles.len()!=world.obstacles.len(){return;}
         world.obstacles.clone_from(&self.base_obstacles);
@@ -217,6 +258,19 @@ mod tests {
     #[test] fn access_control_area_is_recognized() {
         let area: Area = serde_json::from_str(r#"{"x":0,"y":0,"width":32,"height":32,"properties":[{"type":"restrictedRightsPropertyData","readTags":["member"]}]}"#).unwrap();
         assert!(area.restricted());
+    }
+    #[test] fn lockable_area_follows_server_state_and_allows_exit(){
+        let mut world=World::demo();
+        let area:Area=serde_json::from_str(r#"{"id":"a","x":32,"y":32,"width":32,"height":32,"properties":[{"type":"lockableAreaPropertyData","id":"p"}]}"#).unwrap();
+        let mut scene=Scene{areas:vec![area],base_obstacles:world.obstacles.clone(),..Default::default()};
+        assert!(scene.can_enter(&scene.areas[0]));
+        scene.apply_area_variables(vec![crate::protocol::AreaVariable{area_id:"a".into(),property_id:"p".into(),key:"lock".into(),value:"true".into()}],&mut world,(48.,48.));
+        assert!(scene.can_enter(&scene.areas[0]));
+        scene.update_access_position(&mut world,(80.,80.));
+        assert!(!scene.can_enter(&scene.areas[0]));
+        assert!(!world.can_walk(1,1));
+        scene.apply_area_variables(vec![crate::protocol::AreaVariable{area_id:"a".into(),property_id:"p".into(),key:"lock".into(),value:"false".into()}],&mut world,(80.,80.));
+        assert!(scene.can_enter(&scene.areas[0]));
     }
     #[test] fn rectangle_collision_uses_map_tile_dimensions() {
         let mut world = World::demo();

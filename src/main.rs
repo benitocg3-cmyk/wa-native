@@ -320,7 +320,7 @@ impl NativeApp {
         self.matrix_announced=None;
         self.teleport=None;
         self.zones=zones::Zones::default();self.editor=mapedit::Editor::default();
-        self.scene.set_tags(vec![],&mut self.world);
+        self.scene.clear_access(&mut self.world);
         self.textures.clear();
         self.moving = false;
     }
@@ -351,6 +351,8 @@ impl NativeApp {
                         self.joined = true;self.joined_at=Some(Instant::now());self.reconnect_at=None;
                         self.social.reset();
                         self.social.self_id=user.id;self.editor.allowed=user.can_edit;
+                        self.scene.set_editor_access(user.can_edit,&mut self.world);
+                        self.scene.apply_area_variables(user.area_variables,&mut self.world,self.player_px);
                         if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;self.player_px=tile_center(&self.world,self.player);session.move_to(self.location(self.direction));}
                         let pos=self.location(self.direction);
                         if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32);}
@@ -371,13 +373,15 @@ impl NativeApp {
                     }
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
                     Ok(live::Update::AccessTags(tags))=>{self.script.tags=tags.iter().take(512).cloned().collect();self.scene.set_tags(tags,&mut self.world);},
-                    Ok(live::Update::JoinReady)=>{
+                    Ok(live::Update::JoinReady(can_edit))=>{
+                        self.scene.set_editor_access(can_edit,&mut self.world);
                         if !self.world.can_walk(self.player.0,self.player.1){
                             self.world.ensure_spawn();self.player=self.world.spawn;self.player_px=tile_center(&self.world,self.player);
                         }
                         let position=self.world.can_walk(self.player.0,self.player.1).then(||self.location(2));
                         if let Err(e)=session.command(live::Command::ReadyJoin(position)){self.status=e;}
                     }
+                    Ok(live::Update::AreaVariable(v))=>self.scene.apply_area_variables(vec![v],&mut self.world,self.player_px),
                     Ok(live::Update::Variable(v))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&v.value){self.script.dispatch("var",serde_json::json!({"name":v.name,"value":value}));}},
                     Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"name":ev.name,"data":script::from_wire(ev.data),"senderId":ev.sender})),
                     Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
@@ -744,6 +748,7 @@ impl eframe::App for NativeApp {
         if self.joined{self.poll_script(ctx);}
         self.move_player(ctx);
         if self.joined{
+            self.scene.update_access_position(&mut self.world,self.player_px);
             let pos=self.location(self.direction);
             let mut areas:std::collections::BTreeSet<String>=self.scene.areas.iter().filter(|a|self.scene.can_enter(a)&&a.contains(pos.x as f32,pos.y as f32)).map(|a|a.name.clone()).filter(|n|!n.is_empty()).take(128).collect();
             areas.extend(self.world.legacy_names(pos.x as f32,pos.y as f32));

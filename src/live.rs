@@ -15,7 +15,7 @@ pub enum Update {
     Move(PeerPosition),
     Leave(i32),
     End(String),
-    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady,
+    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
     SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
@@ -362,7 +362,7 @@ async fn run(
                                 can_edit=connected.can_edit;
                                 notify(tx,ctx,Update::AccessTags(connected.tags))?;
                                 if let Some(mut changes)=connected.changes{changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
-                                notify(tx,ctx,Update::JoinReady)?;
+                                notify(tx,ctx,Update::JoinReady(connected.can_edit))?;
                             }
                             Some(In::Joined(mut user)) if local_join_requested||legacy.get() => {
                                 if legacy.get(){
@@ -412,6 +412,7 @@ async fn run(
                                         Event::Variable(value) if joined=>notify(tx,ctx,Update::Variable(value))?,
                                         Event::ScriptEvent(event) if joined=>notify(tx,ctx,Update::ScriptEvent(event))?,
                                         Event::MapEdit(edit) if joined=>notify(tx,ctx,Update::MapEdit(edit))?,
+                                        Event::AreaVariable(v) if joined=>notify(tx,ctx,Update::AreaVariable(v))?,
                                         Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
                                         Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
                                         Event::SpaceUser(user)|Event::SpaceUpdate(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUser(user))?,
@@ -510,7 +511,7 @@ mod tests {
         let movement = async {
             loop {
                 match inbox.try_recv() {
-                    Ok(Update::JoinReady)=>commands.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
+                    Ok(Update::JoinReady(_))=>commands.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
                     Ok(Update::Joined(Joined { id: 13, .. })) => break,
                     Ok(_) | Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(5)).await,
                     Err(mpsc::TryRecvError::Disconnected) => panic!("missing join"),
@@ -572,7 +573,7 @@ mod tests {
             let mut received=false;
             loop{
                 match inbox.try_recv(){
-                    Ok(Update::JoinReady)=>cmd.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
+                    Ok(Update::JoinReady(_))=>cmd.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
                     Ok(Update::SpaceOpened(name,id))=>{assert_eq!(id,"me");cmd.send(Command::Chat{room:name,text:"Bonjour".into(),quote:None}).await.unwrap();}
                     Ok(Update::SpaceEvent(event)) if event.sender=="peer"=>{assert!(matches!(event.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Salut"));received=true;}
                     Ok(Update::SpaceClosed(name)) if name=="bubble"=>{assert!(received);break;}
