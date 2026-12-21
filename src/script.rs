@@ -127,7 +127,7 @@ fn run(refs:Vec<String>,classic:bool,base:Url,raw_map:Option<Arc<str>>,snapshot:
                 let Ok(source)=root.read(url.as_str()) else{failures+=1;continue};
                 let ok=if classic{ctx.eval::<(),_>(source).is_ok()}else{
                     match Module::evaluate(ctx.clone(),url.as_str().as_bytes(),source){
-                        Ok(promise)=>ctx.drain_jobs().is_ok()&&!matches!(promise.result::<()>(),Some(Err(_)))
+                        Ok(promise)=>ctx.drain_jobs().is_ok()&&!matches!(promise.result::<()>(),Some(Err(_))),
                         Err(_)=>false,
                     }
                 };
