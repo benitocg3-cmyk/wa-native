@@ -459,58 +459,78 @@ impl MediaUi{
             }
         }
     }
-    pub fn ui(&mut self,ui:&mut egui::Ui,session:&live::Session){
-        if self.invitations.is_empty() && self.known.values().all(|q|q.is_empty()) && self.worker.is_none()&&self.consent.is_none(){return;}
+    pub fn controls(&mut self,ui:&mut egui::Ui,session:&live::Session){
         ui.horizontal_wrapped(|ui|{
             if self.worker.is_none(){
                 let options:Vec<_>=self.desired.keys().filter(|room|self.available(room).is_some()).cloned().collect();
-                if let Some(room)=self.consent.clone(){
-                    ui.small("En attente du nouveau transport…");
-                    if ui.button("Annuler").clicked(){self.consent=None;self.restore=None;}
+                if self.consent.is_some(){
+                    ui.spinner();if ui.button("Annuler").clicked(){self.consent=None;self.restore=None;}
+                }else if options.len()==1{
+                    if crate::desktop::button(ui,"Écouter",false,"Rejoindre la conversation, micro et caméra coupés"){
+                        let room=options[0].clone();self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
+                    }
                 }else if !options.is_empty(){
-                    ui.menu_button("Activer la conversation",|ui|{
+                    ui.menu_button("Écouter",|ui|{
                         for room in options{
                             if ui.button(room.chars().take(80).collect::<String>()).clicked(){
                                 self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
                             }
                         }
                     });
-                }else{ui.small("Configuration média…");}
-            }else{
-                if ui.button(if self.closing{"Annuler la transition"}else{"Couper la conversation"}).clicked(){self.stop_report(session);}
-                if self.ready&&!self.closing{
-                    if ui.button(if self.state.mic{"Couper le micro"}else{"Activer le micro"}).clicked(){self.command(Command::Mic(!self.state.mic));}
-                    if ui.button(if self.state.camera{"Couper la caméra"}else{"Activer la caméra"}).clicked(){
-                        self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
-                    }
-                    if self.state.screen{
-                        if ui.button("Arrêter le partage").clicked(){self.command(Command::Screen(None));}
-                    }else{
-                        ui.menu_button("Partager l'écran",|ui|{
-                            if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
-                            if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
-                            let sources=self.sources.clone();
-                            for source in sources{
-                                if ui.button(&source.name).clicked(){self.command(Command::Screen(Some(Some(source))));ui.close_menu();}
-                            }
-                            #[cfg(target_os="macos")]
-                            if ui.button("Sélecteur système").clicked(){self.command(Command::Screen(Some(None)));ui.close_menu();}
-                            #[cfg(target_os="linux")]
-                            if std::env::var_os("WAYLAND_DISPLAY").is_some() && ui.button("Sélecteur système").clicked(){self.command(Command::Screen(Some(None)));ui.close_menu();}
-                        });
-                    }
-                    ui.menu_button("Périphériques",|ui|{
-                        let mut input=None;let mut output=None;
-                        for (i,name) in self.inputs.iter().enumerate(){if ui.selectable_label(i==self.input,format!("Micro : {name}")).clicked(){input=Some(i);}}
-                        for (i,name) in self.outputs.iter().enumerate(){if ui.selectable_label(i==self.output,format!("Sortie : {name}")).clicked(){output=Some(i);}}
-                        if let Some(i)=input{self.input=i;self.command(Command::Input(i));}
-                        if let Some(i)=output{self.output=i;self.command(Command::Output(i));}
-                        ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #"));
-                    });
                 }
+            }else if self.ready&&!self.closing{
+                if crate::desktop::button(ui,"Quitter l’appel",false,"Arrêter le média et couper tous les périphériques"){self.stop_report(session);}
+            }else{
+                ui.spinner();if ui.button("Annuler l’appel").clicked(){self.stop_report(session);}
             }
-            ui.small(&self.status);
+            let ready=self.ready&&!self.closing;
+            let availability=if ready{"Basculer le microphone"}else{"Rejoins une conversation pour utiliser le microphone"};
+            if ui.add_enabled(ready,egui::Button::new(if self.state.mic{"Micro actif"}else{"Micro coupé"}).selected(self.state.mic).min_size(egui::vec2(36.,32.))).on_hover_text(availability).clicked(){
+                self.command(Command::Mic(!self.state.mic));
+            }
+            if ui.add_enabled(ready,egui::Button::new(if self.state.camera{"Caméra active"}else{"Caméra coupée"}).selected(self.state.camera).min_size(egui::vec2(36.,32.))).clicked(){
+                self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
+            }
+            if self.state.screen{
+                if crate::desktop::button(ui,"Arrêter l’écran",true,"Arrêter le partage d’écran"){self.command(Command::Screen(None));}
+            }else{
+                ui.add_enabled_ui(ready,|ui|{
+                    ui.menu_button("Partager",|ui|{
+                        if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
+                        if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
+                        let sources=self.sources.clone();
+                        for source in sources{
+                            if ui.button(&source.name).clicked(){self.command(Command::Screen(Some(Some(source))));ui.close_menu();}
+                        }
+                        #[cfg(target_os="macos")]
+                        if ui.button("Sélecteur système").clicked(){self.command(Command::Screen(Some(None)));ui.close_menu();}
+                        #[cfg(target_os="linux")]
+                        if std::env::var_os("WAYLAND_DISPLAY").is_some() && ui.button("Sélecteur système").clicked(){self.command(Command::Screen(Some(None)));ui.close_menu();}
+                    });
+                });
+            }
         });
+    }
+    pub fn control_notice(&self,ui:&mut egui::Ui){
+        if !self.status.is_empty()&&(self.worker.is_some()||self.consent.is_some()){ui.small(&self.status);}
+    }
+    pub fn settings(&mut self,ui:&mut egui::Ui){
+        if !self.status.is_empty(){ui.small(&self.status);}
+        if !self.ready||self.closing{ui.weak("Périphériques disponibles après activation d’une conversation.");return;}
+        let mut input=None;let mut output=None;
+        egui::ComboBox::from_id_salt("micro-device").selected_text(self.inputs.get(self.input).map(String::as_str).unwrap_or("Micro")).show_ui(ui,|ui|{
+            for (i,name) in self.inputs.iter().enumerate(){if ui.selectable_label(i==self.input,name).clicked(){input=Some(i);}}
+        });
+        egui::ComboBox::from_id_salt("speaker-device").selected_text(self.outputs.get(self.output).map(String::as_str).unwrap_or("Sortie audio")).show_ui(ui,|ui|{
+            for (i,name) in self.outputs.iter().enumerate(){if ui.selectable_label(i==self.output,name).clicked(){output=Some(i);}}
+        });
+        if let Some(i)=input{self.input=i;self.command(Command::Input(i));}
+        if let Some(i)=output{self.output=i;self.command(Command::Output(i));}
+        if ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #")).changed()&&self.state.camera{
+            self.command(Command::Camera(Some(self.camera_index)));
+        }
+    }
+    pub fn video_strip(&self,ui:&mut egui::Ui){
         if !self.textures.is_empty(){
             egui::ScrollArea::horizontal().max_height(142.).show(ui,|ui|{
                 ui.horizontal(|ui|{

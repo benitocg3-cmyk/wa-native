@@ -24,6 +24,7 @@ mod objects;
 mod files;
 mod property_edit;
 mod zone_features;
+mod desktop;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -43,7 +44,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("WA Native", options, Box::new(move |cc| {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        desktop::theme(&cc.egui_ctx);
         let mut app=NativeApp::new(cc.egui_ctx.clone());
         app.automated_benchmark=automated;
         Ok(Box::new(app))
@@ -52,6 +53,8 @@ fn main() -> eframe::Result<()> {
 
 struct Walk{request:Option<u64>,following:bool,cells:std::collections::VecDeque<(i32,i32)>,deadline:Instant,end:(f32,f32),speed:f32}
 struct NativeApp {
+    shell:desktop::Shell,
+    features:desktop::Features,
     world: World,
     script:script::Host,
     map_audio:map_audio::AudioUi,
@@ -117,6 +120,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
+            shell:desktop::Shell::default(),features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
@@ -191,7 +195,7 @@ impl NativeApp {
             Some(Ok(Ok((mut sign_in,preview)))) => {
                 sign_in.identity.room=preview.room_url.clone();
                 self.identity=Some(sign_in.identity);self.account_connected=true;
-                if let Some(login)=sign_in.matrix{self.matrix.start(login,ctx.clone());}
+                if preview.features.chat&&preview.features.matrix{if let Some(login)=sign_in.matrix{self.matrix.start(login,ctx.clone());}}
                 if let Some(notice)=sign_in.matrix_notice{self.matrix.note(notice);}
                 self.room=preview.room_url.clone();
                 self.accept_preview(ctx,preview);
@@ -237,7 +241,7 @@ impl NativeApp {
         self.clear_catalogue();
         self.matrix.clear();
         self.matrix_announced=None;
-        self.identity = None;self.account_connected=false;self.map_url.clear();self.raw_map=None;
+        self.identity = None;self.account_connected=false;self.features=desktop::Features::default();self.map_url.clear();self.raw_map=None;
         self.atlases.clear();
         self.missing_atlases = 0;
         self.scene = wam::Scene::default();
@@ -250,6 +254,8 @@ impl NativeApp {
     }
 
     fn accept_preview(&mut self,ctx: &egui::Context,preview: network::Preview) {
+                self.features=preview.features;
+                self.room=preview.room_url.clone();
                 self.map_url=preview.map_url;self.raw_map=preview.raw_map;
                 self.title = preview.name;
                 self.world = preview.world;
@@ -326,6 +332,7 @@ impl NativeApp {
     }
     fn disconnect(&mut self) {
         self.session = None;
+        self.shell.leave();self.matrix.visible=false;
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
         self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();self.files.clear();
         self.joined = false;
@@ -381,7 +388,7 @@ impl NativeApp {
                         self.status = "Connecté au salon".into();
                     }
                     Ok(live::Update::Enter(peer)) => {
-                        if let Some(say)=peer.say.clone(){self.social.incoming_say(peer.id,say);}
+                        if self.features.say{if let Some(say)=peer.say.clone(){self.social.incoming_say(peer.id,say);}}
                         if self.peers.len()<4096 || self.peers.contains_key(&peer.id){
                             self.presence.enter(peer.id,peer.position,Instant::now());self.peers.insert(peer.id,peer);
                         }
@@ -430,13 +437,13 @@ impl NativeApp {
                     Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
                     Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
                     Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
-                    Ok(live::Update::MatrixAreaGranted(id))=>{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=true;}}},
+                    Ok(live::Update::MatrixAreaGranted(id))=>{if self.features.chat&&self.features.matrix{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=false;self.shell.people=false;}}}},
                     Ok(live::Update::SpaceOpened(name,id))=>self.social.open(name,id),
                     Ok(live::Update::SpaceClosed(name))=>{self.social.close(&name);self.media.leave(&name);},
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
                     Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
-                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);self.social.event(event);},
+                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);if self.features.chat{self.social.event(event);}},
                     Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
                     Ok(live::Update::IceServers(servers))=>self.media.ice(servers),
                     Ok(live::Update::Details(update))=>{
@@ -448,7 +455,7 @@ impl NativeApp {
                                 if let Some(chat)=details.chat_id{peer.chat_id=Some(chat.value);}
                             }
                             if let Some(var)=details.variable{if update.id==self.social.self_id{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&var.value){self.script.dispatch("playerVar",serde_json::json!({"name":var.name,"value":value}));}}}
-                            if let Some(say)=details.say{self.social.incoming_say(update.id,say);}
+                            if self.features.say{if let Some(say)=details.say{self.social.incoming_say(update.id,say);}}
                         }
                     }
                     Ok(live::Update::Emote(emote))=>self.social.incoming_emote(emote),
@@ -539,7 +546,7 @@ impl NativeApp {
                 Action::Status{status}=>{
                     if let Some(value)=match status.as_str(){"ONLINE"=>Some(1),"BUSY"=>Some(8),"DO_NOT_DISTURB"=>Some(9),"BACK_IN_A_MOMENT"=>Some(10),_=>None}{self.social.status=value;}
                 }
-                Action::Message{message,bubble:true,..}=>{if let Some(session)=&self.session{self.social.script_chat(session,message);}},
+                Action::Message{message,bubble:true,..}=>{if self.features.chat{if let Some(session)=&self.session{self.social.script_chat(session,message);}}},
                 action=>self.script.local(action),
             }
         }
@@ -677,6 +684,174 @@ impl NativeApp {
         if manual||self.walk_path.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}
     }
 
+    fn show_chat(&mut self){
+        if !self.features.chat{return;}
+        if self.social.visible||self.matrix.visible{
+            self.social.visible=false;self.matrix.visible=false;
+        }else{
+            self.shell.people=false;
+            if self.social.unread()==0&&self.features.matrix&&self.matrix.connected(){self.matrix.visible=true;self.social.visible=false;}
+            else{self.social.visible=true;}
+        }
+    }
+    fn show_people(&mut self){
+        if !self.features.people{return;}
+        self.shell.people=!self.shell.people;
+        if self.shell.people{self.social.visible=false;self.matrix.visible=false;}
+    }
+    fn desktop_header(&mut self,ctx:&egui::Context){
+        if !ctx.wants_keyboard_input(){
+            if ctx.input(|i|i.key_pressed(egui::Key::F11)){self.shell.fullscreen=!self.shell.fullscreen;ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.shell.fullscreen));}
+            if self.joined{
+                if ctx.input(|i|i.key_pressed(egui::Key::F2)){self.show_chat();}
+                if ctx.input(|i|i.key_pressed(egui::Key::F3)){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
+                if ctx.input(|i|i.key_pressed(egui::Key::F4)){self.show_people();}
+            }
+        }
+        egui::TopBottomPanel::top("desktop_header").show(ctx,|ui|{
+            ui.horizontal(|ui|{
+                desktop::dot(ui,if self.joined{desktop::ACCENT}else{Color32::from_rgb(143,156,169)});
+                ui.strong(if self.joined{self.title.chars().take(42).collect::<String>()}else{"WA Native".into()});
+                if !self.joined{ui.weak(if self.pending.is_some()||self.auth_pending.is_some()||self.session.is_some(){"Connexion…"}else{"Accueil"});}
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    if desktop::button(ui,"Réglages",self.shell.settings,"Affichage, périphériques et diagnostics"){self.shell.settings=!self.shell.settings;}
+                    if self.joined{
+                        if ui.menu_button(self.player_name.chars().take(24).collect::<String>(),|ui|{
+                            ui.strong(&self.player_name);
+                            ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(self.social.zone_status.unwrap_or(self.social.status)));ui.label("Disponibilité");});
+                            if let Some(session)=&self.session{self.social.availability_ui(ui,session);}
+                            ui.separator();
+                            if ui.button("Quitter la salle").clicked(){self.disconnect();self.status="Déconnecté.".into();ui.close_menu();}
+                        }).response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
+                        if let Some(invite)=self.loaded.as_ref().and_then(|(room,_)|desktop::invitation(room)){
+                            let copied=self.shell.share_notice.is_some_and(|t|t.elapsed()<Duration::from_secs(3));
+                            if copied{ctx.request_repaint_after(Duration::from_secs(3));}
+                            if desktop::button(ui,if copied{"Lien copié"}else{"Inviter"},copied,"Copier le lien public de la salle (sans paramètres d’authentification)"){
+                                ctx.copy_text(invite);self.shell.share_notice=Some(Instant::now());
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+    fn desktop_dock(&mut self,ctx:&egui::Context){
+        egui::TopBottomPanel::bottom("desktop_dock").show(ctx,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                if self.features.chat{
+                    let unread=self.social.unread();
+                    let chat_label=if unread>0{format!("Chat · {unread}")}else{"Chat".into()};
+                    if desktop::button(ui,chat_label,self.social.visible||self.matrix.visible,"Conversations (F2)"){self.show_chat();}
+                    if self.features.matrix&&self.matrix.connected(){
+                        ui.menu_button("Messages",|ui|{
+                            if ui.button("À proximité").clicked(){self.social.visible=true;self.matrix.visible=false;self.shell.people=false;ui.close_menu();}
+                            if ui.button("Messagerie Matrix").clicked(){self.matrix.visible=true;self.social.visible=false;self.shell.people=false;ui.close_menu();}
+                        });
+                    }
+                }
+                if self.features.people&&desktop::button(ui,format!("Participants · {}",self.peers.len()),self.shell.people,"Personnes visibles sur cette carte (F4)"){self.show_people();}
+                if desktop::button(ui,"Rechercher",self.zone_controls.search_visible,"Rechercher un lieu ou un objet (F3)"){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
+                if let Some(session)=&self.session{self.social.reaction_ui(ui,session,self.features.say);}
+                if self.editor.allowed&&self.scene.editable&&desktop::button(ui,if self.editor.visible{"Fermer l’édition"}else{"Éditer"},self.editor.visible,"Créer ou modifier la carte"){
+                    self.editor.visible=!self.editor.visible;
+                    if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;self.shell.peer=None;}
+                }
+            });
+            if let Some(session)=&self.session{
+                self.media.controls(ui,session);
+                self.media.control_notice(ui);
+            }
+        });
+    }
+    fn people_panel(&mut self,ctx:&egui::Context){
+        egui::SidePanel::right("desktop_people").default_width(260.).min_width(220.).resizable(true).show(ctx,|ui|{
+            ui.horizontal(|ui|{ui.heading("Participants");if ui.button("Fermer").clicked(){self.shell.people=false;}});
+            ui.label(format!("{} personnes visibles",self.peers.len()));
+            ui.add(egui::TextEdit::singleline(&mut self.shell.people_query).hint_text("Rechercher un nom").char_limit(96).desired_width(f32::INFINITY));
+            let query=self.shell.people_query.trim().to_lowercase();
+            let mut selected=None;
+            egui::ScrollArea::vertical().show(ui,|ui|{
+                ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(self.social.zone_status.unwrap_or(self.social.status)));ui.strong(format!("{} (toi)",self.player_name));});
+                ui.separator();
+                let mut count=0;
+                for peer in self.peers.values().filter(|p|p.name.to_lowercase().contains(&query)).take(256){
+                    count+=1;
+                    ui.push_id(peer.id,|ui|{ui.horizontal(|ui|{
+                        desktop::dot(ui,desktop::status_color(peer.availability));
+                        ui.vertical(|ui|{
+                            if ui.selectable_label(self.shell.peer==Some(peer.id),peer.name.chars().take(60).collect::<String>()).clicked(){selected=Some(peer.id);}
+                            ui.small(social::availability(peer.availability));
+                        });
+                    });ui.separator();});
+                }
+                if count==0{ui.weak("Aucun autre participant visible.");}
+            });
+            if let Some(id)=selected{self.shell.peer=Some(id);}
+        });
+    }
+    fn peer_window(&mut self,ctx:&egui::Context){
+        let Some(id)=self.shell.peer else{return;};
+        let Some(peer)=self.peers.get(&id).filter(|_|self.features.people)else{self.shell.peer=None;return;};
+        let name=peer.name.chars().take(80).collect::<String>();
+        let availability=peer.availability;let position=peer.position;let chat=peer.chat_id.clone();
+        let mut open=true;let mut go=false;let mut direct=false;
+        egui::Window::new(name).id(egui::Id::new("participant-card")).open(&mut open).collapsible(false).default_width(240.).show(ctx,|ui|{
+            ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(availability));ui.label(social::availability(availability));});
+            go=ui.add_enabled(position.is_some(),egui::Button::new("Aller vers cette personne")).clicked();
+            if self.features.chat&&self.features.matrix&&self.matrix.user.is_some()&&chat.is_some(){
+                direct=ui.button("Envoyer un message privé").clicked();
+            }
+        });
+        if go{if let Some(p)=position{self.click_walk((p.x as f32,p.y as f32),ctx);}open=false;}
+        if direct{if let Some(user)=chat{self.matrix.direct(user);self.social.visible=false;self.shell.people=false;}open=false;}
+        if !open{self.shell.peer=None;}
+    }
+    fn desktop_settings(&mut self,ctx:&egui::Context,scenario:&str){
+        if !self.shell.settings{return;}
+        let mut open=true;
+        egui::Window::new("Réglages").id(egui::Id::new("desktop-settings")).open(&mut open).default_width(380.).collapsible(false).show(ctx,|ui|{
+            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-110.).max(180.)).show(ui,|ui|{
+                ui.heading("Affichage");
+                ui.horizontal(|ui|{
+                    ui.add(egui::Slider::new(&mut self.zoom,0.5..=3.).text("Zoom"));
+                    if ui.button("Réinitialiser").clicked(){self.zoom=1.;}
+                });
+                if ui.checkbox(&mut self.shell.fullscreen,"Plein écran (F11)").changed(){ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.shell.fullscreen));}
+                ui.separator();
+                ui.heading("Audio et vidéo");
+                self.media.settings(ui);
+                self.map_audio.ui(ui);
+                ui.separator();
+                egui::CollapsingHeader::new("Raccourcis").show(ui,|ui|{
+                    ui.label("Flèches, WASD ou ZQSD : déplacement");
+                    ui.label("Clic droit ou double-clic : marcher");
+                    ui.label("Molette : zoom · E : interagir");
+                    ui.label("F2 : chat · F3 : recherche · F4 : participants");
+                    ui.label("Échap : interrompre le déplacement ou le suivi");
+                });
+                egui::CollapsingHeader::new("Session et diagnostics").show(ui,|ui|{
+                    ui.label(&self.status);
+                    if !self.script.status().is_empty(){ui.small(self.script.status());}
+                    ui.label(format!("{} × {} tuiles · {} atlas · {} manquants",self.world.width,self.world.height,self.atlases.len(),self.missing_atlases));
+                    if self.scene.unresolved>0{ui.label(format!("{} objets sans modèle",self.scene.unresolved));}
+                    if self.scene.collection_failures>0{ui.label(format!("{} collections indisponibles",self.scene.collection_failures));}
+                    if self.cache.failed_count()>0{ui.label(format!("{} textures non téléchargées ou illisibles",self.cache.failed_count()));}
+                    ui.separator();
+                    if let Some(bytes)=self.meter.current{ui.label(format!("{:.1} Mio (RSS)",benchmark::mib(bytes)));}else{ui.weak("Mémoire non disponible sur ce système.");}
+                    if ui.button("Actualiser la mémoire").clicked(){self.meter.refresh();}
+                    if self.meter.running(){
+                        ui.add(egui::ProgressBar::new(self.meter.seconds() as f32/60.).show_percentage());
+                        if ui.button("Annuler").clicked(){self.meter.stop();}
+                    }else if ui.add_enabled(scenario!="loading",egui::Button::new("Mesurer pendant 60 s")).clicked(){self.meter.start(scenario.to_owned());}
+                    if let Some((median,peak))=self.meter.summary(){ui.label(format!("Médiane : {:.1} Mio · Pic : {:.1} Mio",benchmark::mib(median),benchmark::mib(peak)));}
+                    if self.meter.finished()&&ui.button("Copier CSV").clicked(){ctx.copy_text(self.meter.csv());}
+                    ui.small("RSS du processus natif, hors VRAM. Aucune télémétrie.");
+                });
+            });
+        });
+        self.shell.settings=open;
+    }
+
     fn object_panel(&mut self,ctx:&egui::Context){
         let Some(id)=self.selected_object.clone() else{return};
         if !self.joined||self.editor.visible||ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.selected_object=None;return;}
@@ -717,6 +892,10 @@ impl NativeApp {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (response, painter) = ui.allocate_painter(available, egui::Sense::click());
         let rect = painter.clip_rect();
+        if self.remote&&response.hovered(){
+            let scroll=ui.input(|i|i.smooth_scroll_delta.y);
+            if scroll.abs()>0.01{self.zoom=(self.zoom*(scroll*0.002).exp()).clamp(0.5,3.);}
+        }
         let visual=if self.joined&&!self.editor.visible{zone_features::visual(&self.scene,self.player_px)}else{zone_features::Visual::default()};
         let zoom=visual.focus.map(|f|{
             (rect.width()/(f.size.0+2.*f.margin).max(1.)).min(rect.height()/(f.size.1+2.*f.margin).max(1.)).clamp(0.1,3.)
@@ -892,10 +1071,12 @@ impl NativeApp {
         if !self.remote || self.joined {
             avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id,self.outline));
         }
+        let mut clicked_peer:Option<(i32,i32)>=None;
         for (position, textures, name, local, id,outline) in avatars {
             let p = point(position.x as f32, position.y as f32);
             if !rect.expand(tile*2.).contains(p) { continue; }
             let target = Rect::from_center_size(p,Vec2::new(32.*scale.x,32.*scale.y));
+            if !local&&self.features.people&&!self.editor.visible&&response.clicked_by(egui::PointerButton::Primary)&&!response.double_clicked()&&response.interact_pointer_pos().is_some_and(|p|target.contains(p))&&clicked_peer.is_none_or(|(y,_)|position.y>=y){clicked_peer=Some((position.y,id));}
             let row = match position.direction { 0 => 3., 1 => 2., 3 => 1., _ => 0. };
             let col = if position.moving { [0.,1.,2.,1.][tick%4] } else { 1. };
             let mut visible = 0;
@@ -931,6 +1112,7 @@ impl NativeApp {
                 painter.text(p+Vec2::new(tile*0.6,-tile*0.7),egui::Align2::CENTER_CENTER,emote,egui::FontId::proportional(20.),Color32::WHITE);
             }
         }
+        if let Some((_,id))=clicked_peer{self.selected_object=None;self.shell.peer=Some(id);}
         draws.sort_by(|a,b| a.0.total_cmp(&b.0));
         for (_,shape) in draws { painter.add(shape); }
         for shape in foreground{painter.add(shape);}
@@ -971,7 +1153,7 @@ impl eframe::App for NativeApp {
                 self.social.update(ctx,session);
                 self.presence.update(ctx,Instant::now());
                 self.media.poll(ctx,session);
-                if let Some(user)=self.matrix.user.clone(){
+                if let Some(user)=self.matrix.user.clone().filter(|_|self.features.chat&&self.features.matrix){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
                 }
             }
@@ -996,7 +1178,7 @@ impl eframe::App for NativeApp {
         if self.joined{
             if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
                 let pos=self.location(self.direction);
-                let (exit,left)=self.zones.update(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32,self.social.status,self.matrix_announced.is_some(),session);
+                let (exit,left)=self.zones.update(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32,self.social.status,self.features.chat&&self.features.matrix&&self.matrix_announced.is_some(),session);
                 self.social.zone_status=self.zones.imposed;
                 for id in left{self.matrix.hide_area(&id);}
                 area_exit=exit;
@@ -1019,30 +1201,19 @@ impl eframe::App for NativeApp {
         }
         if self.meter.running() { ctx.request_repaint_after(Duration::from_millis(200)); }
 
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.heading("WA Native");
-                ui.separator();
-                ui.label("Développement · rendu natif");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new("SANS WEBVIEW").color(Color32::from_rgb(93, 220, 184)));
-                });
-            });
-            ui.add_space(8.0);
-        });
-
+        self.desktop_header(ctx);
+        if self.joined{self.desktop_dock(ctx);}
+        if !self.joined{
         egui::SidePanel::left("connection").resizable(true).default_width(260.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(12.0);
-            ui.heading("Salle");
+            ui.heading("Rejoindre une salle");
             ui.label("URL du salon");
-            ui.add(egui::TextEdit::singleline(&mut self.room).hint_text("https://…/@/…").desired_width(f32::INFINITY));
-            ui.label("Pusher (optionnel)");
-            ui.add(egui::TextEdit::singleline(&mut self.pusher).hint_text("https://…/").desired_width(f32::INFINITY));
-            ui.label("Laisse vide : détection automatique.");
+            ui.add_enabled(self.pending.is_none()&&self.auth_pending.is_none()&&self.session.is_none()&&self.reconnect_at.is_none(),egui::TextEdit::singleline(&mut self.room).hint_text("https://…/@/…").desired_width(f32::INFINITY));
+            if ui.checkbox(&mut self.shell.show_advanced,"Configuration avancée").changed(){ctx.request_repaint();}
+            if self.shell.show_advanced{ui.label("Pusher (détection automatique si vide)");ui.add(egui::TextEdit::singleline(&mut self.pusher).hint_text("https://…/").desired_width(f32::INFINITY));}
             let enabled = self.pending.is_none() && self.auth_pending.is_none() && self.session.is_none()&&self.reconnect_at.is_none() && !self.room.trim().is_empty();
-            if ui.add_enabled(enabled, egui::Button::new("Charger un aperçu")).clicked() {
+            if ui.add_enabled(enabled, egui::Button::new("Continuer en invité")).clicked() {
                 self.loaded = None;
                 self.load(ctx);
             }
@@ -1111,63 +1282,33 @@ impl eframe::App for NativeApp {
                         if ui.button("Relancer le catalogue").clicked(){self.load_catalogue(ctx);}
                     }
                     if self.reconnect_at.is_some()&&ui.button("Annuler la reconnexion").clicked(){self.reconnect_at=None;self.reconnect_attempt=0;self.status="Déconnecté.".into();}
-                    let ready=!self.player_name.trim().is_empty() && self.catalogue.is_some()&&self.reconnect_at.is_none();
-                    if ui.add_enabled(ready, egui::Button::new("Rejoindre en natif (expérimental)")).clicked() { self.reconnect_attempt=0;self.join(ctx); }
+                    let ready=!self.player_name.trim().is_empty() && self.catalogue.is_some()&&self.reconnect_at.is_none()&&self.loaded.as_ref().is_some_and(|(room,_)|room==self.room.trim());
+                    if ui.add_enabled(ready, egui::Button::new("Rejoindre la salle")).clicked() { self.reconnect_attempt=0;self.join(ctx); }
                 } else {
                     if ui.button("Déconnecter").clicked() { self.disconnect(); self.status = "Déconnecté.".into(); }
-                    ui.label(format!("{} personnes visibles", self.peers.len()));
+                    ui.spinner();ui.label("Connexion en cours…");
                 }
             }
             ui.add_space(6.0);
             ui.separator();
-            ui.heading("Session");
             ui.label(&self.status);
-            if !self.script.status().is_empty(){ui.small(self.script.status());}
-            ui.label(format!("{} × {} tuiles", self.world.width, self.world.height));
-            ui.add_space(8.0);
-            ui.separator();
-            ui.heading("Mémoire");
-            if let Some(bytes) = self.meter.current { ui.label(format!("{:.1} Mio (RSS)", benchmark::mib(bytes))); }
-            else { ui.label("Mesure indisponible sur ce système."); }
-            if ui.button("Actualiser").clicked() { self.meter.refresh(); }
-            if self.meter.running() {
-                ui.add(egui::ProgressBar::new(self.meter.seconds() as f32 / 60.0).show_percentage());
-                if ui.button("Annuler").clicked() { self.meter.stop(); }
-            } else if ui.add_enabled(scenario != "loading", egui::Button::new("Mesurer pendant 60 s")).clicked() {
-                self.meter.start(scenario.to_owned());
-            }
-            if let Some((median, peak)) = self.meter.summary() {
-                ui.label(format!("Médiane : {:.1} Mio", benchmark::mib(median)));
-                ui.label(format!("Pic : {:.1} Mio · {} mesures", benchmark::mib(peak), self.meter.count()));
-            }
-            if self.meter.finished() && ui.button("Copier CSV").clicked() {
-                ctx.copy_text(self.meter.csv());
-            }
-            ui.label("RSS du seul processus natif, pas la VRAM. Aucun envoi de données.");
             });
         });
-
+        }
         if self.joined{
+            if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;}
             self.script.ui(ctx);
-            if self.matrix.visible{self.matrix.panel(ctx);}
-            else if let Some(session)=&self.session{self.social.panel(ctx,session);}
+            if self.features.chat&&self.features.matrix&&self.matrix.visible{self.social.visible=false;self.shell.people=false;self.matrix.panel(ctx);}
+            else if self.features.chat&&self.social.visible{self.shell.people=false;if let Some(session)=&self.session{self.social.panel(ctx,session);}}
+            else if self.features.people&&self.shell.people{self.people_panel(ctx);}
         }
         if let Some(session)=&self.session{if self.joined{let pos=self.location(self.direction);self.editor.ui(ctx,&mut self.scene,&self.world,&mut self.cache,session,pos.x,pos.y);}}
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(&self.title);
+            if !self.joined{ui.heading(&self.title);ui.small(if self.remote{"Aperçu de la carte"}else{"Flèches, clic droit ou double-clic pour se déplacer."});}
             if self.remote {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{} atlas chargés · {} manquants", self.atlases.len(), self.missing_atlases));
-                    ui.add(egui::Slider::new(&mut self.zoom, 0.5..=3.0).text("Zoom"));
-                });
-                if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM sans modèle · {} chargés", self.scene.unresolved,self.scene.objects.len())); }
-                if self.scene.collection_failures>0{ui.label(format!("{} collections d’objets indisponibles",self.scene.collection_failures));}
-                if self.cache.failed_count()>0{ui.label(format!("{} textures non téléchargées ou illisibles",self.cache.failed_count()));}
                 if self.joined {
                     if let Some(session)=&self.session{
-                        self.social.toolbar(ui,session);
                         self.presence.controls(ui,session,&self.peers,self.social.self_id);
-                        self.media.ui(ui,session);
                         self.zone_controls.ui(ui,&self.scene,self.player_px,session);
                     }
                     if let Some(message)=self.presence.announcements.front().cloned(){
@@ -1186,21 +1327,9 @@ impl eframe::App for NativeApp {
                             if ui.small_button("Fermer").clicked(){self.presence.announcements.pop_front();}
                         });
                     }
-                    self.map_audio.ui(ui);
-                    if self.editor.allowed&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’éditeur"}else{"Modifier la carte"}).clicked(){self.editor.visible=!self.editor.visible;}
-                    if self.matrix.connected(){
-                        if ui.button(if self.matrix.visible{"Chat de proximité"}else{"Messagerie Matrix"}).clicked(){self.matrix.visible=!self.matrix.visible;self.social.visible=true;}
-                        if self.matrix.user.is_some(){
-                            ui.menu_button("Message privé",|ui|{
-                                for peer in self.peers.values().filter(|p|p.chat_id.is_some()).take(100){
-                                    if ui.button(&peer.name).clicked(){
-                                        if let Some(user)=peer.chat_id.clone(){self.matrix.direct(user);}
-                                        ui.close_menu();
-                                    }
-                                }
-                            });
-                        }
-                    }
+                    self.media.video_strip(ui);
+                    // Current-zone actions are bounded and scroll instead of covering the map.
+                    egui::ScrollArea::vertical().id_salt("context-actions").min_scrolled_height(0.).max_height(136.).show(ui,|ui|{
                     let pos = self.location(self.direction);
                     let legacy=self.world.legacy_properties(pos.x as f32,pos.y as f32);
                     for key in ["openWebsite","openTab"]{
@@ -1241,22 +1370,20 @@ impl eframe::App for NativeApp {
                             }
                         }
                     }
+                    });
                 }
-                if self.missing_atlases > 0 { ui.label("Atlas non pris en charge : couleurs de remplacement."); }
                 if let Some(target)=self.teleport.clone(){
                     if ui.button("Rejoindre la destination").clicked(){
                         self.travel(ctx,&target);
                     }
                 }
-            } else {
-                ui.label("Flèches, clic droit ou double-clic pour se déplacer.");
             }
-            if self.joined{ui.small("Clic droit ou double-clic pour te déplacer · Échap pour arrêter");}
-            ui.add_space(6.0);
             self.render_world(ui);
         });
+        self.desktop_settings(ctx,&scenario);
         self.object_panel(ctx);
         if self.joined{
+            self.peer_window(ctx);
             self.files.ui(ctx);
             if let Some(target)=self.zone_controls.search(ctx,&self.scene,&self.world,self.player){self.click_walk(target,ctx);}
         }

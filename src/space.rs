@@ -319,12 +319,13 @@ pub struct Conversation {
     pub typing:BTreeMap<String,std::time::Instant>,
 }
 impl Conversation {
-    pub fn insert(&mut self, sender:String, c:Chat){
+    pub fn insert(&mut self, sender:String, c:Chat)->bool{
         let id=c.id.unwrap_or_else(||uuid::Uuid::new_v4().to_string());
-        if id.len()>128 || self.messages.iter().any(|m|m.id==id){return;}
+        if id.len()>128 || self.messages.iter().any(|m|m.id==id){return false;}
         let name=self.users.get(&sender).map(|u|u.name.clone()).or(c.sender_name).unwrap_or_else(||"Participant".into());
         self.messages.push_back(Line{id,sender:name.chars().take(100).collect(),text:c.text.chars().take(4000).collect(),quote:c.quote.map(|q|Quote{id:q.id.chars().take(128).collect(),excerpt:q.excerpt.chars().take(300).collect(),sender:q.sender.map(|s|s.chars().take(100).collect())}),mine:sender==self.self_id,reactions:BTreeMap::new()});
         while self.messages.len()>200{self.messages.pop_front();}
+        true
     }
     pub fn reaction(&mut self,sender:String,r:Reaction){
         if r.emoji.len()>64{return;}

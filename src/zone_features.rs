@@ -93,7 +93,6 @@ impl Controls{
             }
         }
         if self.pending.is_some()||count>0{if !self.status.is_empty(){ui.small(&self.status);}}
-        if ui.button("Rechercher sur la carte").clicked(){self.search_visible=!self.search_visible;}
     }
     pub fn search(&mut self,ctx:&egui::Context,scene:&wam::Scene,world:&World,player:(i32,i32))->Option<(f32,f32)>{
         if !self.search_visible{return None;}

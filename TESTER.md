@@ -7,9 +7,9 @@
 Décompresser l'archive GitHub Actions. Windows : lancer `wa-native.exe`. Linux : si nécessaire, `chmod +x wa-native` puis `./wa-native`. macOS : exécutable de développement non signé, compilé pour l'architecture du runner GitHub ; ne pas désactiver les protections du système.
 
 1. Laisser la démo locale s'afficher et stabiliser 60 secondes.
-2. Cliquer **Mesurer pendant 60 s**. L'application affiche la médiane et le pic RSS.
+2. Ouvrir **Réglages → Session et diagnostics**, puis cliquer **Mesurer pendant 60 s**. L'application affiche la médiane et le pic RSS.
 3. Cliquer **Copier CSV** pour conserver les valeurs brutes en octets.
-4. Si la carte de ton instance est compatible, saisir son URL dans le client, charger son aperçu, puis refaire 60 secondes. La connexion anonyme native est encore expérimentale, sans média, et ciblée sur la version officielle v1.36.1.
+4. Si la carte de ton instance est compatible, saisir son URL dans le client, charger son aperçu, puis refaire 60 secondes. La connexion native et les médias sont encore en développement, ciblés sur la version officielle v1.36.1.
 5. Pour comparer à l'application officielle, fermer le client testé et utiliser la même carte, le même nombre de personnes et les mêmes fonctionnalités actives. Comparer les mêmes unités et métriques.
 
 ## Comparer les arbres de processus sous Windows
