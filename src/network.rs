@@ -23,6 +23,7 @@ pub struct Preview {
     pub name: String,
     pub world: World,
     pub room_url: String,
+    pub map_url:String,
     pub pusher_url: String,
     pub atlases: Vec<crate::assets::AtlasPayload>,
     pub missing_atlases: usize,
@@ -190,7 +191,7 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
         let (atlases, missing_atlases) = crate::assets::load(client, &map_url, &mut world);
         let scene = wam.map(|(url, document)| document.instantiate(client, &url, &meta.entity_collections_urls, &mut world)).unwrap_or_default();
         return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
-            room_url: room_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, scene });
+            room_url: room_url.to_string(),map_url:map_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, scene });
     }
     Err("Trop de redirections internes.".into())
 }

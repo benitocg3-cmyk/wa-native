@@ -17,6 +17,7 @@ mod p2p;
 mod capture;
 mod zones;
 mod mapedit;
+mod script;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -45,6 +46,11 @@ fn main() -> eframe::Result<()> {
 
 struct NativeApp {
     world: World,
+    script:script::Host,
+    map_url:String,
+    account_connected:bool,
+    script_path:Option<(u64,std::collections::VecDeque<(i32,i32)>)>,
+    outline:Option<u32>,
     player: (i32, i32),
     remote: bool,
     room: String,
@@ -91,7 +97,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(), player: (2, 2), remote: false,
+            world: World::demo(),script:script::Host::default(),map_url:String::new(),account_connected:false,script_path:None,outline:None, player: (2, 2), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -144,7 +150,7 @@ impl NativeApp {
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.auth_cancel=Some(cancel.clone());
         self.auth_pending=Some(rx);
-        self.identity=None;
+        self.identity=None;self.account_connected=false;
         self.loaded=None;
         self.status="Connexion dans le navigateur système…".into();
         let ctx=ctx.clone();
@@ -163,7 +169,7 @@ impl NativeApp {
         match result {
             Some(Ok(Ok((mut sign_in,preview)))) => {
                 sign_in.identity.room=preview.room_url.clone();
-                self.identity=Some(sign_in.identity);
+                self.identity=Some(sign_in.identity);self.account_connected=true;
                 if let Some(login)=sign_in.matrix{self.matrix.start(login,ctx.clone());}
                 if let Some(notice)=sign_in.matrix_notice{self.matrix.note(notice);}
                 self.room=preview.room_url.clone();
@@ -188,7 +194,7 @@ impl NativeApp {
     fn load(&mut self, ctx: &egui::Context) {
         self.join_after_load=false;self.travel_area=None;self.travel_selection=None;
         self.clear_catalogue();
-        self.identity=None;
+        self.identity=None;self.account_connected=false;
         self.matrix.clear();
         self.matrix_announced=None;
         let room = self.room.clone();
@@ -209,7 +215,7 @@ impl NativeApp {
         self.clear_catalogue();
         self.matrix.clear();
         self.matrix_announced=None;
-        self.identity = None;
+        self.identity = None;self.account_connected=false;self.map_url.clear();
         self.atlases.clear();
         self.missing_atlases = 0;
         self.scene = wam::Scene::default();
@@ -222,6 +228,7 @@ impl NativeApp {
     }
 
     fn accept_preview(&mut self,ctx: &egui::Context,preview: network::Preview) {
+                self.map_url=preview.map_url;
                 self.title = preview.name;
                 self.world = preview.world;
                 self.atlases.clear();
@@ -278,7 +285,7 @@ impl NativeApp {
             self.identity.as_ref().filter(|id|id.room==current&&id.pusher==pusher).map(|id|auth::Identity{room:destination.to_string(),pusher:pusher.clone(),token:id.token.clone()})
         }else{None};
         self.disconnect();self.clear_catalogue();
-        if !same_origin{self.matrix.clear();}
+        if !same_origin{self.matrix.clear();self.account_connected=false;}
         self.identity=identity.clone();
         self.room=destination.to_string();
         self.pusher=if same_origin{pusher}else{String::new()};
@@ -293,6 +300,7 @@ impl NativeApp {
     }
     fn disconnect(&mut self) {
         self.session = None;
+        self.script.clear();self.script_path=None;self.outline=None;
         self.joined = false;
         self.peers.clear();
         self.social.reset();
@@ -338,6 +346,12 @@ impl NativeApp {
                         if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;session.move_to(self.location(self.direction));}
                         let pos=self.location(self.direction);
                         if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,room,pos.x as f32,pos.y as f32);}
+                        let room=self.loaded.as_ref().map(|(r,_)|script::public_url(r)).unwrap_or_default();
+                        let snapshot=serde_json::json!({"name":self.player_name,"room":room,"mapUrl":script::public_url(&self.map_url),
+                            "tags":self.script.tags,"userId":user.id,"logged":self.account_connected,
+                            "position":{"x":pos.x,"y":pos.y,"direction":pos.direction,"moving":pos.moving},
+                            "variables":script::values(user.variables),"playerVariables":script::values(user.player_variables)});
+                        self.script.start(&self.world.script_refs,self.world.scripts_classic,&self.map_url,snapshot,ctx);
                         self.status = "Connecté au salon".into();
                     }
                     Ok(live::Update::Enter(peer)) => {
@@ -348,7 +362,10 @@ impl NativeApp {
                         if let Some(old) = self.peers.get_mut(&peer.id) { old.position = peer.position; }
                     }
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
-                    Ok(live::Update::AccessTags(tags))=>self.scene.set_tags(tags,&mut self.world),
+                    Ok(live::Update::AccessTags(tags))=>{self.script.tags=tags.iter().take(512).cloned().collect();self.scene.set_tags(tags,&mut self.world);},
+                    Ok(live::Update::Variable(v))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&v.value){self.script.dispatch("var",serde_json::json!({"name":v.name,"value":value}));}},
+                    Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"data":script::from_wire(ev.data),"senderId":ev.sender})),
+                    Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
                     Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
                     Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
                     Ok(live::Update::MatrixAreaGranted(id))=>{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=true;}}},
@@ -364,13 +381,17 @@ impl NativeApp {
                         if let Some(details)=update.details{
                             if let Some(peer)=self.peers.get_mut(&update.id){
                                 if details.availability!=0{peer.availability=details.availability;}
+                                if let Some(color)=&details.outline{peer.outline=color.value;peer.has_outline=true;}
+                                if details.remove_outline.as_ref().is_some_and(|v|v.value){peer.has_outline=false;}
                                 if let Some(chat)=details.chat_id{peer.chat_id=Some(chat.value);}
                             }
+                            if let Some(var)=details.variable{if update.id==self.social.self_id{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&var.value){self.script.dispatch("playerVar",serde_json::json!({"name":var.name,"value":value}));}}}
                             if let Some(say)=details.say{self.social.incoming_say(update.id,say);}
                         }
                     }
                     Ok(live::Update::Emote(emote))=>self.social.incoming_emote(emote),
                     Ok(live::Update::MoveTo(position))=>{
+                        if let Some((request,_))=self.script_path.take(){self.script.reply(request,false);}
                         let x=position.x.div_euclid(self.world.tile_width);let y=position.y.div_euclid(self.world.tile_height);
                         if self.world.can_walk(x,y){self.player=(x,y);self.direction=position.direction;}
                     }
@@ -385,6 +406,61 @@ impl NativeApp {
         if let Some(reason) = ended { self.disconnect(); self.status = reason; }
     }
 
+    fn poll_script(&mut self,ctx:&egui::Context){
+        use script::Action;
+        for action in self.script.poll(){
+            match action{
+                Action::Variable{request,name,value,player,public,persist,scope}=>{
+                    let value=value.to_string();
+                    let ok=!name.is_empty()&&name.len()<=256&&value.len()<=32768&&matches!(scope,0|1)&&self.session.as_ref().is_some_and(|session|{
+                        let data=protocol::Variable{name:name.clone(),value:value.clone()};
+                        let player=player.then_some(protocol::PlayerVariable{name,value,public,persist,scope});
+                        session.command(live::Command::ScriptVariable{request,variable:data,player}).is_ok()
+                    });
+                    if !ok{self.script.reply(request,false);}
+                }
+                Action::Event{request,name,data,targets}=>{
+                    let ok=!name.is_empty()&&name.len()<=256&&targets.len()<=64&&targets.iter().all(|id|*id>0)
+                        &&script::to_wire(&data).is_some_and(|data|self.session.as_ref().is_some_and(|s|
+                            s.command(live::Command::ScriptEvent{request,event:protocol::SendScriptEvent{name,data:Some(data),targets}}).is_ok()));
+                    if !ok{self.script.reply(request,false);}
+                }
+                Action::Layer{name,visible}=>{if name.len()<=256&&self.world.set_layer_visible(&name,visible){ctx.request_repaint();}},
+                Action::Navigate{url,external}=>{
+                    if url.len()>2048{continue;}
+                    let base=if external{Some(self.map_url.as_str())}else{self.loaded.as_ref().map(|(room,_)|room.as_str())};
+                    let target=base.and_then(|b|url::Url::parse(b).ok()).and_then(|b|b.join(&url).ok()).and_then(|u|network::validated_url(u.as_str()).ok());
+                    if let Some(target)=target{
+                        if external{self.script.link(target);}else if target.query().is_none(){self.teleport=Some(target.to_string());}
+                    }
+                }
+                Action::Move{request,x,y,teleport}=>{
+                    if let Some((previous,_))=self.script_path.take(){self.script.reply(previous,false);}
+                    if !x.is_finite()||!y.is_finite()||x<0.||y<0.||x>i32::MAX as f64||y>i32::MAX as f64{
+                        self.script.reply(request,false);continue;
+                    }
+                    let target=((x as i32).div_euclid(self.world.tile_width),(y as i32).div_euclid(self.world.tile_height));
+                    if !self.world.can_walk(target.0,target.1){self.script.reply(request,false);continue;}
+                    if teleport{
+                        self.player=target;self.moving=false;
+                        if let Some(s)=&self.session{s.move_to(self.location(self.direction));}
+                        self.script.reply(request,true);
+                    }else if let Some(path)=self.world.path(self.player,target){
+                        if path.is_empty(){self.script.reply(request,true);}else{self.script_path=Some((request,path));}
+                    }else{self.script.reply(request,false);}
+                }
+                Action::Outline{r,g,b,remove}=>{
+                    if remove{self.outline=None;}else if [r,g,b].iter().all(|v|v.is_finite()&&*v>=0.&&*v<=255.){
+                        self.outline=Some(((r as u32)<<16)|((g as u32)<<8)|b as u32);
+                    }else{continue;}
+                    if let Some(session)=&self.session{let _=session.command(live::Command::Outline(self.outline));}
+                    ctx.request_repaint();
+                }
+                action=>self.script.local(action),
+            }
+        }
+    }
+
     fn move_player(&mut self, ctx: &egui::Context) {
         if (self.remote && !self.joined) || ctx.wants_keyboard_input() {
             if self.moving {
@@ -393,19 +469,29 @@ impl NativeApp {
             }
             return;
         }
-        let delta = ctx.input(|i| {
+        let mut delta = ctx.input(|i| {
             if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) || i.key_down(egui::Key::Z) { (0, -1) }
             else if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) { (0, 1) }
             else if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) || i.key_down(egui::Key::Q) { (-1, 0) }
             else if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) { (1, 0) }
             else { (0, 0) }
         });
+        if delta!=(0,0){if let Some((request,_))=self.script_path.take(){self.script.reply(request,false);}}
+        if delta==(0,0){
+            let next=self.script_path.as_ref().and_then(|(_,path)|path.front().copied());
+            if let Some(next)=next{
+                if self.world.can_walk(next.0,next.1)&&(next.0-self.player.0).abs()+(next.1-self.player.1).abs()==1{delta=(next.0-self.player.0,next.1-self.player.1);}
+                else if let Some((request,_))=self.script_path.take(){self.script.reply(request,false);}
+            }
+        }
         if delta != (0, 0) {
             let interval = Duration::from_millis(95);
             if self.last_step.elapsed() >= interval {
                 let candidate = (self.player.0 + delta.0, self.player.1 + delta.1);
                 if self.world.can_walk(candidate.0, candidate.1) {
                     self.player = candidate;
+                    let arrived=self.script_path.as_mut().is_some_and(|(_,path)|{if path.front()==Some(&candidate){path.pop_front();}path.is_empty()});
+                    if arrived{if let Some((request,_))=self.script_path.take(){self.script.reply(request,true);}}
                     let direction = match delta { (0, -1) => 0, (1, 0) => 1, (0, 1) => 2, _ => 3 };
                     self.direction = direction;
                     self.moving = true;
@@ -452,7 +538,8 @@ impl NativeApp {
             painter.add(egui::Shape::mesh(mesh));
         } else {
             // Batch quads per atlas and per visible layer, preserving layer order.
-            for layer in &self.world.layers {
+            for (layer,info) in self.world.layers.iter().zip(&self.world.layer_info) {
+                if !info.visible{continue;}
                 let mut meshes: Vec<egui::Mesh> = self.atlases.iter().map(|atlas|
                     egui::Mesh::with_texture(atlas.texture.id())).collect();
                 let mut fallback = egui::Mesh::default();
@@ -502,18 +589,22 @@ impl NativeApp {
         let tick = (self.animation_start.elapsed().as_millis()/100) as usize;
         let mut avatars = Vec::new();
         for peer in self.peers.values() {
-            if let Some(p) = peer.position { avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id)); }
+            if let Some(p) = peer.position { avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id,peer.has_outline.then_some(peer.outline))); }
         }
         if !self.remote || self.joined {
-            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id));
+            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id,self.outline));
         }
-        for (position, textures, name, local, id) in avatars {
+        for (position, textures, name, local, id,outline) in avatars {
             let p = point(position.x as f32, position.y as f32);
             if !rect.expand(tile*2.).contains(p) { continue; }
             let target = Rect::from_center_size(p,Vec2::new(32.*scale.x,32.*scale.y));
             let row = match position.direction { 0 => 3., 1 => 2., 3 => 1., _ => 0. };
             let col = if position.moving { [0.,1.,2.,1.][tick%4] } else { 1. };
             let mut visible = 0;
+            if let Some(color)=outline{
+                let c=Color32::from_rgb((color>>16) as u8,(color>>8) as u8,color as u8);
+                draws.push((position.y as f32+15.9,egui::Shape::circle_stroke(p,tile*0.52,egui::Stroke::new(2.,c))));
+            }
             for layer in textures.iter().take(16) {
                 let url = base.as_ref().and_then(|b| b.join(&layer.url).ok()).or_else(|| url::Url::parse(&layer.url).ok());
                 let Some(url) = url else { continue };
@@ -566,7 +657,15 @@ impl eframe::App for NativeApp {
                 }
             }
         }
+        if self.joined{self.poll_script(ctx);}
         self.move_player(ctx);
+        if self.joined{
+            let pos=self.location(self.direction);
+            let areas=self.scene.areas.iter().filter(|a|self.scene.can_enter(a)&&a.contains(pos.x as f32,pos.y as f32)).map(|a|a.name.clone()).filter(|n|!n.is_empty()).take(128).collect();
+            let layers=self.world.active_layers(self.player.0,self.player.1).into_iter().collect();
+            self.script.position(pos,areas,layers);
+            for text in self.social.script_messages.drain(..){self.script.dispatch("chat",serde_json::json!(text));}
+        }
         let mut area_exit=None;
         if self.joined{
             if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
@@ -696,6 +795,7 @@ impl eframe::App for NativeApp {
             ui.separator();
             ui.heading("Session");
             ui.label(&self.status);
+            if !self.script.status().is_empty(){ui.small(self.script.status());}
             ui.label(format!("{} × {} tuiles", self.world.width, self.world.height));
             ui.add_space(8.0);
             ui.separator();
@@ -721,6 +821,7 @@ impl eframe::App for NativeApp {
         });
 
         if self.joined{
+            self.script.ui(ctx);
             if self.matrix.visible{self.matrix.panel(ctx);}
             else if let Some(session)=&self.session{self.social.panel(ctx,session);}
         }

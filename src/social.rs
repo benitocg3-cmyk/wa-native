@@ -21,6 +21,7 @@ pub struct Social {
     clear_speech:Option<Instant>,
     pub error:String,
     pub visible:bool,
+    pub script_messages:Vec<String>,
 }
 impl Social {
     pub fn reset(&mut self){*self=Self{status:1,visible:true,..Default::default()};}
@@ -195,6 +196,7 @@ impl Social {
             }
             if ui.add_enabled(!self.draft.trim().is_empty(),egui::Button::new("Envoyer")).clicked(){
                 if self.send(session,live::Command::Chat{room:name,text:self.draft.trim().to_owned(),quote:self.quote.clone()}){
+                    if self.script_messages.len()<16{self.script_messages.push(self.draft.trim().to_owned());}
                     self.draft.clear();self.quote=None;self.stop_typing(session);
                 }
             }

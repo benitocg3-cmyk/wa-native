@@ -16,10 +16,11 @@ pub struct Name {
 #[derive(Clone, PartialEq, Message)]
 pub struct Query {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="QueryKind",tags="9,13,14,15")] pub kind:Option<QueryKind>,
+    #[prost(oneof="QueryKind",tags="6,9,13,14,15")] pub kind:Option<QueryKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum QueryKind {
+    #[prost(message,tag="6")] ScriptEvent(crate::protocol::SendScriptEvent),
     #[prost(message,tag="9")] Ice(Empty),
     #[prost(message,tag="13")] MatrixEnter(Name),
     #[prost(message, tag="14")] Join(Join),
@@ -34,10 +35,11 @@ pub struct Join {
 #[derive(Clone, PartialEq, Message)]
 pub struct Answer {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="AnswerKind",tags="2,11,15,16,17")] pub kind:Option<AnswerKind>,
+    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17")] pub kind:Option<AnswerKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum AnswerKind {
+    #[prost(message,tag="8")] ScriptEvent(Empty),
     #[prost(message,tag="11")] Ice(IceServers),
     #[prost(message,tag="2")] Error(ErrorText),
     #[prost(message,tag="15")] MatrixEntered(Empty),

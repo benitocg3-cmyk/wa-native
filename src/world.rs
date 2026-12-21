@@ -12,7 +12,10 @@ pub struct World {
     pub width: usize,
     pub height: usize,
     pub tiles: Vec<u32>, // composite fallback
-    pub layers: Vec<Vec<u32>>, // ordered visible layers, flags preserved
+    pub layers: Vec<Vec<u32>>, // ordered layers, flags preserved
+    pub layer_info:Vec<LayerInfo>,
+    pub script_refs:Vec<String>,
+    pub scripts_classic:bool,
     pub obstacles: Vec<bool>,
     pub collision_gids: Vec<u32>,
     pub tilesets: Vec<TilesetRef>,
@@ -21,6 +24,8 @@ pub struct World {
     pub spawn: (i32, i32),
 }
 
+#[derive(Debug,Clone)]
+pub struct LayerInfo {pub name:String,pub visible:bool,pub collision:bool,pub properties:Vec<Property>}
 #[derive(Debug, Clone, Deserialize)]
 pub struct TilesetRef {
     pub firstgid: u32,
@@ -59,6 +64,7 @@ struct TiledMap {
     #[serde(default)] orientation: String,
     #[serde(default)] layers: Vec<Layer>,
     #[serde(default)] tilesets: Vec<TilesetRef>,
+    #[serde(default)] properties:Vec<Property>,
 }
 
 #[derive(Deserialize)]
@@ -126,7 +132,7 @@ impl World {
                 else if y == 6 { tiles[idx] = 4; }
             }
         }
-        Self { width, height, tiles, obstacles, layers: vec![], collision_gids: vec![], tilesets: vec![], tile_width: 32, tile_height: 32, spawn: (2, 2) }
+        Self { width, height, tiles, obstacles, layers: vec![],layer_info:vec![],script_refs:vec![],scripts_classic:false, collision_gids: vec![], tilesets: vec![], tile_width: 32, tile_height: 32, spawn: (2, 2) }
     }
 
     pub fn from_tiled(bytes: &[u8]) -> Result<Self, String> {
@@ -143,11 +149,11 @@ impl World {
             return Err("Taille de tuile invalide.".into());
         }
         let mut world = Self { width, height, tiles: vec![0; width * height], obstacles: vec![false; width * height],
-            layers: vec![], collision_gids: vec![], tilesets: map.tilesets,
+            layers: vec![],layer_info:vec![],script_refs:map.properties.iter().filter(|p|p.name=="script").filter_map(|p|p.value.as_str()).filter(|s|!s.trim().is_empty()&&s.len()<=2048).take(16).map(str::to_owned).collect(),scripts_classic:property_true(&map.properties,"scriptDisableModuleSupport"), collision_gids: vec![], tilesets: map.tilesets,
             tile_width: map.tile_width, tile_height: map.tile_height, spawn: ((width/2) as i32, (height/2) as i32) };
         let mut budget = 0;
-        world.composite(&map.layers, 0, 0, true, &mut budget)?;
-        if world.layers.is_empty() {
+        world.composite(&map.layers, 0, 0, true, "", &mut budget)?;
+        if world.layers.is_empty()||!world.layer_info.iter().any(|l|l.visible) {
             return Err("Aucune couche de tuiles visible.".into());
         }
         let initial: Vec<_> = world.tilesets.iter().map(|t| (t.firstgid, t.definition.clone())).collect();
@@ -156,18 +162,18 @@ impl World {
         Ok(world)
     }
 
-    fn composite(&mut self, layers: &[Layer], dx: i64, dy: i64, parent_visible: bool, budget: &mut usize) -> Result<(), String> {
+    fn composite(&mut self, layers: &[Layer], dx: i64, dy: i64, parent_visible: bool,prefix:&str, budget: &mut usize) -> Result<(), String> {
         for layer in layers {
             let x0 = dx + i64::from(layer.x);
             let y0 = dy + i64::from(layer.y);
             let visible = parent_visible && layer.visible;
+            let name=if prefix.is_empty(){layer.name.clone()}else{format!("{prefix}/{}",layer.name)};
             if layer.kind == "group" {
-                self.composite(&layer.layers, x0, y0, visible, budget)?;
+                self.composite(&layer.layers, x0, y0, visible, &name, budget)?;
             } else if layer.kind == "tilelayer" {
                 let start = layer.name == "start" || property_true(&layer.properties, "start");
                 let collision_layer = property_true(&layer.properties, "collides");
-                // Hidden start/collision layers remain meaningful for movement.
-                if !visible && !start && !collision_layer { continue; }
+                // Hidden layers remain available to native map scripts and collision rules.
                 let data = layer.data.as_ref().ok_or("Couche de tuiles sans données.")?;
                 let (w, h) = (layer.width as usize, layer.height as usize);
                 if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
@@ -185,13 +191,13 @@ impl World {
                         let dst = y as usize * self.width + x as usize;
                         if start { self.spawn = (x as i32, y as i32); }
                         if collision_layer { self.obstacles[dst] = true; }
-                        if visible && !start {
+                        if !start {
                             render_layer[dst] = raw_gid;
-                            self.tiles[dst] = gid;
+                            if visible{self.tiles[dst] = gid;}
                         }
                     }
                 }
-                if visible && !start { self.layers.push(render_layer); }
+                if !start { self.layers.push(render_layer);self.layer_info.push(LayerInfo{name,visible,collision:collision_layer,properties:layer.properties.clone()}); }
             }
         }
         Ok(())
@@ -210,11 +216,52 @@ impl World {
         self.collision_gids.extend(blocked);
     }
 
+    pub fn set_layer_visible(&mut self,name:&str,visible:bool)->bool{
+        let mut changed=false;
+        for info in &mut self.layer_info{
+            if info.name==name||info.name.rsplit('/').next()==Some(name){
+                changed|=info.visible!=visible;info.visible=visible;
+            }
+        }
+        if changed{
+            self.tiles.fill(0);
+            for (layer,info) in self.layers.iter().zip(&self.layer_info){if info.visible{for (dst,gid) in self.tiles.iter_mut().zip(layer){if *gid&GID_MASK!=0{*dst=*gid&GID_MASK;}}}}
+            // Visibility is visual only: collision permissions stay intact.
+        }
+        changed
+    }
+    pub fn active_layers(&self,x:i32,y:i32)->Vec<String>{
+        if x<0||y<0||x as usize>=self.width||y as usize>=self.height{return vec![];}
+        let idx=y as usize*self.width+x as usize;
+        self.layers.iter().zip(&self.layer_info).filter(|(layer,_)|layer[idx]&GID_MASK!=0).map(|(_,info)|info.name.clone()).take(128).collect()
+    }
     pub fn ensure_spawn(&mut self) {
         if self.can_walk(self.spawn.0, self.spawn.1) { return; }
         if let Some(idx) = self.tiles.iter().enumerate().find(|(i, gid)| **gid != 0 && !self.obstacles[*i]).map(|(i, _)| i) {
             self.spawn = ((idx % self.width) as i32, (idx / self.width) as i32);
         }
+    }
+
+    /// Shortest cardinal path, with a bounded search allocation and a 14s walk limit.
+    pub fn path(&self,start:(i32,i32),end:(i32,i32))->Option<std::collections::VecDeque<(i32,i32)>>{
+        if !self.can_walk(start.0,start.1)||!self.can_walk(end.0,end.1){return None;}
+        let idx=|p:(i32,i32)|p.1 as usize*self.width+p.0 as usize;
+        let start=idx(start);let end=idx(end);
+        let mut pred=vec![u32::MAX;self.width*self.height];
+        let mut q=std::collections::VecDeque::from([start]);pred[start]=start as u32;
+        while let Some(at)=q.pop_front(){
+            if at==end{
+                let mut path=std::collections::VecDeque::new();let mut i=end;
+                while i!=start{if path.len()>=140{return None;}path.push_front(((i%self.width) as i32,(i/self.width) as i32));i=pred[i] as usize;}
+                return Some(path);
+            }
+            let x=(at%self.width) as i32;let y=(at/self.width) as i32;
+            for (dx,dy) in [(0,-1),(1,0),(0,1),(-1,0)]{
+                let p=(x+dx,y+dy);
+                if self.can_walk(p.0,p.1){let i=idx(p);if pred[i]==u32::MAX{pred[i]=at as u32;q.push_back(i);}}
+            }
+        }
+        None
     }
 
     pub fn can_walk(&self, x: i32, y: i32) -> bool {

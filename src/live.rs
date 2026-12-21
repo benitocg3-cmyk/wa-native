@@ -16,6 +16,7 @@ pub enum Update {
     Leave(i32),
     End(String),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>),
+    Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
     SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
@@ -26,7 +27,9 @@ pub enum Command {
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
     Edit(crate::mapedit::Edit),
-    Say(String), Emote(String), Availability(i32), ChatId(String),
+    ScriptVariable{request:u64,variable:crate::protocol::Variable,player:Option<crate::protocol::PlayerVariable>},
+    ScriptEvent{request:u64,event:crate::protocol::SendScriptEvent},
+    Say(String), Emote(String), Availability(i32), ChatId(String), Outline(Option<u32>),
     EnterArea(space::Request), ExitArea(String), MatrixAreaEnter(String), MatrixAreaLeave(String),
     MediaState{room:String,mic:bool,camera:bool,screen:bool},
     MediaSignal{room:String,receiver:String,signal:space::WebRtcSignal,screen:bool},
@@ -195,6 +198,9 @@ async fn run(
     let mut local_textures=Vec::new();
     let mut ice_requested=false;
     let mut next_matrix_query=1_000_000_001i32;
+    let mut next_script_query=1_500_000_000i32;
+    let mut script_queries=BTreeMap::<i32,(u64,std::time::Instant)>::new();
+    let mut script_rate=std::time::Instant::now();let mut script_count=0u32;
     let mut matrix_queries=BTreeMap::<i32,String>::new();
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut next_out = move |body: Out| {
@@ -219,6 +225,7 @@ async fn run(
                 if !joined {continue;}
                 let mut outgoing=Vec::new();
                 let mut echo=None;
+                let mut script_ack=None;
                 match command {
                     Command::Chat{room,text,quote} if !text.trim().is_empty() && text.len()<=16_000=>{
                         if let Some(self_id)=spaces.active(&room){
@@ -242,6 +249,7 @@ async fn run(
                     }
                     Command::Say(text)=>outgoing.push(Out::Details(Details{say:Some(Say{text:text.chars().take(240).collect(),kind:0}),..Default::default()})),
                     Command::Emote(emote) if emote.len()<=64=>outgoing.push(Out::Emote(EmotePrompt{emote})),
+                    Command::Outline(color)=>outgoing.push(Out::Details(Details{outline:color.map(|value|UInt32Value{value}),remove_outline:color.is_none().then_some(BoolValue{value:true}),..Default::default()})),
                     Command::Availability(availability) if matches!(availability,1|2|3|4|6|7|8|9|10|11|12|14)=>outgoing.push(Out::Details(Details{availability,..Default::default()})),
                     Command::ChatId(id) if id.starts_with('@') && id.len()<=512=>outgoing.push(Out::Details(Details{chat_id:Some(StringValue{value:id}),..Default::default()})),
                     Command::MediaState{room,mic,camera,screen}=>{
@@ -275,12 +283,32 @@ async fn run(
                         matrix_queries.retain(|_,r|r!=&room);
                         outgoing.push(Out::MatrixLeave(space::Name{name:room}));
                     }
+                    Command::ScriptVariable{request,variable,player}=>{
+                        if script_rate.elapsed()>=Duration::from_secs(1){script_rate=std::time::Instant::now();script_count=0;}
+                        if script_count<20&&variable.name.len()<=256&&variable.value.len()<=32768{
+                            script_count+=1;
+                            if let Some(player)=player{outgoing.push(Out::Details(Details{variable:Some(player),..Default::default()}));}
+                            else{outgoing.push(Out::Variable(variable));}
+                            script_ack=Some((request,true));
+                        }else{script_ack=Some((request,false));}
+                    }
+                    Command::ScriptEvent{request,event}=>{
+                        if script_rate.elapsed()>=Duration::from_secs(1){script_rate=std::time::Instant::now();script_count=0;}
+                        let expired=script_queries.iter().filter(|(_,(_,at))|at.elapsed()>Duration::from_secs(15)).map(|(id,(req,_))|(*id,*req)).collect::<Vec<_>>();
+                        for (id,req) in expired{script_queries.remove(&id);notify(tx,ctx,Update::ScriptReply(req,false))?;}
+                        if script_count<20&&event.encoded_len()<=65536&&event.name.len()<=256&&script_queries.len()<64{
+                            script_count+=1;
+                            let id=next_script_query;next_script_query=next_script_query.checked_add(1).unwrap_or(1_500_000_000);script_queries.insert(id,(request,std::time::Instant::now()));
+                            outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::ScriptEvent(event))}));
+                        }else{script_ack=Some((request,false));}
+                    }
                     Command::Edit(edit) if can_edit&&edit.encoded_len()<=128*1024=>outgoing.push(Out::MapEdit(edit)),
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
                     Command::ExitArea(name)=>{outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
                 }
                 for out in outgoing {sink.send(next_out(out)).await.map_err(|_|"Envoi interrompu.")?;}
+                if let Some((request,ok))=script_ack{notify(tx,ctx,Update::ScriptReply(request,ok))?;}
                 if let Some(echo)=echo{notify(tx,ctx,Update::SpaceEvent(echo))?;}
             }
             message = stream.next() => {
@@ -317,6 +345,7 @@ async fn run(
                                     if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
                                     continue;
                                 }
+                                if let Some((request,_))=script_queries.remove(&answer.id){notify(tx,ctx,Update::ScriptReply(request,matches!(answer.kind,Some(space::AnswerKind::ScriptEvent(_))))?;continue;}
                                 if let Some(room)=matrix_queries.remove(&answer.id){
                                     if matches!(answer.kind,Some(space::AnswerKind::MatrixEntered(_))){notify(tx,ctx,Update::MatrixAreaGranted(room))?;}
                                     else{notify(tx,ctx,Update::Notice("Accès au salon Matrix de la zone refusé.".into()))?;}
@@ -340,6 +369,8 @@ async fn run(
                                         Event::Position(peer) if joined => notify(tx, ctx, Update::Move(peer))?,
                                         Event::Leave(peer) if joined => notify(tx, ctx, Update::Leave(peer.id))?,
                                         Event::Details(details) if joined=>notify(tx,ctx,Update::Details(details))?,
+                                        Event::Variable(value) if joined=>notify(tx,ctx,Update::Variable(value))?,
+                                        Event::ScriptEvent(event) if joined=>notify(tx,ctx,Update::ScriptEvent(event))?,
                                         Event::MapEdit(edit) if joined=>notify(tx,ctx,Update::MapEdit(edit))?,
                                         Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
                                         Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
@@ -463,7 +494,7 @@ mod tests {
             }
             send(&mut socket,1,In::Connected(crate::mapedit::Connected::default())).await;
             assert!(matches!(recv(&mut socket).await,Out::Join(_)));
-            send(&mut socket,2,In::Joined(Joined{id:7,textures:vec![],can_edit:false})).await;
+            send(&mut socket,2,In::Joined(Joined{id:7,textures:vec![],can_edit:false,..Default::default()})).await;
             send(&mut socket,3,In::JoinSpace(space::Request{name:"bubble".into(),properties:vec!["name".into()]})).await;
             let Out::Query(query)=recv(&mut socket).await else{panic!("missing space query")};
             assert!(matches!(query.kind,Some(space::QueryKind::Join(space::Join{ref name,filter:0,..})) if name=="bubble"));

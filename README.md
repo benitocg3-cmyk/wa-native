@@ -24,6 +24,10 @@ cargo test
 - Protocole expérimental ciblé : `dev` et version amont `v1.36.1` (empreinte API dérivée des sources étiquetées ; à vérifier sur l’image officielle). Les autres versions sont explicitement refusées plutôt que de simuler la compatibilité.
 - HTTPS obligatoire sauf loopback pour le développement; requêtes réseau sur un thread séparé, délais et taille des réponses bornés.
 
+## Scripts et interactions de carte
+
+Le client exécute les scripts classiques ou modules déclarés dans Tiled sur un thread isolé, sans DOM, accès fichiers, API Node ni identifiants de connexion. Il traduit un sous-ensemble de l’API WA en commandes natives : état/variables de salle et joueur, événements de scripts, zones/couches, fenêtres d’interaction, timers, déplacement avec recherche de chemin, contour d’avatar et liens soumis à confirmation. L’API navigateur, les applications intégrées et les autres méthodes de scripting ne sont pas encore couvertes. Le moteur limite son tas à 24 Mio et borne les téléchargements et le temps CPU ; les scripts incompatibles sont signalés. Les modifications de variables sont acquittées après envoi, pas après acceptation serveur.
+
 ## Exécutable et mesure
 
 Les builds release sont disponibles dans GitHub Actions sous les archives `wa-native-Windows`, `wa-native-Linux`, `wa-native-macOS`. Chaque archive contient l'exécutable et le guide [TESTER.md](TESTER.md). La CI Linux mesure aussi la mémoire au repos hors ligne sans intervention humaine ; cette référence ne mesure pas une réunion réelle. Le benchmark intégré relève la mémoire résidente durant 60 secondes (Windows/Linux/macOS), affiche médiane/pic et copie le CSV. Le script Windows optionnel permet de mesurer l'arbre de processus d'Electron avec la même métrique. Les textes, données de session et résultats ne sont pas envoyés.
@@ -32,7 +36,7 @@ Les builds release sont disponibles dans GitHub Actions sous les archives `wa-na
 
 Viser **moins de 400 Mo de RAM** en utilisation équivalente à une installation Electron rapportée à ~800 Mo. Cet objectif n'est pas une mesure ni une garantie. Le premier benchmark doit comparer les mêmes cartes, utilisateurs, fenêtres et états micro/caméra.
 
-- Rendu natif OpenGL par egui/eframe, sans DOM ni JavaScript.
+- Rendu natif OpenGL par egui/eframe, sans DOM. Les scripts de carte déclarés sont isolés dans un moteur QuickJS à mémoire et temps CPU limités ; pas de Chromium/WebView.
 - Repaint piloté par les interactions et temporisé lors du déplacement.
 - Pas de média actif en arrière-plan.
 - Chargement des métadonnées et lecture de la configuration HTML sans exécuter ou rendre la page web.

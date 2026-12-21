@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 14, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -47,6 +47,7 @@ pub enum Out {
     #[prost(message, tag = "2")] Move(Move),
     #[prost(message, tag = "6")] Details(Details),
     #[prost(message, tag = "13")] Emote(EmotePrompt),
+    #[prost(message,tag="14")] Variable(Variable),
     #[prost(message, tag = "20")] Query(space::Query),
     #[prost(message, tag = "21")] Pong(Empty),
     #[prost(message,tag="24")] MapEdit(crate::mapedit::Edit),
@@ -88,6 +89,8 @@ pub enum In {
 #[derive(Clone, PartialEq, Message)]
 pub struct Joined {
     #[prost(int32, tag = "4")] pub id: i32,
+    #[prost(message,repeated,tag="6")] pub variables:Vec<Variable>,
+    #[prost(message,repeated,tag="10")] pub player_variables:Vec<Variable>,
     #[prost(message, repeated, tag = "8")] pub textures: Vec<CharacterTexture>,
     #[prost(bool,tag="16")] pub can_edit:bool,
 }
@@ -101,13 +104,15 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 10, 11, 13, 16, 17, 18, 23, 25, 29, 30")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 25, 29, 30")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
     #[prost(message, tag = "4")] Enter(Peer),
     #[prost(message, tag = "5")] Leave(PeerId),
     #[prost(message, tag = "7")] Emote(EmoteEvent),
+    #[prost(message,tag="8")] Variable(Variable),
+    #[prost(message,tag="20")] ScriptEvent(ScriptEvent),
     #[prost(message, tag = "10")] Details(PeerDetails),
     #[prost(message, tag = "11")] Ping(Empty),
     #[prost(message,tag="13")] MapEdit(crate::mapedit::Edit),
@@ -130,6 +135,8 @@ pub struct Peer {
     #[prost(string, tag = "3")] pub name: String,
     #[prost(message, repeated, tag = "4")] pub textures: Vec<CharacterTexture>,
     #[prost(message, optional, tag = "5")] pub position: Option<Position>,
+    #[prost(uint32,tag="9")] pub outline:u32,
+    #[prost(bool,tag="10")] pub has_outline:bool,
     #[prost(int32, tag = "11")] pub availability:i32,
     #[prost(string, optional, tag = "13")] pub chat_id:Option<String>,
     #[prost(message, optional, tag = "14")] pub say:Option<Say>,
@@ -144,8 +151,15 @@ pub struct Say {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct StringValue { #[prost(string,tag="1")] pub value:String }
+#[derive(Clone,PartialEq,Message)]
+pub struct UInt32Value{#[prost(uint32,tag="1")] pub value:u32}
+#[derive(Clone,PartialEq,Message)]
+pub struct BoolValue{#[prost(bool,tag="1")] pub value:bool}
 #[derive(Clone, PartialEq, Message)]
 pub struct Details {
+    #[prost(message,optional,tag="3")] pub outline:Option<UInt32Value>,
+    #[prost(message,optional,tag="4")] pub remove_outline:Option<BoolValue>,
+    #[prost(message,optional,tag="7")] pub variable:Option<PlayerVariable>,
     #[prost(int32,tag="6")] pub availability:i32,
     #[prost(message,optional,tag="8")] pub chat_id:Option<StringValue>,
     #[prost(message,optional,tag="9")] pub say:Option<Say>,
@@ -189,4 +203,25 @@ mod tests {
         let frame = Inbound::decode(&[8, 1, 18, 3, 130, 1, 0][..]).unwrap();
         assert!(frame.payload.unwrap().kind.is_none());
     }
+}
+
+#[derive(Clone,PartialEq,Message)]
+pub struct Variable{#[prost(string,tag="1")] pub name:String,#[prost(string,tag="2")] pub value:String}
+#[derive(Clone,PartialEq,Message)]
+pub struct PlayerVariable{
+    #[prost(string,tag="1")] pub name:String,#[prost(string,tag="2")] pub value:String,
+    #[prost(bool,tag="3")] pub public:bool,#[prost(bool,tag="4")] pub persist:bool,
+    #[prost(int32,tag="6")] pub scope:i32,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct ScriptEvent{
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,optional,tag="2")] pub data:Option<prost_types::Value>,
+    #[prost(int32,optional,tag="3")] pub sender:Option<i32>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct SendScriptEvent{
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,optional,tag="2")] pub data:Option<prost_types::Value>,
+    #[prost(int32,repeated,tag="3")] pub targets:Vec<i32>,
 }
