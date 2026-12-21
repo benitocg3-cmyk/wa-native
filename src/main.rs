@@ -12,6 +12,8 @@ mod auth;
 mod space;
 mod social;
 mod matrix;
+mod media;
+mod capture;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -69,6 +71,7 @@ struct NativeApp {
     peers: BTreeMap<i32, protocol::Peer>,
     social: social::Social,
     matrix: matrix::MatrixUi,
+    media: media::MediaUi,
     matrix_announced:Option<String>,
     teleport: Option<String>,
 }
@@ -83,7 +86,7 @@ impl NativeApp {
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),matrix_announced:None,teleport: None,
+            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,
         }
     }
 
@@ -244,6 +247,7 @@ impl NativeApp {
         self.joined = false;
         self.peers.clear();
         self.social.reset();
+        self.media.clear();
         self.matrix_announced=None;
         self.teleport=None;
         self.textures.clear();
@@ -270,7 +274,7 @@ impl NativeApp {
         }
     }
 
-    fn poll_live(&mut self) {
+    fn poll_live(&mut self,ctx:&egui::Context) {
         let mut ended = None;
         if let Some(session) = self.session.as_ref() {
             for _ in 0..256 {
@@ -291,12 +295,13 @@ impl NativeApp {
                     }
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
                     Ok(live::Update::SpaceOpened(name,id))=>self.social.open(name,id),
-                    Ok(live::Update::SpaceClosed(name))=>self.social.close(&name),
+                    Ok(live::Update::SpaceClosed(name))=>{self.social.close(&name);self.media.leave(&name);},
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
                     Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
                     Ok(live::Update::SpaceEvent(event))=>self.social.event(event),
-                    Ok(live::Update::SpacePrivate(_event))=>{},
+                    Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
+                    Ok(live::Update::IceServers(_servers))=>{},
                     Ok(live::Update::Details(update))=>{
                         if let Some(details)=update.details{
                             if let Some(peer)=self.peers.get_mut(&update.id){
@@ -491,11 +496,12 @@ impl eframe::App for NativeApp {
         self.poll_auth(ctx);
         self.poll_catalogue();
         self.cache.poll(ctx);
-        self.poll_live();
+        self.poll_live(ctx);
         self.matrix.poll();
         if let Some(session)=&self.session{
             if self.joined{
                 self.social.update(ctx,session);
+                self.media.poll(ctx,session);
                 if let Some(user)=self.matrix.user.clone(){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
                 }
@@ -649,7 +655,7 @@ impl eframe::App for NativeApp {
                 });
                 if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
                 if self.joined {
-                    if let Some(session)=&self.session{self.social.toolbar(ui,session);}
+                    if let Some(session)=&self.session{self.social.toolbar(ui,session);self.media.ui(ui,session);}
                     if self.matrix.connected(){
                         if ui.button(if self.matrix.visible{"Chat de proximité"}else{"Messagerie Matrix"}).clicked(){self.matrix.visible=!self.matrix.visible;self.social.visible=true;}
                         if self.matrix.user.is_some(){

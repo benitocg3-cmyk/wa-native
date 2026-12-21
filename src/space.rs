@@ -16,10 +16,11 @@ pub struct Name {
 #[derive(Clone, PartialEq, Message)]
 pub struct Query {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="QueryKind",tags="14,15")] pub kind:Option<QueryKind>,
+    #[prost(oneof="QueryKind",tags="9,14,15")] pub kind:Option<QueryKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum QueryKind {
+    #[prost(message,tag="9")] Ice(Empty),
     #[prost(message, tag="14")] Join(Join),
     #[prost(message, tag="15")] Leave(Name),
 }
@@ -32,16 +33,26 @@ pub struct Join {
 #[derive(Clone, PartialEq, Message)]
 pub struct Answer {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="AnswerKind",tags="2,16,17")] pub kind:Option<AnswerKind>,
+    #[prost(oneof="AnswerKind",tags="2,11,16,17")] pub kind:Option<AnswerKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum AnswerKind {
+    #[prost(message,tag="11")] Ice(IceServers),
     #[prost(message,tag="2")] Error(ErrorText),
     #[prost(message,tag="16")] Join(Joined),
     #[prost(message,tag="17")] Leave(Empty),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Joined { #[prost(string,tag="1")] pub self_id:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct IceServers { #[prost(message,repeated,tag="1")] pub servers:Vec<IceServer> }
+#[derive(Clone, PartialEq, Message)]
+pub struct IceServer {
+    #[prost(string,repeated,tag="1")] pub urls:Vec<String>,
+    #[prost(string,optional,tag="2")] pub username:Option<String>,
+    #[prost(string,optional,tag="3")] pub credential:Option<String>,
+    #[prost(string,optional,tag="4")] pub credential_type:Option<String>,
+}
 #[derive(Clone, PartialEq, Message)]
 pub struct Filter { #[prost(message,optional,tag="1")] pub name:Option<Name> }
 #[derive(Clone, PartialEq, Message)]
@@ -85,10 +96,12 @@ pub struct PublicIn {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PublicEvent {
-    #[prost(oneof="PublicKind",tags="1,2,5")] pub kind:Option<PublicKind>,
+    #[prost(oneof="PublicKind",tags="1,2,3,4,5")] pub kind:Option<PublicKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum PublicKind {
+    #[prost(message,tag="3")] MuteEveryoneAudio(Empty),
+    #[prost(message,tag="4")] MuteEveryoneVideo(Empty),
     #[prost(message,tag="1")] Chat(Chat),
     #[prost(message,tag="2")] Typing(Typing),
     #[prost(message,tag="5")] Reaction(Reaction),
@@ -128,10 +141,12 @@ pub struct PrivateIn {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PrivateEvent {
-    #[prost(oneof="PrivateKind",tags="4,6,8,9,10,11,12,13,14")] pub kind:Option<PrivateKind>,
+    #[prost(oneof="PrivateKind",tags="1,2,4,6,8,9,10,11,12,13,14")] pub kind:Option<PrivateKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum PrivateKind {
+    #[prost(message,tag="1")] MuteVideo(Mute),
+    #[prost(message,tag="2")] MuteAudio(Mute),
     #[prost(message,tag="4")] WebRtcStart(WebRtcStart),
     #[prost(message,tag="6")] WebRtcSignal(WebRtcSignal),
     #[prost(message,tag="8")] ScreenSignal(WebRtcSignal),
@@ -141,6 +156,27 @@ pub enum PrivateKind {
     #[prost(message,tag="12")] Finalize(Strategy),
     #[prost(message,tag="13")] LiveKit(LiveKitInvitation),
     #[prost(message,tag="14")] LiveKitDisconnect(Empty),
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Mute { #[prost(bool,tag="1")] pub force:bool }
+#[derive(Clone, PartialEq, Message)]
+pub struct PrivateOut {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(string,tag="2")] pub receiver:String,
+    #[prost(message,optional,tag="4")] pub event:Option<PrivateEvent>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct BackOut {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,optional,tag="2")] pub event:Option<BackEvent>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct BackEvent { #[prost(message,optional,tag="3")] pub microphone:Option<MicPublished> }
+#[derive(Clone, PartialEq, Message)]
+pub struct MicPublished {
+    #[prost(string,tag="1")] pub sid:String,
+    #[prost(string,tag="2")] pub language:String,
+    #[prost(string,tag="3")] pub noise_suppression:String,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Strategy { #[prost(string,tag="1")] pub strategy:String }

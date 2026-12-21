@@ -17,7 +17,7 @@ pub enum Update {
     End(String),
     SpaceOpened(String,String), SpaceClosed(String),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
-    SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn),
+    SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
 }
 
@@ -27,6 +27,9 @@ pub enum Command {
     Typing{room:String,typing:bool},
     Say(String), Emote(String), Availability(i32), ChatId(String),
     EnterArea(space::Request), ExitArea(String),
+    MediaState{room:String,mic:bool,camera:bool,screen:bool},
+    MediaSignal{room:String,receiver:String,signal:space::WebRtcSignal,screen:bool},
+    MicrophonePublished{room:String,sid:String},
 }
 pub struct Session {
     pub inbox: Receiver<Update>,
@@ -187,6 +190,7 @@ async fn run(
     let mut joined = false;
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
+    let mut ice_requested=false;
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut next_out = move |body: Out| {
         let frame = encode(nonce, body);
@@ -235,6 +239,22 @@ async fn run(
                     Command::Emote(emote) if emote.len()<=64=>outgoing.push(Out::Emote(EmotePrompt{emote})),
                     Command::Availability(availability) if matches!(availability,1|2|3|6|8|9|10)=>outgoing.push(Out::Details(Details{availability,..Default::default()})),
                     Command::ChatId(id) if id.starts_with('@') && id.len()<=512=>outgoing.push(Out::Details(Details{chat_id:Some(StringValue{value:id}),..Default::default()})),
+                    Command::MediaState{room,mic,camera,screen}=>{
+                        if let Some(id)=spaces.active(&room){
+                            outgoing.push(Out::MediaState(space::UserChange{name:room,user:Some(space::User{id:id.to_owned(),microphone:mic,camera,screen,..Default::default()}),mask:Some(space::FieldMask{paths:vec!["microphoneState".into(),"cameraState".into(),"screenSharingState".into()]})}));
+                        }
+                    }
+                    Command::MediaSignal{room,receiver,signal,screen}=>{
+                        if spaces.active(&room).is_some() && signal.signal.len()<=256*1024{
+                            let kind=if screen{space::PrivateKind::ScreenSignal(signal)}else{space::PrivateKind::WebRtcSignal(signal)};
+                            outgoing.push(Out::Private(space::PrivateOut{name:room,receiver,event:Some(space::PrivateEvent{kind:Some(kind)})}));
+                        }
+                    }
+                    Command::MicrophonePublished{room,sid}=>{
+                        if spaces.active(&room).is_some(){
+                            outgoing.push(Out::Back(space::BackOut{name:room,event:Some(space::BackEvent{microphone:Some(space::MicPublished{sid,language:"fr".into(),noise_suppression:"none".into()})})}));
+                        }
+                    }
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
                     Command::ExitArea(name)=>{outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
@@ -269,6 +289,10 @@ async fn run(
                                 notify(tx,ctx,Update::SpaceClosed(space.name))?;
                             }
                             Some(In::Answer(answer)) if joined=>{
+                                if answer.id==1_000_000_000{
+                                    if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
+                                    continue;
+                                }
                                 let transition=spaces.answer(answer);
                                 for out in transition.outgoing {sink.send(next_out(out)).await.map_err(|_|"Espace interrompu.")?;}
                                 if let Some((name,id))=transition.opened{notify(tx,ctx,Update::SpaceOpened(name,id))?;}
@@ -293,7 +317,13 @@ async fn run(
                                         Event::SpaceUserLeft(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUserLeft(user))?,
                                         Event::SpaceDestroyed(space)=>{spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
                                         Event::Public(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpaceEvent(event))?,
-                                        Event::Private(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpacePrivate(event))?,
+                                        Event::Private(event) if spaces.active(&event.name).is_some()=>{
+                                            if !ice_requested && event.event.as_ref().and_then(|e|e.kind.as_ref()).is_some_and(|kind|matches!(kind,space::PrivateKind::WebRtcStart(_))){
+                                                ice_requested=true;
+                                                sink.send(next_out(Out::Query(space::Query{id:1_000_000_000,kind:Some(space::QueryKind::Ice(Empty{}))}))).await.map_err(|_|"ICE indisponible.")?;
+                                            }
+                                            notify(tx,ctx,Update::SpacePrivate(event))?;
+                                        }
                                         _ => {}
                                     }
                                 }

@@ -1,0 +1,358 @@
+//! Native LiveKit media engine. No WebView and no device capture by default.
+//! Remote frames are downsampled and overwritten, never queued unboundedly.
+use crate::{capture,live,space};
+use eframe::egui;
+use futures_util::StreamExt;
+use livekit::{prelude::*,track::VideoQuality,webrtc::{
+    video_frame::{I420Buffer,VideoRotation,native::VideoFrameBufferExt},
+    video_source::RtcVideoSource,video_stream::native::NativeVideoStream,
+}};
+use std::{collections::BTreeMap,sync::{Arc,Mutex},time::{Duration,Instant}};
+use tokio::task::JoinHandle;
+
+#[derive(Clone,Copy,Default,PartialEq,Eq)]
+pub struct State{pub mic:bool,pub camera:bool,pub screen:bool}
+struct Frame{size:[usize;2],rgb:Vec<u8>,name:String}
+type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
+enum Command{Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
+enum Update{Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
+struct Worker{
+    send:tokio::sync::mpsc::Sender<Command>,
+    recv:tokio::sync::mpsc::Receiver<Update>,
+    stop:tokio::sync::watch::Sender<bool>,
+    frames:Frames,
+}
+impl Drop for Worker{fn drop(&mut self){self.stop.send_replace(true);}}
+impl Worker{
+    fn start(invitation:space::LiveKitInvitation,ctx:egui::Context)->Self{
+        let (send,commands)=tokio::sync::mpsc::channel(24);
+        let (tx,recv)=tokio::sync::mpsc::channel(64);
+        let (stop,cancel)=tokio::sync::watch::channel(false);
+        let frames=Frames::default();let output=frames.clone();
+        std::thread::spawn(move||{
+            let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+                .map_err(|_|"Runtime média indisponible.".to_owned())
+                .and_then(|rt|rt.block_on(run(invitation,commands,cancel,output,tx.clone(),ctx.clone())));
+            if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
+            emit(&tx,&ctx,Update::State(State::default()));
+        });
+        Self{send,recv,stop,frames}
+    }
+}
+fn emit(tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context,msg:Update){
+    if tx.try_send(msg).is_ok(){ctx.request_repaint();}
+}
+fn validated_server(value:&str)->Result<String,String>{
+    let url=url::Url::parse(value).map_err(|_|"Serveur média invalide.")?;
+    if !url.username().is_empty()||url.password().is_some()||url.fragment().is_some()||url.query().is_some(){return Err("Serveur média invalide.".into());}
+    let mut check=url.clone();
+    match url.scheme(){"wss"=>{let _=check.set_scheme("https");},"ws"=>{let _=check.set_scheme("http");},"https"|"http"=>{},_=>return Err("Protocole média invalide.".into())}
+    crate::network::validated_url(check.as_str())?;
+    Ok(url.to_string())
+}
+struct VideoPublication{track:LocalVideoTrack,capture:capture::Capture}
+async fn publish_video(room:&Room,kind:capture::Kind,screen:bool)->Result<VideoPublication,String>{
+    let capture=capture::Capture::start(kind).await?;
+    let track=LocalVideoTrack::create_video_track(if screen{"screen"}else{"camera"},RtcVideoSource::Native(capture.source.clone()));
+    let mut options=TrackPublishOptions::default();
+    options.source=if screen{TrackSource::Screenshare}else{TrackSource::Camera};
+    options.simulcast=false;
+    room.local_participant().publish_track(LocalTrack::Video(track.clone()),options).await
+        .map_err(|_|"Publication vidéo refusée.")?;
+    Ok(VideoPublication{track,capture})
+}
+async fn stop_video(room:&Room,publication:&mut Option<VideoPublication>){
+    if let Some(video)=publication.take(){
+        video.track.mute();
+        let sid=video.track.sid();drop(video.capture);
+        let _=room.local_participant().unpublish_track(&sid).await;
+    }
+}
+async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc::Receiver<Command>,
+    mut cancel:tokio::sync::watch::Receiver<bool>,frames:Frames,tx:tokio::sync::mpsc::Sender<Update>,ctx:egui::Context)->Result<(),String>{
+    let url=validated_server(&invitation.server_url)?;
+    if invitation.token.is_empty() || invitation.token.len()>16384{return Err("Invitation média invalide.".into());}
+    let audio=PlatformAudio::new().map_err(|_|"Périphériques audio indisponibles.")?;
+    let _=audio.stop_recording();
+    let _=audio.configure_audio_processing(AudioProcessingOptions{echo_cancellation:true,noise_suppression:true,auto_gain_control:true,prefer_hardware_processing:false});
+    let inputs=audio.recording_devices().map(|d|d.name).collect();
+    let outputs=audio.playout_devices().map(|d|d.name).collect();
+    let mut options=RoomOptions::default();
+    options.auto_subscribe=false;options.dynacast=true;options.join_retries=1;
+    let connected=tokio::select!{
+        _=cancel.changed()=>return Ok(()),
+        result=tokio::time::timeout(Duration::from_secs(25),Room::connect(&url,&invitation.token,options))=>result,
+    };
+    let (room,mut events)=connected.map_err(|_|"Connexion média expirée.")?.map_err(|_|"Connexion média refusée.")?;
+    emit(&tx,&ctx,Update::Ready(inputs,outputs));
+    let mut state=State::default();
+    let mut mic:Option<LocalAudioTrack>=None;
+    let mut camera:Option<VideoPublication>=None;
+    let mut screen:Option<VideoPublication>=None;
+    let mut remote=BTreeMap::<String,JoinHandle<()>>::new();
+    let mut subscriptions=BTreeMap::<String,TrackKind>::new();
+    let mut tick=tokio::time::interval(Duration::from_millis(500));
+    fn subscribe(publi:&RemoteTrackPublication,subscriptions:&mut BTreeMap<String,TrackKind>){
+        let key=publi.sid().to_string();let kind=publi.kind();
+        if subscriptions.contains_key(&key){return;}
+        let count=subscriptions.values().filter(|k|**k==kind).count();
+        let cap=if kind==TrackKind::Video{4}else{12};
+        if count>=cap{return;}
+        if kind==TrackKind::Video{publi.set_video_quality(VideoQuality::Low);}
+        publi.set_subscribed(true);
+        subscriptions.insert(key,kind);
+    }
+    loop{
+        tokio::select!{
+            _=cancel.changed()=>break,
+            _=tick.tick()=>{
+                if camera.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
+                    stop_video(&room,&mut camera).await;state.camera=false;emit(&tx,&ctx,Update::State(state));
+                }
+                if screen.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
+                    stop_video(&room,&mut screen).await;state.screen=false;emit(&tx,&ctx,Update::State(state));
+                }
+            }
+            command=commands.recv()=>{
+                let Some(command)=command else{break;};
+                match command{
+                    Command::Mic(true) if mic.is_none()=>{
+                        let track=LocalAudioTrack::create_audio_track("microphone",audio.rtc_source());
+                        let mut options=TrackPublishOptions::default();options.source=TrackSource::Microphone;
+                        let participant=room.local_participant();
+                        let result=tokio::select!{
+                            _=cancel.changed()=>{track.mute();let _=audio.stop_recording();break;}
+                            result=participant.publish_track(LocalTrack::Audio(track.clone()),options)=>result,
+                        };
+                        match result{
+                            Ok(publication)=>{state.mic=true;mic=Some(track);emit(&tx,&ctx,Update::MicPublished(publication.sid().to_string()));}
+                            Err(_)=>{track.mute();let _=audio.stop_recording();emit(&tx,&ctx,Update::Error("Microphone refusé.".into()));}
+                        }
+                    }
+                    Command::Mic(false)=>{
+                        if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=room.local_participant().unpublish_track(&track.sid()).await;}
+                        state.mic=false;
+                    }
+                    Command::Camera(Some(index)) if camera.is_none()=>{
+                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Camera(index),false)=>result};
+                        match result{
+                            Ok(p)=>{camera=Some(p);state.camera=true;}
+                            Err(e)=>emit(&tx,&ctx,Update::Error(e)),
+                        }
+                    }
+                    Command::Camera(None)=>{stop_video(&room,&mut camera).await;state.camera=false;}
+                    Command::Screen(Some(selection)) if screen.is_none()=>{
+                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Screen(selection),true)=>result};
+                        match result{
+                            Ok(p)=>{screen=Some(p);state.screen=true;}
+                            Err(e)=>emit(&tx,&ctx,Update::Error(e)),
+                        }
+                    }
+                    Command::Screen(None)=>{stop_video(&room,&mut screen).await;state.screen=false;}
+                    Command::Scan(window)=>{let list=tokio::task::spawn_blocking(move||capture::screen_sources(window)).await.unwrap_or_default();emit(&tx,&ctx,Update::Sources(list));}
+                    Command::Input(index)=>if audio.switch_recording_device_by_index(index).is_err(){emit(&tx,&ctx,Update::Error("Microphone indisponible.".into()));},
+                    Command::Output(index)=>if audio.switch_playout_device_by_index(index).is_err(){emit(&tx,&ctx,Update::Error("Sortie audio indisponible.".into()));},
+                    _=>{}
+                }
+                emit(&tx,&ctx,Update::State(state));
+            }
+            event=events.recv()=>{
+                let Some(event)=event else{break;};
+                match event{
+                    RoomEvent::Connected{participants_with_tracks}=>{
+                        for (_,tracks) in participants_with_tracks{for publication in tracks{subscribe(&publication,&mut subscriptions);}}
+                    }
+                    RoomEvent::TrackPublished{publication,..}=>subscribe(&publication,&mut subscriptions),
+                    RoomEvent::TrackSubscribed{track:RemoteTrack::Video(track),publication,participant}=>{
+                        let key=publication.sid().to_string();
+                        if remote.len()>=4 || remote.contains_key(&key){continue;}
+                        let output=frames.clone();let ctx=ctx.clone();let key2=key.clone();let name=participant.name();
+                        let task=tokio::spawn(async move{
+                            let mut stream=NativeVideoStream::new(track.rtc_track());
+                            let mut last=Instant::now()-Duration::from_secs(1);
+                            while let Some(frame)=stream.next().await{
+                                if last.elapsed()<Duration::from_millis(83){continue;}
+                                let owned;
+                                let i420=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
+                                if let Some((size,rgb))=render_frame(i420,frame.rotation){
+                                    if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone()});}
+                                    ctx.request_repaint();last=Instant::now();
+                                }
+                            }
+                        });
+                        remote.insert(key,task);
+                    }
+                    RoomEvent::TrackUnsubscribed{publication,..}|RoomEvent::TrackUnpublished{publication,..}=>{
+                        let key=publication.sid().to_string();
+                        if let Some(task)=remote.remove(&key){task.abort();}
+                        subscriptions.remove(&key);
+                        if let Ok(mut map)=frames.lock(){map.remove(&key);}
+                        emit(&tx,&ctx,Update::RemoveVideo(key));
+                    }
+                    RoomEvent::LocalTrackRepublished{track:LocalTrack::Audio(_),publication,..}=>emit(&tx,&ctx,Update::MicPublished(publication.sid().to_string())),
+                    RoomEvent::Disconnected{..}=>break,
+                    _=>{}
+                }
+            }
+        }
+        if *cancel.borrow(){break;}
+    }
+    if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=room.local_participant().unpublish_track(&track.sid()).await;}
+    stop_video(&room,&mut camera).await;stop_video(&room,&mut screen).await;
+    for (_,task) in remote{task.abort();}
+    let _=room.close().await;
+    Ok(())
+}
+pub(crate) fn render_frame(buffer:&I420Buffer,rotation:VideoRotation)->Option<([usize;2],Vec<u8>)>{
+    use livekit::webrtc::video_frame::VideoBuffer;
+    let (w,h)=(buffer.width() as usize,buffer.height() as usize);
+    if w==0 || h==0 || w>8192 || h>8192{return None;}
+    let factor=(640./w as f64).min(360./h as f64).min(1.);
+    let (dw,dh)=(((w as f64*factor) as usize).max(1),((h as f64*factor) as usize).max(1));
+    let rotated=matches!(rotation,VideoRotation::VideoRotation90|VideoRotation::VideoRotation270);
+    let (ow,oh)=if rotated{(dh,dw)}else{(dw,dh)};
+    let (y,u,v)=buffer.data();let (sy,su,sv)=buffer.strides();
+    let mut rgb=vec![0;ow*oh*3];
+    for dy in 0..dh{for dx in 0..dw{
+        let px=dx*w/dw;let py=dy*h/dh;
+        let c=*y.get(py*sy as usize+px)? as i32-16;
+        let d=*u.get((py/2)*su as usize+px/2)? as i32-128;
+        let e=*v.get((py/2)*sv as usize+px/2)? as i32-128;
+        let (x2,y2)=match rotation{VideoRotation::VideoRotation90=>(dh-1-dy,dx),VideoRotation::VideoRotation180=>(dw-1-dx,dh-1-dy),VideoRotation::VideoRotation270=>(dy,dw-1-dx),_=>(dx,dy)};
+        let index=(y2*ow+x2)*3;
+        rgb[index]=((298*c+409*e+128)>>8).clamp(0,255) as u8;
+        rgb[index+1]=((298*c-100*d-208*e+128)>>8).clamp(0,255) as u8;
+        rgb[index+2]=((298*c+516*d+128)>>8).clamp(0,255) as u8;
+    }}
+    Some(([ow,oh],rgb))
+}
+#[derive(Default)]
+pub struct MediaUi{
+    invitations:BTreeMap<String,space::LiveKitInvitation>,
+    active:Option<String>,
+    worker:Option<Worker>,
+    state:State,
+    reported:State,
+    ready:bool,
+    status:String,
+    inputs:Vec<String>,outputs:Vec<String>,input:usize,output:usize,camera_index:u32,
+    sources:Vec<capture::SourceInfo>,
+    textures:BTreeMap<String,(String,egui::TextureHandle)>,
+}
+impl MediaUi{
+    pub fn private(&mut self,event:space::PrivateIn,ctx:&egui::Context){
+        let room=event.name;
+        match event.event.and_then(|e|e.kind){
+            Some(space::PrivateKind::LiveKit(invite))=>{
+                if self.invitations.len()<8 || self.invitations.contains_key(&room){self.invitations.insert(room,invite);}
+            }
+            Some(space::PrivateKind::LiveKitDisconnect(_))=>self.leave(&room),
+            Some(space::PrivateKind::MuteAudio(_))=>{if self.active.as_ref()==Some(&room){self.command(Command::Mic(false));}}
+            Some(space::PrivateKind::MuteVideo(_))=>{if self.active.as_ref()==Some(&room){self.command(Command::Camera(None));}}
+            _=>{}
+        }
+        ctx.request_repaint();
+    }
+    pub fn leave(&mut self,room:&str){
+        self.invitations.remove(room);
+        if self.active.as_deref()==Some(room){self.stop();}
+    }
+    pub fn clear(&mut self){*self=Self::default();}
+    fn stop(&mut self){
+        self.worker=None;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
+    }
+    fn stop_report(&mut self,session:&live::Session){
+        if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
+        self.reported=State::default();self.stop();
+    }
+    fn command(&mut self,c:Command){
+        if let Some(w)=&self.worker{if w.send.try_send(c).is_err(){self.status="Commande média indisponible.".into();}}
+    }
+    pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session){
+        let mut updates=Vec::new();
+        if let Some(worker)=&mut self.worker{
+            for _ in 0..64{match worker.recv.try_recv(){Ok(u)=>updates.push(u),Err(_)=>break,}}
+            let frames=worker.frames.lock().ok().map(|mut frames|std::mem::take(&mut *frames)).unwrap_or_default();
+            for (id,frame) in frames{
+                let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
+                if let Some((name,texture))=self.textures.get_mut(&id){*name=frame.name;texture.set(image,egui::TextureOptions::LINEAR);}
+                else if self.textures.len()<4{self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR)));}
+            }
+        }
+        for update in updates{
+            match update{
+                Update::Ready(inputs,outputs)=>{self.inputs=inputs;self.outputs=outputs;self.ready=true;self.status="Média connecté · micro et caméra coupés".into();}
+                Update::State(state)=>self.state=state,
+                Update::Error(error)=>self.status=error,
+                Update::Sources(sources)=>self.sources=sources,
+                Update::RemoveVideo(id)=>{self.textures.remove(&id);}
+                Update::MicPublished(sid)=>{if let Some(room)=self.active.clone(){let _=session.command(live::Command::MicrophonePublished{room,sid});}}
+            }
+        }
+        if self.reported!=self.state{
+            if let Some(room)=self.active.clone(){
+                if session.command(live::Command::MediaState{room,mic:self.state.mic,camera:self.state.camera,screen:self.state.screen}).is_ok(){self.reported=self.state;}
+            }
+        }
+    }
+    pub fn ui(&mut self,ui:&mut egui::Ui,session:&live::Session){
+        if self.invitations.is_empty() && self.worker.is_none(){return;}
+        ui.horizontal_wrapped(|ui|{
+            if self.worker.is_none(){
+                if let Some((room,invitation))=self.invitations.iter().next(){
+                    if ui.button("Activer la conversation audio/vidéo").clicked(){
+                        self.active=Some(room.clone());
+                        self.worker=Some(Worker::start(invitation.clone(),ui.ctx().clone()));
+                        self.status="Connexion média…".into();
+                    }
+                }
+            }else{
+                if ui.button("Couper la conversation").clicked(){self.stop_report(session);}
+                if self.ready{
+                    if ui.button(if self.state.mic{"Couper le micro"}else{"Activer le micro"}).clicked(){self.command(Command::Mic(!self.state.mic));}
+                    if ui.button(if self.state.camera{"Couper la caméra"}else{"Activer la caméra"}).clicked(){
+                        self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
+                    }
+                    if self.state.screen{
+                        if ui.button("Arrêter le partage").clicked(){self.command(Command::Screen(None));}
+                    }else{
+                        ui.menu_button("Partager l'écran",|ui|{
+                            if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
+                            if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
+                            let sources=self.sources.clone();
+                            for source in sources{
+                                if ui.button(&source.name).clicked(){self.command(Command::Screen(Some(Some(source))));ui.close_menu();}
+                            }
+                            #[cfg(target_os="macos")]
+                            if ui.button("Sélecteur système").clicked(){self.command(Command::Screen(Some(None)));ui.close_menu();}
+                            #[cfg(target_os="linux")]
+                            if std::env::var_os("WAYLAND_DISPLAY").is_some() && ui.button("Sélecteur système").clicked(){self.command(Command::Screen(Some(None)));ui.close_menu();}
+                        });
+                    }
+                    ui.menu_button("Périphériques",|ui|{
+                        let mut input=None;let mut output=None;
+                        for (i,name) in self.inputs.iter().enumerate(){if ui.selectable_label(i==self.input,format!("Micro : {name}")).clicked(){input=Some(i);}}
+                        for (i,name) in self.outputs.iter().enumerate(){if ui.selectable_label(i==self.output,format!("Sortie : {name}")).clicked(){output=Some(i);}}
+                        if let Some(i)=input{self.input=i;self.command(Command::Input(i));}
+                        if let Some(i)=output{self.output=i;self.command(Command::Output(i));}
+                        ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #"));
+                    });
+                }
+            }
+            ui.small(&self.status);
+        });
+        if !self.textures.is_empty(){
+            egui::ScrollArea::horizontal().max_height(142.).show(ui,|ui|{
+                ui.horizontal(|ui|{
+                    for (name,texture) in self.textures.values(){
+                        ui.vertical(|ui|{
+                            let [w,h]=texture.size();let width=180.;let height=width*h as f32/w.max(1) as f32;
+                            ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(width,height.min(110.))));
+                            ui.small(name);
+                        });
+                    }
+                });
+            });
+        }
+    }
+}
