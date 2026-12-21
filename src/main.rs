@@ -19,6 +19,7 @@ mod zones;
 mod mapedit;
 mod script;
 mod map_audio;
+mod presence;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -45,7 +46,7 @@ fn main() -> eframe::Result<()> {
     }))
 }
 
-struct ScriptWalk{request:u64,cells:std::collections::VecDeque<(i32,i32)>,deadline:Instant,end:(f32,f32),speed:f32}
+struct Walk{request:Option<u64>,following:bool,cells:std::collections::VecDeque<(i32,i32)>,deadline:Instant,end:(f32,f32),speed:f32}
 struct NativeApp {
     world: World,
     script:script::Host,
@@ -53,7 +54,10 @@ struct NativeApp {
     map_url:String,
     raw_map:Option<std::sync::Arc<str>>,
     account_connected:bool,
-    script_path:Option<ScriptWalk>,
+    walk_path:Option<Walk>,
+    presence:presence::Presence,
+    last_view:Option<View>,
+    last_follow_plan:Option<Instant>,
     outline:Option<u32>,
     player: (i32, i32),
     player_px:(f32,f32),
@@ -106,7 +110,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,script_path:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -250,6 +254,7 @@ impl NativeApp {
                 if let Some(identity)=&mut self.identity{if identity.pusher==preview.pusher_url{identity.room=preview.room_url.clone();}}
                 self.cache = sprites::Cache::new(ctx.clone());
                 self.zoom = 1.0;
+                self.last_view=None;
                 self.player = self.world.spawn;self.player_px=tile_center(&self.world,self.player);
                 self.loaded = Some((preview.room_url, preview.pusher_url));
                 self.remote = true;
@@ -281,7 +286,10 @@ impl NativeApp {
         let Ok(base)=url::Url::parse(&current) else{return};
         let Ok(mut destination)=base.join(target) else{self.status="Destination invalide.".into();return};
         if destination.query().is_some()||network::validated_url(destination.as_str()).is_err(){self.status="Destination refusée.".into();return;}
-        let area=destination.fragment().map(str::to_owned);destination.set_fragment(None);
+        let area=destination.fragment().map(|f|{
+            if f.starts_with("moveTo="){url::form_urlencoded::parse(f.as_bytes()).find(|(k,_)|k=="moveTo").map(|(_,v)|v.into_owned()).unwrap_or_default()}
+            else{f.to_owned()}
+        });destination.set_fragment(None);
         if destination.as_str()==base.as_str(){
             if let Some(spawn)=area.as_deref().and_then(|a|zones::spawn_at(&self.scene,&self.world,a)){
                 self.player=spawn;self.player_px=tile_center(&self.world,self.player);let pos=self.location(self.direction);
@@ -312,9 +320,10 @@ impl NativeApp {
     fn disconnect(&mut self) {
         self.session = None;
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
-        self.script.clear();self.script_path=None;self.outline=None;self.map_audio.clear();
+        self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();
         self.joined = false;
         self.peers.clear();
+        self.presence=presence::Presence::default();self.last_follow_plan=None;
         self.social.reset();
         self.media.clear();
         self.matrix_announced=None;
@@ -334,8 +343,8 @@ impl NativeApp {
             let Some(catalogue)=self.catalogue.as_ref().filter(|c|c.identity.room==room&&c.identity.pusher==pusher) else{self.status="Catalogue du salon indisponible.".into();return;};
             let textures=match catalogue.selected_ids(&self.selection){Ok(ids)=>ids,Err(e)=>{self.status=e;return;}};
             let initial = self.location(2);
-            let viewport = View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
-                right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) };
+            let viewport = self.last_view.unwrap_or(View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
+                right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) }).for_position(initial);
             self.session = Some(live::start(catalogue.identity.clone(),textures,self.player_name.trim().to_owned(), initial, viewport, ctx.clone()));
             self.status = "Connexion native expérimentale…".into();
         }
@@ -366,12 +375,33 @@ impl NativeApp {
                     }
                     Ok(live::Update::Enter(peer)) => {
                         if let Some(say)=peer.say.clone(){self.social.incoming_say(peer.id,say);}
-                        if self.peers.len()<4096 || self.peers.contains_key(&peer.id){self.peers.insert(peer.id,peer);}
+                        if self.peers.len()<4096 || self.peers.contains_key(&peer.id){
+                            self.presence.enter(peer.id,peer.position,Instant::now());self.peers.insert(peer.id,peer);
+                        }
                     }
                     Ok(live::Update::Move(peer)) => {
-                        if let Some(old) = self.peers.get_mut(&peer.id) { old.position = peer.position; }
+                        if let Some(old) = self.peers.get_mut(&peer.id) {
+                            if let Some(position)=peer.position{self.presence.movement(peer.id,position,Instant::now());}
+                            old.position=peer.position;
+                        }
                     }
-                    Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
+                    Ok(live::Update::Leave(id)) => {
+                        self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id);self.presence.leave(id);
+                        if self.presence.leader==Some(id){
+                            self.presence.stop_follow(session);
+                            if self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
+                        }
+                    }
+                    Ok(live::Update::Group(group))=>self.presence.group(group),
+                    Ok(live::Update::GroupMembers(group))=>self.presence.members(group),
+                    Ok(live::Update::GroupGone(id))=>self.presence.group_gone(id),
+                    Ok(live::Update::FollowRequest(request))=>self.presence.receive_invite(request,self.social.self_id,Instant::now()),
+                    Ok(live::Update::FollowConfirm(link))=>self.presence.confirmed(link,self.social.self_id),
+                    Ok(live::Update::FollowAbort(link))=>{
+                        self.presence.aborted(link,self.social.self_id);
+                        if self.presence.leader.is_none()&&self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
+                    }
+                    Ok(live::Update::Announcement(message))=>self.presence.announcement(message),
                     Ok(live::Update::AccessTags(tags))=>{self.script.tags=tags.iter().take(512).cloned().collect();self.scene.set_tags(tags,&mut self.world);},
                     Ok(live::Update::JoinReady(can_edit))=>{
                         self.scene.set_editor_access(can_edit,&mut self.world);
@@ -410,7 +440,7 @@ impl NativeApp {
                     }
                     Ok(live::Update::Emote(emote))=>self.social.incoming_emote(emote),
                     Ok(live::Update::MoveTo(position))=>{
-                        if let Some(walk)=self.script_path.take(){self.script.reply(walk.request,false);}
+                        if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.reply(request,false);}
                         let x=position.x.div_euclid(self.world.tile_width);let y=position.y.div_euclid(self.world.tile_height);
                         if self.world.can_walk(x,y){self.player=(x,y);self.player_px=(position.x as f32,position.y as f32);self.direction=position.direction;}
                     }
@@ -468,7 +498,8 @@ impl NativeApp {
                     }
                 }
                 Action::Move{request,x,y,teleport,speed}=>{
-                    if let Some(walk)=self.script_path.take(){self.script.reply(walk.request,false);}
+                    if self.presence.leader.is_some(){if let Some(session)=&self.session{self.presence.stop_follow(session);}}
+                    if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.reply(request,false);}
                     if !x.is_finite()||!y.is_finite()||x<0.||y<0.||x>i32::MAX as f64||y>i32::MAX as f64{
                         self.script.reply(request,false);continue;
                     }
@@ -482,7 +513,7 @@ impl NativeApp {
                         let end=(x as f32,y as f32);
                         if cells.is_empty(){cells.push_back(target);}
                         let speed=speed.filter(|v|v.is_finite()&&*v>0.).unwrap_or(180.).clamp(10.,600.) as f32;
-                        self.script_path=Some(ScriptWalk{request,cells,deadline:Instant::now()+Duration::from_secs(60),end,speed});
+                        self.walk_path=Some(Walk{request:Some(request),following:false,cells,deadline:Instant::now()+Duration::from_secs(60),end,speed});
                     }else{self.script.reply(request,false);}
                 }
                 Action::Outline{r,g,b,remove}=>{
@@ -501,12 +532,60 @@ impl NativeApp {
         }
     }
 
+    fn click_walk(&mut self,target:(f32,f32),ctx:&egui::Context){
+        if self.remote&&!self.joined{return;}
+        if !pixel_walk(&self.world,target){return;}
+        if self.presence.leader.is_some(){if let Some(session)=&self.session{self.presence.stop_follow(session);}}
+        if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.move_result(request,self.location(self.direction),true);}
+        if self.start_native_walk(target,false){ctx.request_repaint();}
+        else{self.status="Aucun chemin accessible vers ce point.".into();}
+    }
+    fn start_native_walk(&mut self,target:(f32,f32),following:bool)->bool{
+        if !pixel_walk(&self.world,target){return false;}
+        let cell=((target.0/self.world.tile_width as f32).floor() as i32,(target.1/self.world.tile_height as f32).floor() as i32);
+        let Some(mut cells)=self.world.path(self.player,cell) else{return false;};
+        if cells.is_empty(){cells.push_back(cell);}
+        let seconds=(cells.len() as f32*self.world.tile_width.max(self.world.tile_height) as f32/180.+10.).clamp(10.,180.);
+        self.walk_path=Some(Walk{request:None,following,cells,deadline:Instant::now()+Duration::from_secs_f32(seconds),end:target,speed:180.});
+        true
+    }
+    fn update_follow(&mut self,ctx:&egui::Context,now:Instant){
+        let Some(leader)=self.presence.leader else{
+            if self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
+            self.last_follow_plan=None;return;
+        };
+        let Some(position)=self.peers.get(&leader).and_then(|p|p.position) else{
+            if let Some(session)=&self.session{self.presence.stop_follow(session);}
+            if self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
+            return;
+        };
+        // Keep one tile of personal space and replan only at a bounded cadence.
+        let min_dist=self.world.tile_width.max(self.world.tile_height) as f32*1.35;
+        let dx=position.x as f32-self.player_px.0;let dy=position.y as f32-self.player_px.1;
+        if dx*dx+dy*dy<=min_dist*min_dist{
+            if self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
+        }else if self.last_follow_plan.is_none_or(|t|now.saturating_duration_since(t)>=Duration::from_millis(350)){
+            self.last_follow_plan=Some(now);
+            let tile=(position.x.div_euclid(self.world.tile_width),position.y.div_euclid(self.world.tile_height));
+            let mut candidates=[(tile.0.saturating_sub(1),tile.1),(tile.0.saturating_add(1),tile.1),(tile.0,tile.1.saturating_sub(1)),(tile.0,tile.1.saturating_add(1))];
+            candidates.sort_by_key(|p|i64::from(p.0).abs_diff(i64::from(self.player.0))+i64::from(p.1).abs_diff(i64::from(self.player.1)));
+            if let Some(cell)=candidates.into_iter().find(|p|self.world.can_walk(p.0,p.1)){
+                let end=tile_center(&self.world,cell);
+                if !self.walk_path.as_ref().is_some_and(|w|w.following&&w.end==end){
+                    if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.move_result(request,self.location(self.direction),true);}
+                    self.start_native_walk(end,true);
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+
     fn move_player(&mut self, ctx: &egui::Context) {
         let now=Instant::now();
         let dt=now.duration_since(self.motion_clock).as_secs_f32().min(0.05);
         self.motion_clock=now;
-        if self.script_path.as_ref().is_some_and(|walk|now>=walk.deadline){
-            if let Some(walk)=self.script_path.take(){self.script.reply(walk.request,false);}
+        if self.walk_path.as_ref().is_some_and(|walk|now>=walk.deadline){
+            if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.reply(request,false);}
         }
         let was_moving=self.moving;
         if (self.remote&&!self.joined)||ctx.wants_keyboard_input(){
@@ -521,22 +600,30 @@ impl NativeApp {
             (right as i32-left as i32,down as i32-up as i32)
         });
         let manual=mx!=0||my!=0;
-        if manual{if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),true);}}
+        let cancel=ctx.input(|i|i.key_pressed(egui::Key::Escape));
+        if manual||cancel{
+            if self.presence.leader.is_some(){if let Some(session)=&self.session{self.presence.stop_follow(session);}}
+            if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.move_result(request,self.location(self.direction),true);}
+        }else if self.joined{self.update_follow(ctx,now);}
         let mut delta=(mx as f32,my as f32);
-        let next=if manual{None}else{self.script_path.as_ref().and_then(|walk|walk.cells.front().copied())};
-        let speed=self.script_path.as_ref().map(|w|w.speed).unwrap_or(180.)*dt;
-        let destination=next.map(|cell|self.script_path.as_ref().filter(|w|w.cells.len()==1).map(|w|w.end).unwrap_or_else(||tile_center(&self.world,cell)));
+        let next=if manual{None}else{self.walk_path.as_ref().and_then(|walk|walk.cells.front().copied())};
+        let speed=self.walk_path.as_ref().map(|w|w.speed).unwrap_or(180.)*dt;
+        let destination=next.map(|cell|self.walk_path.as_ref().filter(|w|w.cells.len()==1).map(|w|w.end).unwrap_or_else(||tile_center(&self.world,cell)));
         if let Some(next)=next{
             let d=(next.0-self.player.0).abs()+(next.1-self.player.1).abs();
             if !self.world.can_walk(next.0,next.1)||d>1{
-                if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),true);}
+                if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.move_result(request,self.location(self.direction),true);}
             }else{
                 let target=destination.unwrap_or_else(||tile_center(&self.world,next));
                 // Cardinal path segments centre the perpendicular axis before crossing
                 // a tile boundary, so no collision is skipped on diagonal corners.
                 let dx=target.0-self.player_px.0;let dy=target.1-self.player_px.1;
-                delta=if next.0!=self.player.0&&dy.abs()>0.05{(0.,dy.clamp(-speed,speed))}
-                    else if next.1!=self.player.1&&dx.abs()>0.05{(dx.clamp(-speed,speed),0.)}
+                let center=tile_center(&self.world,self.player);
+                let align_x=center.0-self.player_px.0;let align_y=center.1-self.player_px.1;
+                delta=if next.0!=self.player.0&&align_y.abs()>0.05{(0.,align_y.clamp(-speed,speed))}
+                    else if next.1!=self.player.1&&align_x.abs()>0.05{(align_x.clamp(-speed,speed),0.)}
+                    else if next.0!=self.player.0{(dx.clamp(-speed,speed),0.)}
+                    else if next.1!=self.player.1{(0.,dy.clamp(-speed,speed))}
                     else if dx.abs()>0.05{(dx.clamp(-speed,speed),0.)}else{(0.,dy.clamp(-speed,speed))};
             }
         }else if manual{
@@ -561,12 +648,12 @@ impl NativeApp {
             let target=destination.unwrap_or_else(||tile_center(&self.world,next));
             if (self.player_px.0-target.0).abs()<0.1&&(self.player_px.1-target.1).abs()<0.1{
                 self.player_px=target;self.player=next;
-                if self.script_path.as_mut().is_some_and(|w|{w.cells.pop_front();w.cells.is_empty()}){
+                if self.walk_path.as_mut().is_some_and(|w|{w.cells.pop_front();w.cells.is_empty()}){
                     self.moving=false;
-                    if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),false);}
+                    if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.move_result(request,self.location(self.direction),false);}
                 }
             }else if !self.moving&&speed>0.1{
-                if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),true);}
+                if let Some(request)=self.walk_path.take().and_then(|w|w.request){self.script.move_result(request,self.location(self.direction),true);}
             }
         }
         // Render at display speed, but limit position packets to ~20 Hz.
@@ -574,12 +661,12 @@ impl NativeApp {
             if let Some(session)=&self.session{session.move_to(self.location(self.direction));}
             self.last_step=now;
         }
-        if manual||self.script_path.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}
+        if manual||self.walk_path.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}
     }
 
     fn render_world(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size().max(Vec2::splat(1.0));
-        let (_, painter) = ui.allocate_painter(available, egui::Sense::hover());
+        let (response, painter) = ui.allocate_painter(available, egui::Sense::click());
         let rect = painter.clip_rect();
         let tile = if self.remote { (self.world.tile_width as f32 * self.zoom).max(0.1) }
             else { ((rect.width()-24.)/self.world.width as f32).min((rect.height()-24.)/self.world.height as f32).max(0.1) };
@@ -648,6 +735,39 @@ impl NativeApp {
         }
         let scale = Vec2::new(tile / self.world.tile_width as f32, tile_y / self.world.tile_height as f32);
         let point = |x: f32, y: f32| origin + Vec2::new(x*scale.x, y*scale.y);
+        if self.remote{
+            let view=visible_view(rect,origin,scale,&self.world);
+            self.last_view=Some(view);
+            if let Some(session)=&self.session{session.viewport(view);}
+        }
+        if response.clicked_by(egui::PointerButton::Secondary)||response.double_clicked(){
+            if let Some(p)=response.interact_pointer_pos(){
+                let target=((p.x-origin.x)/scale.x,(p.y-origin.y)/scale.y);
+                self.click_walk(target,ui.ctx());
+            }
+        }
+        if let Some(walk)=self.walk_path.as_ref().filter(|w|w.request.is_none()&&!w.following){
+            let p=point(walk.end.0,walk.end.1);
+            if rect.contains(p){painter.circle_stroke(p,6.,egui::Stroke::new(1.5_f32,Color32::from_rgb(93,220,184)));}
+        }
+        // Group geometry is based on server-confirmed centres and membership.
+        for group in self.presence.groups.values(){
+            let Some(center)=group.position else{continue};
+            let p=point(center.x as f32,center.y as f32);
+            let mut radius=32.0_f32;
+            for id in &group.members{
+                let position=if *id==self.social.self_id{Some(self.location(self.direction))}else{self.peers.get(id).and_then(|peer|peer.position)};
+                if let Some(position)=position{
+                    let dx=position.x as f32-center.x as f32;let dy=position.y as f32-center.y as f32;
+                    radius=radius.max((dx*dx+dy*dy).sqrt()+20.);
+                }
+            }
+            let radius=radius.min(160.)*scale.x.min(scale.y);
+            if !rect.expand(radius).contains(p){continue;}
+            let tint=if group.locked==Some(true){Color32::from_rgb(244,153,95)}else{Color32::from_rgb(93,220,184)};
+            painter.circle_filled(p,radius,Color32::from_rgba_unmultiplied(tint.r(),tint.g(),tint.b(),16));
+            painter.circle_stroke(p,radius,egui::Stroke::new(1.2_f32,tint.gamma_multiply(0.6)));
+        }
         // Keep only visible textures in the working set, with depth order shared by people and objects.
         let mut draws: Vec<(f32, egui::Shape)> = Vec::new();
         let mut labels=Vec::new();
@@ -664,14 +784,19 @@ impl NativeApp {
                 draws.push((object.y+h as f32+object.depth_offset, egui::Shape::mesh(mesh)));
             } else if self.cache.failed(&object.url) && rect.contains(p){
                 let marker=Rect::from_min_size(p,Vec2::new(16.*scale.x,16.*scale.y));
-                draws.push((object.y+16.+object.depth_offset,egui::Shape::rect_stroke(marker,2.,egui::Stroke::new(1.5,Color32::LIGHT_RED),egui::StrokeKind::Inside)));
+                draws.push((object.y+16.+object.depth_offset,egui::Shape::rect_stroke(marker,2.,egui::Stroke::new(1.5_f32,Color32::LIGHT_RED),egui::StrokeKind::Inside)));
             }
         }
         let base = self.loaded.as_ref().and_then(|(room,_)| url::Url::parse(room).ok());
         let tick = (self.animation_start.elapsed().as_millis()/100) as usize;
         let mut avatars = Vec::new();
+        let now=Instant::now();
         for peer in self.peers.values() {
-            if let Some(p) = peer.position { avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id,peer.has_outline.then_some(peer.outline))); }
+            if let Some(p) = peer.position {
+                let (p,interpolating)=self.presence.position(peer.id,p,now);
+                if interpolating&&rect.expand(tile*2.).contains(point(p.x as f32,p.y as f32)){ui.ctx().request_repaint_after(Duration::from_millis(16));}
+                avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id,peer.has_outline.then_some(peer.outline)));
+            }
         }
         if !self.remote || self.joined {
             avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id,self.outline));
@@ -685,7 +810,7 @@ impl NativeApp {
             let mut visible = 0;
             if let Some(color)=outline{
                 let c=Color32::from_rgb((color>>16) as u8,(color>>8) as u8,color as u8);
-                draws.push((position.y as f32+15.9,egui::Shape::circle_stroke(p,tile*0.52,egui::Stroke::new(2.,c))));
+                draws.push((position.y as f32+15.9,egui::Shape::circle_stroke(p,tile*0.52,egui::Stroke::new(2.0_f32,c))));
             }
             for layer in textures.iter().take(16) {
                 let url = base.as_ref().and_then(|b| b.join(&layer.url).ok()).or_else(|| url::Url::parse(&layer.url).ok());
@@ -739,6 +864,7 @@ impl eframe::App for NativeApp {
         if let Some(session)=&self.session{
             if self.joined{
                 self.social.update(ctx,session);
+                self.presence.update(ctx,Instant::now());
                 self.media.poll(ctx,session);
                 if let Some(user)=self.matrix.user.clone(){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
@@ -933,7 +1059,27 @@ impl eframe::App for NativeApp {
                 if self.scene.collection_failures>0{ui.label(format!("{} collections d’objets indisponibles",self.scene.collection_failures));}
                 if self.cache.failed_count()>0{ui.label(format!("{} textures non téléchargées ou illisibles",self.cache.failed_count()));}
                 if self.joined {
-                    if let Some(session)=&self.session{self.social.toolbar(ui,session);self.media.ui(ui,session);}
+                    if let Some(session)=&self.session{
+                        self.social.toolbar(ui,session);
+                        self.presence.controls(ui,session,&self.peers,self.social.self_id);
+                        self.media.ui(ui,session);
+                    }
+                    if let Some(message)=self.presence.announcements.front().cloned(){
+                        ui.group(|ui|{
+                            ui.strong(if message.sender.is_empty(){"Annonce du salon".to_owned()}else{format!("Annonce · {}",message.sender)});
+                            ui.label(&message.text);
+                            if !message.join_url.is_empty(){
+                                let target=self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok()).and_then(|base|{
+                                    let u=base.join(&message.join_url).ok()?;
+                                    (u.origin()==base.origin()&&u.query().is_none()&&network::validated_url(u.as_str()).is_ok()).then_some(u)
+                                });
+                                if let Some(target)=target{
+                                    if ui.button("Rejoindre le lieu annoncé").clicked(){self.teleport=Some(target.to_string());self.presence.announcements.pop_front();}
+                                }
+                            }
+                            if ui.small_button("Fermer").clicked(){self.presence.announcements.pop_front();}
+                        });
+                    }
                     self.map_audio.ui(ui);
                     if self.editor.allowed&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’éditeur"}else{"Modifier les zones"}).clicked(){self.editor.visible=!self.editor.visible;}
                     if self.matrix.connected(){
@@ -985,14 +1131,22 @@ impl eframe::App for NativeApp {
                     }
                 }
             } else {
-                ui.label("Déplace le point vert avec les flèches du clavier.");
+                ui.label("Flèches, clic droit ou double-clic pour se déplacer.");
             }
+            if self.joined{ui.small("Clic droit ou double-clic pour te déplacer · Échap pour arrêter");}
             ui.add_space(6.0);
             self.render_world(ui);
         });
     }
 }
 
+fn visible_view(rect:Rect,origin:Pos2,scale:Vec2,world:&World)->View{
+    let low=|pixel:f32,offset:f32,s:f32,bound:i32|((((pixel-offset)/s-96.)/32.).floor()*32.).clamp(0.,bound as f32) as i32;
+    let high=|pixel:f32,offset:f32,s:f32,bound:i32|((((pixel-offset)/s+96.)/32.).ceil()*32.).clamp(0.,bound as f32) as i32;
+    let w=world.width as i32*world.tile_width;let h=world.height as i32*world.tile_height;
+    View{left:low(rect.left(),origin.x,scale.x,w),top:low(rect.top(),origin.y,scale.y,h),
+        right:high(rect.right(),origin.x,scale.x,w),bottom:high(rect.bottom(),origin.y,scale.y,h)}
+}
 fn tile_center(world:&World,p:(i32,i32))->(f32,f32){
     ((p.0 as f32+0.5)*world.tile_width as f32,(p.1 as f32+0.5)*world.tile_height as f32)
 }

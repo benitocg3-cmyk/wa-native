@@ -14,6 +14,9 @@ pub enum Update {
     Enter(Peer),
     Move(PeerPosition),
     Leave(i32),
+    Group(GroupUpdate), GroupMembers(GroupMembers), GroupGone(i32),
+    FollowRequest(FollowRequest), FollowConfirm(FollowLink), FollowAbort(FollowLink),
+    Announcement(Announcement),
     End(String),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
@@ -32,6 +35,7 @@ pub fn retryable(reason:&str)->bool{
 }
 pub enum Command {
     ReadyJoin(Option<Position>),
+    LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
@@ -48,11 +52,17 @@ pub enum Command {
 pub struct Session {
     pub inbox: Receiver<Update>,
     moves: watch::Sender<Position>,
+    views: watch::Sender<View>,
     stop: watch::Sender<bool>,
     commands: tokio::sync::mpsc::Sender<Command>,
 }
 impl Session {
     pub fn move_to(&self, position: Position) { self.moves.send_replace(position); }
+    pub fn viewport(&self, view:View) {
+        self.views.send_if_modified(|previous|{
+            if *previous==view{false}else{*previous=view;true}
+        });
+    }
     pub fn command(&self,command:Command)->Result<(),String>{
         self.commands.try_send(command).map_err(|_|"File d'envoi indisponible.".into())
     }
@@ -162,6 +172,8 @@ fn prepare(identity:crate::auth::Identity, textures:Vec<String>, name:&str, init
     Ok(Connection { url: socket, token: identity.token })
 }
 
+fn short_message(text:&str,limit:usize)->String{text.chars().filter(|c|!c.is_control()||*c=='\n').take(limit).collect()}
+
 fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Result<(), String> {
     tx.try_send(update).map_err(|_| "File d'événements saturée ou fermée.".to_string())?;
     ctx.request_repaint();
@@ -171,22 +183,23 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
 pub fn start(identity:crate::auth::Identity, textures:Vec<String>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
+    let (views,view_rx)=watch::channel(view);
     let (stop, cancel) = watch::channel(false);
     let (commands,cmd_rx)=tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
         let result = prepare(identity, textures, &name, initial, view).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;
-            rt.block_on(run(connection, name, initial, view, positions, cancel, cmd_rx, &tx, &ctx))
+            rt.block_on(run(connection, name, initial, view, positions, view_rx, cancel, cmd_rx, &tx, &ctx))
         });
         let _ = notify(&tx, &ctx, Update::End(result.err().unwrap_or_else(|| "Session terminée.".into())));
     });
-    Session { inbox, moves, stop, commands }
+    Session { inbox, moves, views, stop, commands }
 }
 
 async fn run(
     connection: Connection, name: String, _initial: Position, _view: View,
-    mut positions: watch::Receiver<Position>, mut cancel: watch::Receiver<bool>,
+    mut positions: watch::Receiver<Position>, mut view_rx:watch::Receiver<View>, mut cancel: watch::Receiver<bool>,
     mut commands: tokio::sync::mpsc::Receiver<Command>,
     tx: &SyncSender<Update>, ctx: &egui::Context,
 ) -> Result<(), String> {
@@ -210,6 +223,8 @@ async fn run(
     let legacy=std::cell::Cell::new(false);
     let mut wire_known=false;
     let mut joined = false;
+    let mut local_id=0i32;
+    let mut sent_view=None::<View>;
     let mut can_edit=false;
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
@@ -233,8 +248,18 @@ async fn run(
                 if changed.is_err() { return Ok(()); }
                 let position = *positions.borrow_and_update();
                 if joined {
-                    sink.send(next_out(Out::Move(Move { position: Some(position), viewport: Some(View { left: position.x.saturating_sub(320), top: position.y.saturating_sub(240), right: position.x.saturating_add(320), bottom: position.y.saturating_add(240) }) }))).await
+                    let viewport=(*view_rx.borrow_and_update()).for_position(position);
+                    sink.send(next_out(Out::Move(Move { position: Some(position), viewport: Some(viewport) }))).await
                         .map_err(|_| "Envoi interrompu.")?;
+                    sent_view=Some(viewport);
+                }
+            }
+            changed=view_rx.changed()=>{
+                if changed.is_err(){return Ok(());}
+                let view=(*view_rx.borrow_and_update()).for_position(*positions.borrow());
+                if joined&&sent_view!=Some(view){
+                    sink.send(next_out(Out::Viewport(view))).await.map_err(|_|"Envoi interrompu.")?;
+                    sent_view=Some(view);
                 }
             }
             command = commands.recv() => {
@@ -243,7 +268,8 @@ async fn run(
                     if connected_received&&!local_join_requested&&!joined{
                         let Some(position)=*position else{return Err("Aucun point de départ autorisé pour ce compte.".into());};
                         local_join_requested=true;
-                        let viewport=View{left:position.x.saturating_sub(320),top:position.y.saturating_sub(240),right:position.x.saturating_add(320),bottom:position.y.saturating_add(240)};
+                        let viewport=(*view_rx.borrow_and_update()).for_position(position);
+                        sent_view=Some(viewport);
                         sink.send(next_out(Out::Join(Join{position:Some(position),viewport:Some(viewport),name:name.clone(),availability:1}))).await.map_err(|_|"Envoi du join impossible.")?;
                     }
                     continue;
@@ -253,6 +279,13 @@ async fn run(
                 let mut echo=None;
                 let mut script_ack=None;
                 match command {
+                    Command::LockGroup(locked)=>outgoing.push(Out::LockGroup(GroupLock{locked})),
+                    Command::InviteFollow if local_id>0=>outgoing.push(Out::FollowRequest(FollowRequest{leader:local_id,forced:false})),
+                    Command::ConfirmFollow(leader) if leader>0&&leader!=local_id&&local_id>0=>outgoing.push(Out::FollowConfirm(FollowLink{leader,follower:local_id})),
+                    Command::StopFollow(leader) if local_id>0=>{
+                        let (leader,follower)=match leader{Some(id) if id>0&&id!=local_id=>(id,local_id),None=>(local_id,0),_=>continue};
+                        outgoing.push(Out::FollowAbort(FollowLink{leader,follower}));
+                    }
                     Command::Chat{room,text,quote} if !text.trim().is_empty() && text.len()<=16_000=>{
                         if let Some(self_id)=spaces.active(&room){
                             let chat=space::Chat{text, textures:local_textures.clone(),sender_name:Some(name.clone()),id:Some(Uuid::new_v4().to_string()),quote};
@@ -369,7 +402,7 @@ async fn run(
                                     notify(tx,ctx,Update::AccessTags(std::mem::take(&mut user.legacy_tags)))?;
                                     if let Some(mut changes)=user.legacy_changes.take(){changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
                                 }
-                                joined = true;can_edit=user.can_edit;
+                                joined = true;can_edit=user.can_edit;local_id=user.id;
                                 local_textures=user.textures.clone();
                                 notify(tx, ctx, Update::Joined(user))?;
                             }
@@ -397,6 +430,17 @@ async fn run(
                                 if let Some(name)=transition.closed{notify(tx,ctx,Update::SpaceClosed(name))?;}
                                 if let Some(error)=transition.error{notify(tx,ctx,Update::Notice(error))?;}
                             }
+                            Some(In::FollowRequest(msg)) if joined=>notify(tx,ctx,Update::FollowRequest(msg))?,
+                            Some(In::FollowConfirm(msg)) if joined=>notify(tx,ctx,Update::FollowConfirm(msg))?,
+                            Some(In::FollowAbort(msg)) if joined=>notify(tx,ctx,Update::FollowAbort(msg))?,
+                            Some(In::Announcement(mut msg))=>{
+                                msg.text=short_message(&msg.text,2048);
+                                msg.sender=short_message(&msg.sender,120);
+                                if msg.join_url.len()>2048{msg.join_url.clear();}
+                                if !msg.text.is_empty(){notify(tx,ctx,Update::Announcement(msg))?;}
+                            }
+                            Some(In::Ban(msg))=>return Err(format!("Exclusion du salon : {}",short_message(&msg.text,500))),
+                            Some(In::CapacityWarning(_))=>notify(tx,ctx,Update::Notice("La capacité du monde est presque atteinte.".into()))?,
                             Some(In::MoveTo(msg)) if joined=>{if let Some(position)=msg.position{notify(tx,ctx,Update::MoveTo(position))?;}}
                             Some(In::Teleport(msg)) if joined=>notify(tx,ctx,Update::Teleport(msg.map))?,
                             Some(In::Batch(batch)) => {
@@ -405,6 +449,9 @@ async fn run(
                                         Event::Ping(_) => {
                                             sink.send(next_out(Out::Pong(Empty {}))).await.map_err(|_| "Envoi pong impossible.")?;
                                         }
+                                        Event::GroupUpdate(group) if joined=>notify(tx,ctx,Update::Group(group))?,
+                                        Event::GroupMembers(group) if joined=>notify(tx,ctx,Update::GroupMembers(group))?,
+                                        Event::GroupDelete(group) if joined=>notify(tx,ctx,Update::GroupGone(group.id))?,
                                         Event::Enter(peer) if joined => notify(tx, ctx, Update::Enter(peer))?,
                                         Event::Position(peer) if joined => notify(tx, ctx, Update::Move(peer))?,
                                         Event::Leave(peer) if joined => notify(tx, ctx, Update::Leave(peer.id))?,
@@ -437,6 +484,7 @@ async fn run(
                                 return Err(code.map(|v|format!("Salon refusé par le serveur ({v}).")).unwrap_or_else(||"Salon refusé par le serveur.".into()));
                             }
                             Some(In::Duplicate(_))=>return Err("Ce compte est déjà connecté au salon.".into()),
+                            Some(In::Error(error)) if joined=>notify(tx,ctx,Update::Notice(short_message(&error.message,300)))?,
                             Some(In::Error(_) | In::Closed(_)) => return Err("Session refusée ou interrompue par le serveur.".into()),
                             _ => {}
                         }
@@ -477,6 +525,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (pong_tx, pong_rx) = tokio::sync::oneshot::channel();
+        let (viewport_tx, viewport_rx) = tokio::sync::oneshot::channel();
+        let larger=View{left:0,top:0,right:768,bottom:512};
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_hdr_async(tcp, |request: &Request, mut response: Response| {
@@ -494,19 +544,23 @@ mod tests {
             let pong = socket.next().await.unwrap().unwrap().into_data();
             assert!(matches!(Outbound::decode(pong.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Pong(_))));
             pong_tx.send(()).unwrap();
+            let viewport=socket.next().await.unwrap().unwrap().into_data();
+            assert!(matches!(Outbound::decode(viewport.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Viewport(v)) if v==larger));
+            viewport_tx.send(()).unwrap();
             let moved = socket.next().await.unwrap().unwrap().into_data();
-            assert!(matches!(Outbound::decode(moved.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Move(_))));
+            assert!(matches!(Outbound::decode(moved.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Move(m)) if m.viewport==Some(larger)));
             socket.send(Message::Close(None)).await.unwrap();
         });
         let (tx, inbox) = mpsc::sync_channel(256);
         let initial = Position { x: 16, y: 16, direction: 2, moving: false };
         let (move_tx, move_rx) = watch::channel(initial);
+        let (view_tx,view_rx)=watch::channel(View{left:0,top:0,right:100,bottom:100});
         let (_stop_tx, stop_rx) = watch::channel(false);
         let (commands, cmd_rx)=tokio::sync::mpsc::channel(64);
         let ctx = egui::Context::default();
         let session = async {
             run(Connection { url: url::Url::parse(&format!("ws://{address}")).unwrap(), token: "fixture-token".into() },
-                "fixture".into(), initial, View { left: 0, top: 0, right: 100, bottom: 100 }, move_rx, stop_rx, cmd_rx, &tx, &ctx).await
+                "fixture".into(), initial, View { left: 0, top: 0, right: 100, bottom: 100 }, move_rx, view_rx, stop_rx, cmd_rx, &tx, &ctx).await
         };
         let movement = async {
             loop {
@@ -518,6 +572,8 @@ mod tests {
                 }
             }
             pong_rx.await.unwrap();
+            view_tx.send_replace(larger);
+            viewport_rx.await.unwrap();
             move_tx.send_replace(Position { x: 48, ..initial });
         };
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -565,10 +621,11 @@ mod tests {
         let (tx,inbox)=mpsc::sync_channel(256);
         let initial=Position{x:16,y:16,direction:2,moving:false};
         let (_moves,positions)=watch::channel(initial);
+        let (_views,view_rx)=watch::channel(View{left:0,top:0,right:100,bottom:100});
         let (_stop,cancel)=watch::channel(false);
         let (cmd,commands)=tokio::sync::mpsc::channel(64);
         let ctx=egui::Context::default();
-        let session=run(Connection{url:url::Url::parse(&format!("ws://{address}")).unwrap(),token:"fixture-token".into()},"Moi".into(),initial,View{left:0,top:0,right:100,bottom:100},positions,cancel,commands,&tx,&ctx);
+        let session=run(Connection{url:url::Url::parse(&format!("ws://{address}")).unwrap(),token:"fixture-token".into()},"Moi".into(),initial,View{left:0,top:0,right:100,bottom:100},positions,view_rx,cancel,commands,&tx,&ctx);
         let ui=async{
             let mut received=false;
             loop{

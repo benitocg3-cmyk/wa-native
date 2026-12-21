@@ -2,7 +2,7 @@
 
 Client de bureau Rust indépendant, expérimental, conçu pour explorer une interopérabilité avec WorkAdventure sans Electron, Chromium, moteur WebView ni navigateur embarqué.
 
-**Statut : développement interne, pas une livraison de parité.** L'objectif est un remplacement fonctionnel complet de WorkAdventure, sans navigateur embarqué et avec une mémoire inférieure à 400 Mo à charge identique. Ce seuil et la compatibilité avec une vraie instance restent à mesurer.
+**Statut : développement interne, pas une livraison de parité.** L'objectif est un remplacement fonctionnel complet de WorkAdventure, sans navigateur embarqué et avec une mémoire inférieure à 400 Mo à charge identique. Une première observation utilisateur en salle réelle indique 160 Mo de RAM, connexion et objets présents ; la comparaison à charge identique, la parité et les médias restent à valider.
 
 La branche de développement intègre un lecteur WAM avec collections de fichiers et marketplace, collisions d'entités et zones de départ, un cache borné de sprites chargés à la demande, les textures d'avatars de la session et un adaptateur de connexion desktop avec callback local. Ces fonctionnalités doivent être validées sur une instance de référence. Les zones de droits restent fermées par défaut en l'absence de droits interprétés. Ne pas considérer les artefacts CI comme une version finale.
 
@@ -23,6 +23,10 @@ cargo test
 - Aucun mot de passe ni jeton personnel demandé. Les périphériques sont activés seulement à la demande. Le jeton anonyme temporaire reste en RAM. Un adaptateur de connexion via le navigateur système est en développement pour les salles OIDC; il ne persiste pas le jeton.
 - Protocole : lecture de l’empreinte API publiée par le frontend (ou recherche bornée dans ses modules JavaScript statiques, sans exécution). Adaptation des connexions Protobuf brutes des séries 1.29–1.30 et des trames à nonce depuis 1.31. Une empreinte publiée ne garantit pas la compatibilité de chaque fonction ; validation sur instances réelles nécessaire.
 - HTTPS obligatoire sauf loopback pour le développement; requêtes réseau sur un thread séparé, délais et taille des réponses bornés.
+
+## Interactions multijoueurs
+
+Déplacement clavier (flèches, WASD ou ZQSD) ou souris (clic droit/double-clic), interpolation des avatars, synchronisation du champ de vision, indication des groupes de proximité, verrouillage selon le serveur et invitations à suivre un participant. Le suivi peut être interrompu au clavier ou via son bouton ; même les invitations forcées demandent une confirmation locale. Les annonces du serveur s’affichent sans navigateur embarqué. Cette intégration reste à valider en session multijoueur réelle.
 
 ## Scripts et interactions de carte
 

@@ -39,12 +39,17 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 14, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
     #[prost(message, tag = "1")] Join(Join),
     #[prost(message, tag = "2")] Move(Move),
+    #[prost(message, tag = "4")] Viewport(View),
+    #[prost(message, tag = "15")] FollowRequest(FollowRequest),
+    #[prost(message, tag = "16")] FollowConfirm(FollowLink),
+    #[prost(message, tag = "17")] FollowAbort(FollowLink),
+    #[prost(message, tag = "18")] LockGroup(GroupLock),
     #[prost(message, tag = "6")] Details(Details),
     #[prost(message, tag = "13")] Emote(EmotePrompt),
     #[prost(message,tag="14")] Variable(Variable),
@@ -67,7 +72,7 @@ pub struct Inbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Server {
-    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 20, 24, 26, 28, 31, 33, 34, 41, 42")] pub kind: Option<In>,
+    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 12, 13, 15, 20, 21, 22, 23, 24, 26, 28, 31, 33, 34, 41, 42")] pub kind: Option<In>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum In {
@@ -76,6 +81,12 @@ pub enum In {
     #[prost(message, tag = "3")] Connected(crate::mapedit::Connected),
     #[prost(message, tag = "4")] Joined(Joined),
     #[prost(message, tag = "10")] Teleport(Teleport),
+    #[prost(message, tag = "12")] Announcement(Announcement),
+    #[prost(message, tag = "13")] Ban(BanNotice),
+    #[prost(message, tag = "15")] CapacityWarning(Empty),
+    #[prost(message, tag = "21")] FollowRequest(FollowRequest),
+    #[prost(message, tag = "22")] FollowConfirm(FollowLink),
+    #[prost(message, tag = "23")] FollowAbort(FollowLink),
     #[prost(message, tag = "20")] Expired(Empty),
     #[prost(message, tag = "24")] InvalidAvatar(Empty),
     #[prost(message, tag = "26")] Rejected(ErrorScreen),
@@ -123,10 +134,13 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 25, 26, 29, 30")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 2, 3, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 24, 25, 26, 29, 30")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
+    #[prost(message, tag = "2")] GroupUpdate(GroupUpdate),
+    #[prost(message, tag = "3")] GroupDelete(GroupDelete),
+    #[prost(message, tag = "24")] GroupMembers(GroupMembers),
     #[prost(message, tag = "4")] Enter(Peer),
     #[prost(message, tag = "5")] Leave(PeerId),
     #[prost(message, tag = "7")] Emote(EmoteEvent),
@@ -203,6 +217,63 @@ pub struct Teleport { #[prost(string,tag="1")] pub map:String }
 #[derive(Clone, PartialEq, Message)]
 pub struct MoveTo { #[prost(message,optional,tag="1")] pub position:Option<Position> }
 
+// Room group membership, follow invitations and administration are server messages.
+#[derive(Clone, Copy, PartialEq, Message)]
+pub struct Point {
+    #[prost(int32,tag="1")] pub x:i32,
+    #[prost(int32,tag="2")] pub y:i32,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct GroupUpdate{
+    #[prost(int32,tag="1")] pub id:i32,
+    #[prost(message,optional,tag="2")] pub position:Option<Point>,
+    #[prost(message,optional,tag="3")] pub size:Option<UInt32Value>,
+    #[prost(message,optional,tag="4")] pub locked:Option<BoolValue>,
+    #[prost(int32,repeated,tag="5")] pub members:Vec<i32>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct GroupDelete{#[prost(int32,tag="1")] pub id:i32}
+#[derive(Clone,PartialEq,Message)]
+pub struct GroupMembers{
+    #[prost(int32,tag="1")] pub id:i32,
+    #[prost(int32,repeated,tag="2")] pub members:Vec<i32>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct GroupLock{#[prost(bool,tag="1")] pub locked:bool}
+#[derive(Clone,PartialEq,Message)]
+pub struct FollowRequest{
+    #[prost(int32,tag="1")] pub leader:i32,
+    #[prost(bool,tag="2")] pub forced:bool,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct FollowLink{
+    #[prost(int32,tag="1")] pub leader:i32,
+    #[prost(int32,tag="2")] pub follower:i32,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct Announcement{
+    #[prost(string,tag="1")] pub kind:String,
+    #[prost(string,tag="2")] pub text:String,
+    #[prost(string,tag="3")] pub sender:String,
+    #[prost(bool,tag="5")] pub world:bool,
+    #[prost(string,tag="6")] pub join_url:String,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct BanNotice{
+    #[prost(string,tag="1")] pub kind:String,
+    #[prost(string,tag="2")] pub text:String,
+}
+impl View{
+    pub fn for_position(self,p:Position)->Self{
+        if p.x>=self.left && p.x<=self.right && p.y>=self.top && p.y<=self.bottom && self.right>self.left && self.bottom>self.top{self}
+        else{
+            let hw=(self.right.saturating_sub(self.left)/2).clamp(320,262144);
+            let hh=(self.bottom.saturating_sub(self.top)/2).clamp(240,262144);
+            Self{left:p.x.saturating_sub(hw),right:p.x.saturating_add(hw),top:p.y.saturating_sub(hh),bottom:p.y.saturating_add(hh)}
+        }
+    }
+}
+
 pub fn encode(nonce: u32, kind: Out) -> Vec<u8> {
     Outbound { nonce, payload: Some(Client { kind: Some(kind) }) }.encode_to_vec()
 }
@@ -225,6 +296,14 @@ mod tests {
         let frame=decode_legacy(&[26,2,32,13]).unwrap();
         assert!(matches!(frame,Some(In::Joined(Joined{id:13,..}))));
         assert_eq!(Client{kind:Some(Out::Pong(Empty{}))}.encode_to_vec(),vec![170,1,0]);
+    }
+    #[test]
+    fn native_group_and_follow_wire_fields(){
+        let group = Sub::decode(&[18, 10, 8, 7, 18, 4, 8, 20, 16, 30, 34, 0][..]).unwrap();
+        assert!(matches!(group.event,Some(Event::GroupUpdate(GroupUpdate{id:7,position:Some(Point{x:20,y:30}),..}))));
+        assert_eq!(Client{kind:Some(Out::FollowRequest(FollowRequest{leader:7,forced:false}))}.encode_to_vec(),vec![122,2,8,7]);
+        assert_eq!(Client{kind:Some(Out::LockGroup(GroupLock{locked:true}))}.encode_to_vec(),vec![146,1,2,8,1]);
+        assert!(matches!(Server::decode(&[178,1,4,8,7,16,9][..]).unwrap().kind,Some(In::FollowConfirm(FollowLink{leader:7,follower:9}))));
     }
     #[test]
     fn unknown_fields_are_ignored() {
