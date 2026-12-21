@@ -71,6 +71,7 @@ pub struct Scene {
     pub(crate) base_obstacles:Vec<bool>,
     pub(crate) prefab_ids:BTreeMap<String,(String,String)>,
     pub collection_failures:usize,
+    pub(crate) document_root:Option<Url>,
     pub editable:bool,
     pub(crate) tags:Vec<String>,
     pub(crate) access_editor:bool,

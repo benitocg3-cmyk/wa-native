@@ -21,6 +21,7 @@ mod script;
 mod map_audio;
 mod presence;
 mod objects;
+mod files;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -58,6 +59,7 @@ struct NativeApp {
     walk_path:Option<Walk>,
     presence:presence::Presence,
     selected_object:Option<String>,
+    files:files::Files,
     last_view:Option<View>,
     last_follow_plan:Option<Instant>,
     outline:Option<u32>,
@@ -112,7 +114,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -322,7 +324,7 @@ impl NativeApp {
     fn disconnect(&mut self) {
         self.session = None;
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
-        self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();
+        self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();self.files.clear();
         self.joined = false;
         self.peers.clear();
         self.presence=presence::Presence::default();self.last_follow_plan=None;self.selected_object=None;
@@ -404,6 +406,7 @@ impl NativeApp {
                         if self.presence.leader.is_none()&&self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
                     }
                     Ok(live::Update::Announcement(message))=>self.presence.announcement(message),
+                    Ok(live::Update::FileToken(id,token))=>self.files.token(ctx,id,token),
                     Ok(live::Update::EntitySound(message))=>{
                         if let Some((spec,spatial))=objects::broadcast(&self.scene,&self.map_url,message,self.player_px){
                             self.map_audio.trigger(ctx,spec,spatial);
@@ -693,6 +696,11 @@ impl NativeApp {
                     if let Some(target)=objects::url(&self.map_url,&link){if let Err(e)=auth::launch(&target){self.status=e;}}
                     else{self.status="Adresse du site de carte non autorisée.".into();}
                 }
+                objects::Action::File{link,name,..}=>{
+                    if let Some(session)=&self.session{
+                        if let Err(e)=self.files.open(ctx,&self.map_url,self.scene.document_root.as_ref(),&link,&name,session){self.status=e;}
+                    }
+                }
                 objects::Action::Audio{link,gain,broadcast,..}=>{
                     if broadcast{
                         if let Some(session)=&self.session{if let Err(e)=session.command(live::Command::EntitySound{id,url:link}){self.status=e;}}
@@ -920,6 +928,7 @@ impl eframe::App for NativeApp {
         if self.join_after_load && self.catalogue.is_some() && self.loaded.is_some() && self.session.is_none(){self.join_after_load=false;self.join(ctx);}
         self.cache.poll(ctx);
         self.poll_live(ctx);
+        self.files.poll(ctx);
         if let Some(at)=self.reconnect_at{
             if Instant::now()>=at&&self.session.is_none(){self.reconnect_at=None;self.join(ctx);}
             else{ctx.request_repaint_after(at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));}
@@ -1170,18 +1179,27 @@ impl eframe::App for NativeApp {
                             }
                         }
                     }
-                    for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)) {
+                    for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)&&self.scene.can_enter(a)).take(128) {
                         if !area.name.is_empty() { ui.label(&area.name); }
                         for prop in &area.properties {
                             if prop.get("type").and_then(|v| v.as_str())==Some("tooltipPropertyData") {
                                 if let Some(content)=prop.get("content").and_then(|v|v.as_str()) { ui.label(content); }
                             }
-                            if matches!(prop.get("type").and_then(|v|v.as_str()),Some("openWebsite"|"openFile")) {
-                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()) {
-                                    let target = self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok())
-                                        .and_then(|base|base.join(link).ok()).and_then(|url|network::validated_url(url.as_str()).ok());
-                                    if let Some(target)=target {
-                                        if ui.button("Ouvrir le site dans le navigateur").clicked() { if let Err(e)=auth::launch(&target) { self.status=e; } }
+                            if prop.get("type").and_then(|v|v.as_str())==Some("openWebsite"){
+                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()){
+                                    if let Some(target)=objects::url(&self.map_url,link){
+                                        let label=prop.get("buttonLabel").and_then(|v|v.as_str()).filter(|s|!s.is_empty()).unwrap_or("Ouvrir le site");
+                                        if ui.button(label).clicked(){if let Err(e)=auth::launch(&target){self.status=e;}}
+                                    }
+                                }
+                            }else if prop.get("type").and_then(|v|v.as_str())==Some("openFile"){
+                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()){
+                                    let label=prop.get("buttonLabel").and_then(|v|v.as_str()).filter(|s|!s.is_empty()).unwrap_or("Ouvrir le fichier");
+                                    if ui.button(label).clicked(){
+                                        let name=prop.get("name").and_then(|v|v.as_str()).unwrap_or("");
+                                        if let Some(session)=&self.session{
+                                            if let Err(e)=self.files.open(ctx,&self.map_url,self.scene.document_root.as_ref(),link,name,session){self.status=e;}
+                                        }
                                     }
                                 }
                             }
@@ -1202,6 +1220,7 @@ impl eframe::App for NativeApp {
             self.render_world(ui);
         });
         self.object_panel(ctx);
+        if self.joined{self.files.ui(ctx);}
     }
 }
 

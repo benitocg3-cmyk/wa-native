@@ -5,10 +5,11 @@ use url::Url;
 #[derive(Clone,Debug)]
 pub enum Action{
     Link{label:String,link:String},
+    File{label:String,link:String,name:String},
     Audio{label:String,link:String,gain:f32,broadcast:bool,radius:Option<f32>},
 }
 impl Action{
-    pub fn label(&self)->&str{match self{Self::Link{label,..}|Self::Audio{label,..}=>label}}
+    pub fn label(&self)->&str{match self{Self::Link{label,..}|Self::Audio{label,..}|Self::File{label,..}=>label}}
 }
 #[derive(Clone,Debug)]
 pub struct Info{pub name:String,pub description:String,pub actions:Vec<Action>}
@@ -24,7 +25,7 @@ impl Info{
             let label=text(p,"buttonLabel",100);
             match p.get("type").and_then(Value::as_str){
                 Some("entityDescriptionProperties")=>{info.description=text(p,"description",512);}
-                Some("openWebsite")|Some("playAudio") if info.actions.len()<8=>{
+                Some("openWebsite")|Some("openFile")|Some("playAudio") if info.actions.len()<8=>{
                     let audio=p.get("type").and_then(Value::as_str)==Some("playAudio");
                     let Some(link)=p.get(if audio{"audioLink"}else{"link"}).and_then(Value::as_str).filter(|s|!s.is_empty()&&s.len()<=2048) else{continue};
                     let size=link.len()+label.len();
@@ -33,6 +34,8 @@ impl Info{
                         let gain=p.get("volume").and_then(Value::as_f64).unwrap_or(1.).clamp(0.,1.) as f32;
                         let radius=p.get("audibleRadius").and_then(Value::as_f64).filter(|n|n.is_finite()&&*n>=0.).map(|r|r.min(1_000_000.) as f32);
                         info.actions.push(Action::Audio{label:if label.is_empty(){"Lire le son".into()}else{label},link:link.into(),gain,broadcast:p.get("playForAllUsers").and_then(Value::as_bool)==Some(true),radius});
+                    }else if p.get("type").and_then(Value::as_str)==Some("openFile"){
+                        info.actions.push(Action::File{label:if label.is_empty(){"Ouvrir le fichier".into()}else{label},link:link.into(),name:text(p,"name",128)});
                     }else{
                         info.actions.push(Action::Link{label:if label.is_empty(){"Ouvrir le site".into()}else{label},link:link.into()});
                     }

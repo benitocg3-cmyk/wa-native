@@ -30,7 +30,7 @@ Déplacement clavier (flèches, WASD ou ZQSD) ou souris (clic droit/double-clic)
 
 ## Objets interactifs WAM
 
-Les objets dotés de descriptions, de liens web ou de sons peuvent être activés à proximité avec un clic ou la touche E. Les modifications de ces propriétés reçues du serveur actualisent le menu. Les sons partagés transitent par le protocole de salle et ne sont joués que s’ils correspondent exactement à une propriété autorisée de l’objet ; le rayon sonore est pris en compte sans mixer plusieurs téléchargements simultanés. Les sites s’ouvrent dans le navigateur système, sans moteur embarqué. Les fichiers authentifiés, les réunions d’objet et les applications intégrées restent à couvrir.
+Les objets dotés de descriptions, de liens web ou de sons peuvent être activés à proximité avec un clic ou la touche E. Les modifications de ces propriétés reçues du serveur actualisent le menu. Les sons partagés transitent par le protocole de salle et ne sont joués que s’ils correspondent exactement à une propriété autorisée de l’objet ; le rayon sonore est pris en compte sans mixer plusieurs téléchargements simultanés. Les sites s’ouvrent dans le navigateur système, sans moteur embarqué. Les fichiers de zones et d’objets sont récupérés après autorisation de la salle, avec un aperçu natif des images PNG/JPEG/WebP/GIF/BMP (première image pour les GIF) et un enregistrement explicite des documents PDF/SVG. Le jeton privé est limité à la racine de stockage annoncée par le serveur, sans redirection réseau ; un seul fichier est chargé à la fois, limité à 16 Mio et l’aperçu à 4 mégapixels. Les réunions d’objet et les applications intégrées restent à couvrir.
 
 ## Scripts et interactions de carte
 

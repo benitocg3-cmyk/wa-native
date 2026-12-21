@@ -17,6 +17,7 @@ pub enum Update {
     Group(GroupUpdate), GroupMembers(GroupMembers), GroupGone(i32),
     FollowRequest(FollowRequest), FollowConfirm(FollowLink), FollowAbort(FollowLink),
     Announcement(Announcement), EntitySound(EntityMessage),
+    FileToken(u64,Option<String>),
     End(String),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
@@ -37,6 +38,7 @@ pub enum Command {
     ReadyJoin(Option<Position>),
     LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
     EntitySound{id:String,url:String},
+    FileToken(u64),
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
@@ -232,6 +234,8 @@ async fn run(
     let mut ice_requested=false;
     let mut next_matrix_query=1_000_000_001i32;
     let mut next_script_query=1_500_000_000i32;
+    let mut next_file_query=2_000_000_000i32;
+    let mut file_query:Option<(i32,u64,std::time::Instant)>=None;
     let mut script_queries=BTreeMap::<i32,(u64,std::time::Instant)>::new();
     let mut script_rate=std::time::Instant::now();let mut script_count=0u32;
     let mut matrix_queries=BTreeMap::<i32,String>::new();
@@ -280,6 +284,16 @@ async fn run(
                 let mut echo=None;
                 let mut script_ack=None;
                 match command {
+                    Command::FileToken(request)=>{
+                        if file_query.as_ref().is_some_and(|(_,_,at)|at.elapsed()<Duration::from_secs(15)){
+                            notify(tx,ctx,Update::FileToken(request,None))?;
+                        }else{
+                            let id=next_file_query;
+                            next_file_query=if id>=i32::MAX-1{2_000_000_000}else{id+1};
+                            file_query=Some((id,request,std::time::Instant::now()));
+                            outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::MapStorageJwt(Empty{}))}));
+                        }
+                    }
                     Command::EntitySound{id,url} if !id.is_empty()&&id.len()<=512&&!url.is_empty()&&url.len()<=2048=>
                         outgoing.push(Out::Entity(EntityMessage{id,event:Some(EntityEvent{sound:Some(EntitySound{url})})})),
                     Command::LockGroup(locked)=>outgoing.push(Out::LockGroup(GroupLock{locked})),
@@ -337,7 +351,7 @@ async fn run(
                     }
                     Command::MatrixAreaEnter(room) if room.starts_with('!')&&room.len()<=1024&&matrix_queries.len()<32=>{
                         if !matrix_queries.values().any(|r|r==&room){
-                            let id=next_matrix_query;next_matrix_query=next_matrix_query.checked_add(1).unwrap_or(1_000_000_001);
+                            let id=next_matrix_query;next_matrix_query=if id>=1_499_999_999{1_000_000_001}else{id+1};
                             matrix_queries.insert(id,room.clone());outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::MatrixEnter(space::Name{name:room}))}));
                         }
                     }
@@ -360,7 +374,7 @@ async fn run(
                         for (id,req) in expired{script_queries.remove(&id);notify(tx,ctx,Update::ScriptReply(req,false))?;}
                         if script_count<20&&event.encoded_len()<=65536&&event.name.len()<=256&&script_queries.len()<64{
                             script_count+=1;
-                            let id=next_script_query;next_script_query=next_script_query.checked_add(1).unwrap_or(1_500_000_000);script_queries.insert(id,(request,std::time::Instant::now()));
+                            let id=next_script_query;next_script_query=if id>=1_999_999_999{1_500_000_000}else{id+1};script_queries.insert(id,(request,std::time::Instant::now()));
                             outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::ScriptEvent(event))}));
                         }else{script_ack=Some((request,false));}
                     }
@@ -417,6 +431,14 @@ async fn run(
                                 notify(tx,ctx,Update::SpaceClosed(space.name))?;
                             }
                             Some(In::Answer(answer)) if joined=>{
+                                if file_query.as_ref().is_some_and(|(id,_,_)|*id==answer.id){
+                                    let (_,request,_)=file_query.take().unwrap();
+                                    let token=match answer.kind{
+                                        Some(space::AnswerKind::MapStorageJwt(value)) if !value.jwt.is_empty()&&value.jwt.len()<=16384=>Some(value.jwt),
+                                        _=>None,
+                                    };
+                                    notify(tx,ctx,Update::FileToken(request,token))?;continue;
+                                }
                                 if answer.id==1_000_000_000{
                                     if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
                                     continue;
@@ -551,6 +573,11 @@ mod tests {
             let viewport=socket.next().await.unwrap().unwrap().into_data();
             assert!(matches!(Outbound::decode(viewport.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Viewport(v)) if v==larger));
             viewport_tx.send(()).unwrap();
+            let query=socket.next().await.unwrap().unwrap().into_data();
+            let Some(Out::Query(query))=Outbound::decode(query.as_ref()).unwrap().payload.unwrap().kind else{panic!("missing document query")};
+            assert!(matches!(query.kind,Some(space::QueryKind::MapStorageJwt(_))));
+            let reply=Inbound{nonce:4,payload:Some(Server{kind:Some(In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::MapStorageJwt(space::StorageJwt{jwt:"fixture-document-token".into()}))}))})};
+            socket.send(Message::Binary(reply.encode_to_vec().into())).await.unwrap();
             let moved = socket.next().await.unwrap().unwrap().into_data();
             assert!(matches!(Outbound::decode(moved.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Move(m)) if m.viewport==Some(larger)));
             socket.send(Message::Close(None)).await.unwrap();
@@ -578,6 +605,15 @@ mod tests {
             pong_rx.await.unwrap();
             view_tx.send_replace(larger);
             viewport_rx.await.unwrap();
+            commands.send(Command::FileToken(74)).await.unwrap();
+            loop{
+                match inbox.try_recv(){
+                    Ok(Update::FileToken(74,Some(token)))=>{assert_eq!(token,"fixture-document-token");break;},
+                    Ok(Update::FileToken(..))=>panic!("invalid document response"),
+                    Ok(_)|Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(mpsc::TryRecvError::Disconnected)=>panic!("missing document response"),
+                }
+            }
             move_tx.send_replace(Position { x: 48, ..initial });
         };
         tokio::time::timeout(Duration::from_secs(8), async {

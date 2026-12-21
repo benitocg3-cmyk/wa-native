@@ -16,7 +16,7 @@ pub struct Name {
 #[derive(Clone, PartialEq, Message)]
 pub struct Query {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="QueryKind",tags="6,9,13,14,15")] pub kind:Option<QueryKind>,
+    #[prost(oneof="QueryKind",tags="6,9,13,14,15,16")] pub kind:Option<QueryKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum QueryKind {
@@ -25,6 +25,7 @@ pub enum QueryKind {
     #[prost(message,tag="13")] MatrixEnter(Name),
     #[prost(message, tag="14")] Join(Join),
     #[prost(message, tag="15")] Leave(Name),
+    #[prost(message,tag="16")] MapStorageJwt(Empty),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Join {
@@ -35,7 +36,7 @@ pub struct Join {
 #[derive(Clone, PartialEq, Message)]
 pub struct Answer {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17")] pub kind:Option<AnswerKind>,
+    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17,18")] pub kind:Option<AnswerKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum AnswerKind {
@@ -45,7 +46,10 @@ pub enum AnswerKind {
     #[prost(message,tag="15")] MatrixEntered(Empty),
     #[prost(message,tag="16")] Join(Joined),
     #[prost(message,tag="17")] Leave(Empty),
+    #[prost(message,tag="18")] MapStorageJwt(StorageJwt),
 }
+#[derive(Clone,PartialEq,Message)]
+pub struct StorageJwt{#[prost(string,tag="1")] pub jwt:String}
 #[derive(Clone, PartialEq, Message)]
 pub struct Joined { #[prost(string,tag="1")] pub self_id:String }
 #[derive(Clone, PartialEq, Message)]

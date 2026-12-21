@@ -225,6 +225,17 @@ pub(crate) fn api_version(client: &Client, base: &str, room:&Url) -> Result<Stri
     Err("Empreinte du protocole non trouvée dans le client publié par ce serveur.".into())
 }
 
+/// The storage origin comes from server room metadata, not an object's link.
+fn storage_root(wam:&Url,prefix:Option<&str>)->Option<Url>{
+    let inferred=wam.path().split_once("/map-storage/").map(|(p,_)|format!("{p}/map-storage/"));
+    let prefix=prefix.or(inferred.as_deref()).unwrap_or("/");
+    if prefix.contains('?')||prefix.contains('#')||prefix.contains('\\')||prefix.starts_with("//")||prefix.contains("://"){return None;}
+    let path=format!("/{}/",prefix.trim_matches('/'));
+    let path=if path=="//"{"/"}else{path.as_str()};
+    let root=validated_url(wam.join(path).ok()?.as_str()).ok()?;
+    (root.origin()==wam.origin()&&root.query().is_none()&&root.fragment().is_none()).then_some(root)
+}
+
 pub(crate) fn asset_client()->Result<Client,String>{
     Client::builder().timeout(Duration::from_secs(12)).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|attempt|{
@@ -296,20 +307,16 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
         let (atlases, missing_atlases) = crate::assets::load(&assets, &map_url, &mut world);
         let scene = if let Some((url,document))=wam{
             let mut custom=Vec::new();
+            let prefix=front_html(client,&room_url).as_deref().and_then(front_config).and_then(|c|c.public_map_storage_prefix);
+            let root=storage_root(&url,prefix.as_deref());
             if document.has_entities(){
-                let prefix=front_html(client,&room_url).as_deref().and_then(front_config).and_then(|c|c.public_map_storage_prefix);
-                if let Some(prefix)=prefix{
-                    let root=format!("{}/",prefix.trim_end_matches('/'));
-                    if let Ok(root)=url.join(&root){if let Ok(custom_url)=root.join("assets/entities/entities.json"){custom.push(custom_url.to_string());}}
-                }else{
-                    // Some deployments expose map-storage behind a path prefix.
-                    if let Some((prefix,_))=url.path().split_once("/map-storage/"){
-                        if let Ok(custom_url)=url.join(&format!("{prefix}/map-storage/assets/entities/entities.json")){custom.push(custom_url.to_string());}
-                    }
-                    if let Ok(custom_url)=url.join("/assets/entities/entities.json"){custom.push(custom_url.to_string());}
-                }
+                if let Some(root)=&root{if let Ok(custom_url)=root.join("assets/entities/entities.json"){custom.push(custom_url.to_string());}}
+                // Preserve fallback for older storage installations with no advertised prefix.
+                if prefix.is_none(){if let Ok(custom_url)=url.join("/assets/entities/entities.json"){if !custom.contains(&custom_url.to_string()){custom.push(custom_url.to_string());}}}
             }
-            document.instantiate(&assets,&url,&room_url,meta.entity_collections_urls.as_deref().unwrap_or(&[]),&custom,&mut world)
+            let mut scene=document.instantiate(&assets,&url,&room_url,meta.entity_collections_urls.as_deref().unwrap_or(&[]),&custom,&mut world);
+            scene.document_root=root;
+            scene
         }else{
             if let Some(spawn)=world.legacy_spawn("start"){world.spawn=spawn;}else{world.ensure_spawn();}
             crate::wam::Scene{base_obstacles:world.obstacles.clone(),..Default::default()}
@@ -365,6 +372,7 @@ mod tests {
             }
         });
         let result = discover(&format!("{base}/_/global/room"), &base).unwrap();
+        assert_eq!(result.scene.document_root.as_ref().unwrap().path(),"/map-storage/");
         assert_eq!(result.scene.objects.len(), 2);
         assert_eq!(result.scene.unresolved, 0);
         assert!(result.scene.objects.iter().any(|o|o.url.ends_with("/desk.png")));
