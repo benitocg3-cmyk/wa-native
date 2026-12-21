@@ -1,6 +1,7 @@
 // Independent native bridge: only explicit, serializable application commands.
 (() => {
     "use strict";
+    const tiledJson=globalThis.__waTiledJson;delete globalThis.__waTiledJson;
     const queues = [], listeners = new Map(), callbacks = new Map(), timers = new Map(), requests = new Map();
     const roomState = Object.create(null), playerState = Object.create(null);
     let next = 1, snapshot = {name:"", room:"", tags:[], userId:0, position:{x:0,y:0,direction:2}};
@@ -42,13 +43,16 @@
     function stateProxy(state,player) {
         function save(name,value,options={}) {
             name=safeText(name,256);
-            return request("variable",{name,value:value===undefined?null:value,player,public:options.public===true,persist:options.persist===true,scope:options.scope==="world"?1:0}).then(() => {
-                state[name]=value;dispatch((player?"playerVar:":"var:")+name,value);
-            });
+            const persist=options.persist!==false, scope=options.scope==="room"?0:1;
+            const ttl=options.ttl;
+            if(player&&(!persist&&(scope===1||ttl!==undefined)))return Promise.reject(new Error("TTL and world variables require persistence"));
+            state[name]=value;dispatch((player?"playerVar:":"var:")+name,value);
+            return request("variable",{name,value:value===undefined?null:value,player,public:options.public===true,persist,scope,ttl});
         }
-        const methods={saveVariable:save,loadVariable:name=>state[String(name)],onVariableChange:name=>observable((player?"playerVar:":"var:")+String(name))};
+        const methods={saveVariable:save,loadVariable:name=>state[String(name)],hasVariable:name=>Object.prototype.hasOwnProperty.call(state,String(name)),onVariableChange:name=>observable((player?"playerVar:":"var:")+String(name))};
         return new Proxy(Object.create(null), {
             get(_,key) {return typeof key==="string"?(Object.prototype.hasOwnProperty.call(methods,key)?methods[key]:state[key]):undefined;},
+            has(_,key){return typeof key==="string"&&(Object.prototype.hasOwnProperty.call(methods,key)||Object.prototype.hasOwnProperty.call(state,key));},
             set(_,key,value) {if(typeof key!=="string")return false;save(key,value).catch(err=>{try{emit("log",{message:safeText(err,300)})}catch{}});return true;}
         });
     }
@@ -89,25 +93,26 @@
         get id(){return snapshot.room;},
         get mapURL(){return snapshot.mapUrl;},
         area:{onEnter:name=>observable("enter:"+String(name)),onLeave:name=>observable("leave:"+String(name))},
-        onEnterZone:name=>observable("enter:"+String(name)),
-        onLeaveZone:name=>observable("leave:"+String(name)),
+        onEnterZone:(name,fn)=>observable("enter:"+String(name)).subscribe(fn),
+        onLeaveZone:(name,fn)=>observable("leave:"+String(name)).subscribe(fn),
         onEnterLayer:name=>observable("layerEnter:"+String(name)),
         onLeaveLayer:name=>observable("layerLeave:"+String(name)),
         showLayer:name=>emit("layer",{name:safeText(name,256),visible:true}),
         hideLayer:name=>emit("layer",{name:safeText(name,256),visible:false}),
-        getTiledMap:()=>Promise.reject(new Error("Raw Tiled document unavailable in native runtime"))
+        getTiledMap:async()=>{if(typeof tiledJson!=="string")throw new Error("Tiled document exceeds native script budget");return JSON.parse(tiledJson);}
     };
     const player = {
-        get name(){return snapshot.name;}, get id(){return snapshot.uuid;},
+        get name(){return snapshot.name;}, get id(){return snapshot.uuid;},get uuid(){return snapshot.uuid;},
         get playerId(){return snapshot.userId;},get tags(){return [...snapshot.tags];},
         get isLogged(){return !!snapshot.logged;},get position(){return {...snapshot.position};},
         getPosition:()=>Promise.resolve({...snapshot.position}),
         onPlayerMove:fn=>observable("move").subscribe(fn),
         state:stateProxy(playerState,true),
         teleport:(x,y)=>request("move",{x:Number(x),y:Number(y),teleport:true}),
-        moveTo:(x,y)=>request("move",{x:Number(x),y:Number(y),teleport:false}),
-        setOutlineColor:(r,g,b)=>emit("outline",{r:Number(r),g:Number(g),b:Number(b)}),
-        removeOutlineColor:()=>emit("outline",{remove:true})
+        moveTo:(x,y)=>request("move",{x:Number(x),y:Number(y),teleport:false}).then(value=>value??{...snapshot.position,cancelled:false},()=>({...snapshot.position,cancelled:true})),
+        setStatus:status=>emit("status",{status:safeText(status,32)}),
+        setOutlineColor:async(r,g,b)=>emit("outline",{r:Number(r),g:Number(g),b:Number(b)}),
+        removeOutlineColor:async()=>emit("outline",{remove:true})
     };
     globalThis.WA = Object.freeze({
         onInit:()=>Promise.resolve(),
@@ -115,7 +120,7 @@
         event:{on:name=>observable("event:"+String(name)),
             broadcast:(name,data)=>request("event",{name:safeText(name,256),data,targets:[]}),
             send:(name,data,targets)=>request("event",{name:safeText(name,256),data,targets:Array.isArray(targets)?targets.slice(0,64):[targets]})},
-        chat:{sendChatMessage:(message,author)=>emit("message",{message:safeText(message),author:safeText(author,100)}),
+        chat:{sendChatMessage:(message,options)=>emit("message",{message:safeText(message),author:safeText(typeof options==="string"?options:options?.author,100),bubble:options?.scope==="bubble"}),
             onChatMessage:fn=>observable("chat").subscribe(fn)},
         ui:{openPopup:popup,displayActionMessage:action},
         nav:{goToRoom:url=>emit("navigate",{url:safeText(url,2048),external:false}),
@@ -133,7 +138,7 @@
         if(kind==="move")snapshot.position=value;
         if(kind==="var") {roomState[value.name]=value.value;dispatch("var:"+value.name,value.value);return;}
         if(kind==="playerVar") {playerState[value.name]=value.value;dispatch("playerVar:"+value.name,value.value);return;}
-        if(kind==="reply") {const req=requests.get(value.request);if(req){requests.delete(value.request);if(value.ok)req.resolve();else req.reject(new Error("Request rejected"));}return;}
+        if(kind==="reply") {const req=requests.get(value.request);if(req){requests.delete(value.request);if(value.ok)req.resolve(value.result);else req.reject(new Error("Request rejected"));}return;}
         if(kind==="button") {const fn=callbacks.get(value);if(fn){try{fn();}catch(err){emit("log",{message:safeText(err,300)});}}return;}
         dispatch(kind,value);
     };

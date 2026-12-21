@@ -50,6 +50,7 @@ struct NativeApp {
     script:script::Host,
     map_audio:map_audio::AudioUi,
     map_url:String,
+    raw_map:Option<std::sync::Arc<str>>,
     account_connected:bool,
     script_path:Option<(u64,std::collections::VecDeque<(i32,i32)>,Instant)>,
     outline:Option<u32>,
@@ -99,7 +100,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),account_connected:false,script_path:None,outline:None, player: (2, 2), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,script_path:None,outline:None, player: (2, 2), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -217,7 +218,7 @@ impl NativeApp {
         self.clear_catalogue();
         self.matrix.clear();
         self.matrix_announced=None;
-        self.identity = None;self.account_connected=false;self.map_url.clear();
+        self.identity = None;self.account_connected=false;self.map_url.clear();self.raw_map=None;
         self.atlases.clear();
         self.missing_atlases = 0;
         self.scene = wam::Scene::default();
@@ -230,7 +231,7 @@ impl NativeApp {
     }
 
     fn accept_preview(&mut self,ctx: &egui::Context,preview: network::Preview) {
-                self.map_url=preview.map_url;
+                self.map_url=preview.map_url;self.raw_map=preview.raw_map;
                 self.title = preview.name;
                 self.world = preview.world;
                 self.atlases.clear();
@@ -353,7 +354,7 @@ impl NativeApp {
                             "tags":self.script.tags,"userId":user.id,"logged":self.account_connected,
                             "position":{"x":pos.x,"y":pos.y,"direction":pos.direction,"moving":pos.moving},
                             "variables":script::values(user.variables),"playerVariables":script::values(user.player_variables)});
-                        self.script.start(&self.world.script_refs,self.world.scripts_classic,&self.map_url,snapshot,ctx);
+                        self.script.start(&self.world.script_refs,self.world.scripts_classic,&self.map_url,self.raw_map.clone(),snapshot,ctx);
                         self.status = "Connecté au salon".into();
                     }
                     Ok(live::Update::Enter(peer)) => {
@@ -366,7 +367,7 @@ impl NativeApp {
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
                     Ok(live::Update::AccessTags(tags))=>{self.script.tags=tags.iter().take(512).cloned().collect();self.scene.set_tags(tags,&mut self.world);},
                     Ok(live::Update::Variable(v))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&v.value){self.script.dispatch("var",serde_json::json!({"name":v.name,"value":value}));}},
-                    Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"data":script::from_wire(ev.data),"senderId":ev.sender})),
+                    Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"name":ev.name,"data":script::from_wire(ev.data),"senderId":ev.sender})),
                     Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
                     Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
                     Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
@@ -412,11 +413,11 @@ impl NativeApp {
         use script::Action;
         for action in self.script.poll(){
             match action{
-                Action::Variable{request,name,value,player,public,persist,scope}=>{
+                Action::Variable{request,name,value,player,public,persist,scope,ttl}=>{
                     let value=value.to_string();
-                    let ok=!name.is_empty()&&name.len()<=256&&value.len()<=32768&&matches!(scope,0|1)&&self.session.as_ref().is_some_and(|session|{
+                    let ok=!name.is_empty()&&name.len()<=256&&value.len()<=32768&&matches!(scope,0|1)&&(!player||persist||scope==0&&ttl.is_none())&&ttl.is_none_or(|v|v>0)&&self.session.as_ref().is_some_and(|session|{
                         let data=protocol::Variable{name:name.clone(),value:value.clone()};
-                        let player=player.then_some(protocol::PlayerVariable{name,value,public,persist,scope});
+                        let player=player.then_some(protocol::PlayerVariable{name,value,public,persist,scope,ttl:ttl.map(|value|protocol::Int32Value{value})});
                         session.command(live::Command::ScriptVariable{request,variable:data,player}).is_ok()
                     });
                     if !ok{self.script.reply(request,false);}
@@ -448,7 +449,7 @@ impl NativeApp {
                         if let Some(s)=&self.session{s.move_to(self.location(self.direction));}
                         self.script.reply(request,true);
                     }else if let Some(path)=self.world.path(self.player,target){
-                        if path.is_empty(){self.script.reply(request,true);}else{self.script_path=Some((request,path,Instant::now()+Duration::from_secs(14)));}
+                        if path.is_empty(){self.script.move_result(request,self.location(self.direction),false);}else{self.script_path=Some((request,path,Instant::now()+Duration::from_secs(14)));}
                     }else{self.script.reply(request,false);}
                 }
                 Action::Outline{r,g,b,remove}=>{
@@ -458,6 +459,10 @@ impl NativeApp {
                     if let Some(session)=&self.session{let _=session.command(live::Command::Outline(self.outline));}
                     ctx.request_repaint();
                 }
+                Action::Status{status}=>{
+                    if let Some(value)=match status.as_str(){"ONLINE"=>Some(1),"BUSY"=>Some(8),"DO_NOT_DISTURB"=>Some(9),"BACK_IN_A_MOMENT"=>Some(10),_=>None}{self.social.status=value;}
+                }
+                Action::Message{message,bubble:true,..}=>{if let Some(session)=&self.session{self.social.script_chat(session,message);}},
                 action=>self.script.local(action),
             }
         }
@@ -496,7 +501,7 @@ impl NativeApp {
                 if self.world.can_walk(candidate.0, candidate.1) {
                     self.player = candidate;
                     let arrived=self.script_path.as_mut().is_some_and(|(_,path,_)|{if path.front()==Some(&candidate){path.pop_front();}path.is_empty()});
-                    if arrived{if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,true);}}
+                    if arrived{if let Some((request,_,_))=self.script_path.take(){self.script.move_result(request,self.location(self.direction),false);}}
                     let direction = match delta { (0, -1) => 0, (1, 0) => 1, (0, 1) => 2, _ => 3 };
                     self.direction = direction;
                     self.moving = true;

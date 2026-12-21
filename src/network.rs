@@ -24,6 +24,7 @@ pub struct Preview {
     pub world: World,
     pub room_url: String,
     pub map_url:String,
+    pub raw_map:Option<std::sync::Arc<str>>,
     pub pusher_url: String,
     pub atlases: Vec<crate::assets::AtlasPayload>,
     pub missing_atlases: usize,
@@ -193,7 +194,8 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
             if let Some(spawn)=world.legacy_spawn("start"){world.spawn=spawn;}else{world.ensure_spawn();}
             crate::wam::Scene{base_obstacles:world.obstacles.clone(),..Default::default()}
         };
-        return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
+        let raw_map=if !world.script_refs.is_empty()&&map_bytes.len()<=4*1024*1024{String::from_utf8(map_bytes).ok().map(std::sync::Arc::<str>::from)}else{None};
+        return Ok(Preview { raw_map,name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
             room_url: room_url.to_string(),map_url:map_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, scene });
     }
     Err("Trop de redirections internes.".into())

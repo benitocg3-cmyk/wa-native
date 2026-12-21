@@ -73,11 +73,12 @@ pub struct Button{id:String,label:String}
 #[derive(Debug,Deserialize)]
 #[serde(tag="kind",rename_all="camelCase")]
 pub enum Action{
-    Variable{request:u64,name:String,value:Value,player:bool,public:bool,persist:bool,scope:i32},
+    Variable{request:u64,name:String,value:Value,player:bool,public:bool,persist:bool,scope:i32,#[serde(default)]ttl:Option<i32>},
     Event{request:u64,name:String,#[serde(default)]data:Value,targets:Vec<i32>},
     Panel{id:String,title:String,message:String,buttons:Vec<Button>},
     Remove{id:String},
-    Message{message:String,author:String},
+    Message{message:String,author:String,#[serde(default)]bubble:bool},
+    Status{status:String},
     Log{message:String},
     Navigate{url:String,external:bool},
     Layer{name:String,visible:bool},
@@ -98,7 +99,7 @@ fn notify(tx:&mpsc::SyncSender<Notice>,ctx:&egui::Context,n:Notice)->bool{
     if tx.try_send(n).is_ok(){ctx.request_repaint();true}else{false}
 }
 fn now_ms()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64}
-fn run(refs:Vec<String>,classic:bool,base:Url,snapshot:Value,cancel:Arc<AtomicBool>,rx:mpsc::Receiver<(String,Value)>,tx:mpsc::SyncSender<Notice>,ui:egui::Context){
+fn run(refs:Vec<String>,classic:bool,base:Url,raw_map:Option<Arc<str>>,snapshot:Value,cancel:Arc<AtomicBool>,rx:mpsc::Receiver<(String,Value)>,tx:mpsc::SyncSender<Notice>,ui:egui::Context){
     let result=(||->Result<(),String>{
         let runtime=Runtime::new().map_err(|_|"Initialisation JavaScript impossible.")?;
         runtime.set_memory_limit(24*1024*1024);
@@ -116,6 +117,7 @@ fn run(refs:Vec<String>,classic:bool,base:Url,snapshot:Value,cancel:Arc<AtomicBo
         runtime.set_loader(policy.clone(),Source{policy:policy.clone(),client,budget,cancel:cancel.clone(),until});
         let context=Context::full(&runtime).map_err(|_|"Contexte JavaScript impossible.")?;
         let failures=context.with(|ctx|->Result<usize,String>{
+            if let Some(raw)=raw_map.as_deref(){ctx.globals().set("__waTiledJson",raw).map_err(|_|"Carte trop volumineuse pour le moteur de scripts.")?;}
             ctx.eval::<(),_>(include_str!("script_api.js")).map_err(|_|"API native JavaScript invalide.")?;
             ctx.eval::<(),_>(format!("__waSnapshot(JSON.parse({}))",serde_json::to_string(&snapshot.to_string()).unwrap_or_default())).map_err(|_|"État initial du script invalide.")?;
             let mut failures=0;
@@ -194,7 +196,7 @@ pub struct Host{
 }
 impl Host{
     pub fn clear(&mut self){*self=Self::default();}
-    pub fn start(&mut self,refs:&[String],classic:bool,base:&str,snapshot:Value,ctx:&egui::Context){
+    pub fn start(&mut self,refs:&[String],classic:bool,base:&str,raw_map:Option<Arc<str>>,snapshot:Value,ctx:&egui::Context){
         self.worker=None;self.panels.clear();self.messages.clear();self.links.clear();self.areas.clear();self.layers.clear();self.position=None;self.status.clear();
         if refs.is_empty(){return;}
         let Ok(base)=crate::network::validated_url(base) else{return};
@@ -203,7 +205,7 @@ impl Host{
         let cancel=Arc::new(AtomicBool::new(false));let c=cancel.clone();let ui=ctx.clone();
         self.status="Chargement des scripts de carte…".into();
         self.worker=Some(Worker{tx,rx:inbox,cancel});
-        std::thread::spawn(move||run(refs,classic,base,snapshot,c,rx,out,ui));
+        std::thread::spawn(move||run(refs,classic,base,raw_map,snapshot,c,rx,out,ui));
     }
     pub fn dispatch(&self,event:&str,data:Value){
         if let Some(w)=&self.worker{
@@ -211,17 +213,19 @@ impl Host{
         }
     }
     pub fn reply(&self,request:u64,ok:bool){self.dispatch("reply",json!({"request":request,"ok":ok}));}
+    pub fn move_result(&self,request:u64,pos:crate::protocol::Position,cancelled:bool){self.dispatch("reply",json!({"request":request,"ok":true,"result":{"x":pos.x,"y":pos.y,"cancelled":cancelled}}));}
     pub fn position(&mut self,pos:crate::protocol::Position,areas:BTreeSet<String>,layers:BTreeSet<String>){
         if self.worker.is_none(){return;}
+        let reason=if self.position.is_none(){"initial"}else{"move"};
         let p=(pos.x,pos.y,pos.direction,pos.moving);
         if self.position!=Some(p){
             self.dispatch("move",json!({"x":pos.x,"y":pos.y,"direction":pos.direction,"moving":pos.moving}));
             self.position=Some(p);
         }
-        for area in self.areas.difference(&areas){self.dispatch(&format!("leave:{area}"),Value::Null);}
-        for area in areas.difference(&self.areas){self.dispatch(&format!("enter:{area}"),Value::Null);}
-        for layer in self.layers.difference(&layers){self.dispatch(&format!("layerLeave:{layer}"),Value::Null);}
-        for layer in layers.difference(&self.layers){self.dispatch(&format!("layerEnter:{layer}"),Value::Null);}
+        for area in self.areas.difference(&areas){self.dispatch(&format!("leave:{area}"),json!({"reason":"move"}));}
+        for area in areas.difference(&self.areas){self.dispatch(&format!("enter:{area}"),json!({"reason":reason}));}
+        for layer in self.layers.difference(&layers){self.dispatch(&format!("layerLeave:{layer}"),json!({"reason":"move"}));}
+        for layer in layers.difference(&self.layers){self.dispatch(&format!("layerEnter:{layer}"),json!({"reason":reason}));}
         self.areas=areas;self.layers=layers;
     }
     pub fn poll(&mut self)->Vec<Action>{
@@ -238,7 +242,7 @@ impl Host{
                     buttons.into_iter().take(8).filter(|b|b.id.len()<=32&&b.label.len()<=640).collect()));
             }
             Action::Remove{id}=>{self.panels.remove(&id);}
-            Action::Message{message,author}=>{if self.messages.len()>=20{self.messages.pop_front();}self.messages.push_back(format!("{} : {}",author.chars().take(100).collect::<String>(),message.chars().take(2048).collect::<String>()));}
+            Action::Message{message,author,..}=>{if self.messages.len()>=20{self.messages.pop_front();}self.messages.push_back(format!("{} : {}",author.chars().take(100).collect::<String>(),message.chars().take(2048).collect::<String>()));}
             Action::Log{message}=>{self.status=format!("Script : {}",message.chars().take(300).collect::<String>());}
             _=>{}
         }

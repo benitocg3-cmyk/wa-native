@@ -154,6 +154,8 @@ pub struct StringValue { #[prost(string,tag="1")] pub value:String }
 #[derive(Clone,PartialEq,Message)]
 pub struct UInt32Value{#[prost(uint32,tag="1")] pub value:u32}
 #[derive(Clone,PartialEq,Message)]
+pub struct Int32Value{#[prost(int32,tag="1")] pub value:i32}
+#[derive(Clone,PartialEq,Message)]
 pub struct BoolValue{#[prost(bool,tag="1")] pub value:bool}
 #[derive(Clone, PartialEq, Message)]
 pub struct Details {
@@ -211,6 +213,7 @@ pub struct Variable{#[prost(string,tag="1")] pub name:String,#[prost(string,tag=
 pub struct PlayerVariable{
     #[prost(string,tag="1")] pub name:String,#[prost(string,tag="2")] pub value:String,
     #[prost(bool,tag="3")] pub public:bool,#[prost(bool,tag="4")] pub persist:bool,
+    #[prost(message,optional,tag="5")] pub ttl:Option<Int32Value>,
     #[prost(int32,tag="6")] pub scope:i32,
 }
 #[derive(Clone,PartialEq,Message)]

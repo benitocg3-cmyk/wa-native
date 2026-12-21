@@ -125,6 +125,9 @@ impl Social {
             }
         });
     }
+    pub fn script_chat(&mut self,session:&live::Session,message:String){
+        if let Some(room)=self.selected.clone(){if !message.trim().is_empty()&&message.len()<=16_000{let _=self.send(session,live::Command::Chat{room,text:message,quote:None});}}
+    }
     pub fn panel(&mut self,ctx:&egui::Context,session:&live::Session){
         if !self.visible{return;}
         egui::SidePanel::right("proximity_chat").default_width(300.).min_width(230.).resizable(true).show(ctx,|ui|{
