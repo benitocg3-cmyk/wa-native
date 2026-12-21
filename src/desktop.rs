@@ -43,7 +43,7 @@ impl Features{
 #[derive(Default)]
 pub struct Shell{
     pub settings:bool,pub people:bool,pub people_query:String,pub peer:Option<i32>,pub fullscreen:bool,
-    pub share_notice:Option<std::time::Instant>,pub show_advanced:bool,
+    pub share_notice:Option<std::time::Instant>,pub show_advanced:bool,pub preferences_notice:String,
 }
 impl Shell{
     pub fn leave(&mut self){self.people=false;self.peer=None;self.people_query.clear();self.share_notice=None;}

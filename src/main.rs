@@ -28,6 +28,7 @@ mod desktop;
 mod avatar_ui;
 mod icons;
 mod meeting;
+mod preferences;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -59,6 +60,7 @@ struct NativeApp {
     shell:desktop::Shell,
     avatar_picker:avatar_ui::Picker,
     meetings:meeting::Meetings,
+    preferences:preferences::Preferences,
     features:desktop::Features,
     world: World,
     script:script::Host,
@@ -124,16 +126,19 @@ struct NativeApp {
 
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
+        let preferences=preferences::Preferences::load();
+        let initial_room=preferences.rooms.first().map(|r|r.url.clone()).unwrap_or_default();
+        let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
-            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),features:desktop::Features::default(),
+            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),preferences,features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
-            room: String::new(), pusher: String::new(),
+            room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),zone_controls:zone_features::Controls::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
+            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: initial_name, peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),zone_controls:zone_features::Controls::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
 
@@ -241,7 +246,7 @@ impl NativeApp {
         });
     }
 
-    fn demo(&mut self) {
+    fn demo(&mut self,ctx:&egui::Context) {
         self.disconnect();
         self.loaded = None;
         self.clear_catalogue();
@@ -249,6 +254,7 @@ impl NativeApp {
         self.matrix_announced=None;
         self.identity = None;self.account_connected=false;self.features=desktop::Features::default();self.map_url.clear();self.raw_map=None;
         self.atlases.clear();
+        self.cache=sprites::Cache::new(ctx.clone());
         self.missing_atlases = 0;
         self.scene = wam::Scene::default();
         self.zoom = 1.0;
@@ -392,6 +398,9 @@ impl NativeApp {
                             "variables":script::values(user.variables),"playerVariables":script::values(user.player_variables)});
                         self.script.start(&self.world.script_refs,self.world.scripts_classic,&self.map_url,self.raw_map.clone(),snapshot,ctx);
                         self.status = "Connecté au salon".into();
+                        if !self.automated_benchmark{if let Some((room,_))=&self.loaded{
+                            if let Err(e)=self.preferences.joined(room,&self.title,&self.player_name){self.shell.preferences_notice=e;}
+                        }}
                     }
                     Ok(live::Update::Enter(peer)) => {
                         if self.features.say{if let Some(say)=peer.say.clone(){self.social.incoming_say(peer.id,say);}}
@@ -730,7 +739,7 @@ impl NativeApp {
                             if let Some(session)=&self.session{self.social.availability_ui(ui,session);}
                             ui.separator();
                             if ui.button("Modifier le nom / avatar (reconnexion)").clicked(){self.disconnect();self.status="Choisis ton avatar puis rejoins la salle.".into();ui.close_menu();}
-                            if ui.button("Quitter la salle").clicked(){self.disconnect();self.status="Déconnecté.".into();ui.close_menu();}
+                            if ui.button("Quitter la salle et libérer la session").clicked(){self.demo(ctx);self.status="Salle quittée.".into();ui.close_menu();}
                         }).response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
                         if let Some(invite)=self.loaded.as_ref().and_then(|(room,_)|desktop::invitation(room)){
                             let copied=self.shell.share_notice.is_some_and(|t|t.elapsed()<Duration::from_secs(3));
@@ -835,6 +844,19 @@ impl NativeApp {
                 ui.heading("Audio et vidéo");
                 self.media.settings(ui);
                 self.map_audio.ui(ui);
+                ui.separator();
+                ui.heading("Préférences locales");
+                let mut remember=self.preferences.remember;
+                if ui.checkbox(&mut remember,"Mémoriser les salles et mon nom sur cet appareil").changed(){
+                    self.shell.preferences_notice.clear();
+                    if let Err(e)=self.preferences.toggle(remember){self.shell.preferences_notice=e;}
+                    else if remember&&self.joined{if let Some((room,_))=&self.loaded{
+                        if let Err(e)=self.preferences.joined(room,&self.title,&self.player_name){self.shell.preferences_notice=e;}
+                    }}
+                }
+                if self.preferences.remember&&ui.button("Effacer les salles mémorisées").clicked(){self.shell.preferences_notice=match self.preferences.forget(){Ok(())=>"Historique local effacé.".into(),Err(e)=>e};}
+                if !self.shell.preferences_notice.is_empty(){ui.small(&self.shell.preferences_notice);}
+                ui.small("Aucun jeton ni compte n’est enregistré. La connexion n’est jamais automatique.");
                 ui.separator();
                 egui::CollapsingHeader::new("Raccourcis").show(ui,|ui|{
                     ui.label("Flèches, WASD ou ZQSD : déplacement");
@@ -1222,6 +1244,15 @@ impl eframe::App for NativeApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(12.0);
             ui.heading("Rejoindre une salle");
+            if self.preferences.remember&&!self.preferences.rooms.is_empty()&&self.session.is_none()&&self.pending.is_none()&&self.auth_pending.is_none()&&self.reconnect_at.is_none(){
+                ui.menu_button("Salles récentes",|ui|{
+                    for room in &self.preferences.rooms{
+                        if ui.button(if room.name.is_empty(){&room.url}else{&room.name}).on_hover_text(&room.url).clicked(){
+                            self.room=room.url.clone();self.pusher.clear();ui.close_menu();
+                        }
+                    }
+                });
+            }
             ui.label("URL du salon");
             ui.add_enabled(self.pending.is_none()&&self.auth_pending.is_none()&&self.session.is_none()&&self.reconnect_at.is_none(),egui::TextEdit::singleline(&mut self.room).hint_text("https://…/@/…").desired_width(f32::INFINITY));
             if ui.checkbox(&mut self.shell.show_advanced,"Configuration avancée").changed(){ctx.request_repaint();}
@@ -1241,7 +1272,7 @@ impl eframe::App for NativeApp {
                 }
             }
             if ui.add_enabled(self.pending.is_none() && self.auth_pending.is_none(), egui::Button::new("Démonstration locale")).clicked() {
-                self.demo();
+                self.demo(ctx);
             }
             if self.pending.is_some() { ui.spinner(); }
             if self.remote && self.loaded.is_some() && self.auth_pending.is_none() {
