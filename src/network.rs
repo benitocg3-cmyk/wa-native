@@ -189,7 +189,10 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
         let map_bytes = bytes(client.get(map_url.clone()).send().map_err(|_| "Carte inaccessible.")?)?;
         let mut world = World::from_tiled(&map_bytes)?;
         let (atlases, missing_atlases) = crate::assets::load(client, &map_url, &mut world);
-        let scene = wam.map(|(url, document)| document.instantiate(client, &url, &meta.entity_collections_urls, &mut world)).unwrap_or_default();
+        let scene = if let Some((url,document))=wam{document.instantiate(client,&url,&meta.entity_collections_urls,&mut world)}else{
+            if let Some(spawn)=world.legacy_spawn("start"){world.spawn=spawn;}else{world.ensure_spawn();}
+            crate::wam::Scene{base_obstacles:world.obstacles.clone(),..Default::default()}
+        };
         return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
             room_url: room_url.to_string(),map_url:map_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, scene });
     }

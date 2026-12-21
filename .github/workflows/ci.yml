@@ -30,7 +30,7 @@ jobs:
         run: |
           mkdir -p dist
           LIBGL_ALWAYS_SOFTWARE=1 timeout 120s xvfb-run -a -s "-screen 0 1280x720x24" target/release/wa-native --benchmark-local > dist/rss-offline.csv
-          python -c "import csv,statistics; rows=list(csv.DictReader(open('dist/rss-offline.csv'))); x=[int(r['rss_bytes']) for r in rows]; assert len(x)>=45; print('Offline RSS MiB: median',round(statistics.median(x)/1048576,1),'peak',round(max(x)/1048576,1))"
+          python -c "import csv,statistics; rows=list(csv.DictReader(open('dist/rss-offline.csv'))); x=[int(r['rss_bytes']) for r in rows]; assert 45<=len(x)<=65; print('Offline RSS MiB: median',round(statistics.median(x)/1048576,1),'peak',round(max(x)/1048576,1))"
       - name: Package executable and test instructions
         shell: bash
         run: |

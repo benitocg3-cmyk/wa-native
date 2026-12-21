@@ -49,7 +49,7 @@ struct NativeApp {
     script:script::Host,
     map_url:String,
     account_connected:bool,
-    script_path:Option<(u64,std::collections::VecDeque<(i32,i32)>)>,
+    script_path:Option<(u64,std::collections::VecDeque<(i32,i32)>,Instant)>,
     outline:Option<u32>,
     player: (i32, i32),
     remote: bool,
@@ -274,7 +274,7 @@ impl NativeApp {
         if destination.as_str()==base.as_str(){
             if let Some(spawn)=area.as_deref().and_then(|a|zones::spawn_at(&self.scene,&self.world,a)){
                 self.player=spawn;let pos=self.location(self.direction);
-                self.zones.prime(&self.scene,&current,pos.x as f32,pos.y as f32);
+                self.zones.prime(&self.scene,&self.world,&current,&self.map_url,pos.x as f32,pos.y as f32);
                 if let Some(session)=&self.session{session.move_to(pos);}
             }
             self.teleport=None;return;
@@ -345,7 +345,7 @@ impl NativeApp {
                         self.social.self_id=user.id;self.editor.allowed=user.can_edit;
                         if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;session.move_to(self.location(self.direction));}
                         let pos=self.location(self.direction);
-                        if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,room,pos.x as f32,pos.y as f32);}
+                        if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32);}
                         let room=self.loaded.as_ref().map(|(r,_)|script::public_url(r)).unwrap_or_default();
                         let snapshot=serde_json::json!({"name":self.player_name,"room":room,"mapUrl":script::public_url(&self.map_url),
                             "tags":self.script.tags,"userId":user.id,"logged":self.account_connected,
@@ -391,7 +391,7 @@ impl NativeApp {
                     }
                     Ok(live::Update::Emote(emote))=>self.social.incoming_emote(emote),
                     Ok(live::Update::MoveTo(position))=>{
-                        if let Some((request,_))=self.script_path.take(){self.script.reply(request,false);}
+                        if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}
                         let x=position.x.div_euclid(self.world.tile_width);let y=position.y.div_euclid(self.world.tile_height);
                         if self.world.can_walk(x,y){self.player=(x,y);self.direction=position.direction;}
                     }
@@ -435,7 +435,7 @@ impl NativeApp {
                     }
                 }
                 Action::Move{request,x,y,teleport}=>{
-                    if let Some((previous,_))=self.script_path.take(){self.script.reply(previous,false);}
+                    if let Some((previous,_,_))=self.script_path.take(){self.script.reply(previous,false);}
                     if !x.is_finite()||!y.is_finite()||x<0.||y<0.||x>i32::MAX as f64||y>i32::MAX as f64{
                         self.script.reply(request,false);continue;
                     }
@@ -446,7 +446,7 @@ impl NativeApp {
                         if let Some(s)=&self.session{s.move_to(self.location(self.direction));}
                         self.script.reply(request,true);
                     }else if let Some(path)=self.world.path(self.player,target){
-                        if path.is_empty(){self.script.reply(request,true);}else{self.script_path=Some((request,path));}
+                        if path.is_empty(){self.script.reply(request,true);}else{self.script_path=Some((request,path,Instant::now()+Duration::from_secs(14)));}
                     }else{self.script.reply(request,false);}
                 }
                 Action::Outline{r,g,b,remove}=>{
@@ -462,6 +462,9 @@ impl NativeApp {
     }
 
     fn move_player(&mut self, ctx: &egui::Context) {
+        if self.script_path.as_ref().is_some_and(|(_,_,deadline)|Instant::now()>=*deadline){
+            if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}
+        }
         if (self.remote && !self.joined) || ctx.wants_keyboard_input() {
             if self.moving {
                 self.moving=false;
@@ -476,12 +479,12 @@ impl NativeApp {
             else if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) { (1, 0) }
             else { (0, 0) }
         });
-        if delta!=(0,0){if let Some((request,_))=self.script_path.take(){self.script.reply(request,false);}}
+        if delta!=(0,0){if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}}
         if delta==(0,0){
-            let next=self.script_path.as_ref().and_then(|(_,path)|path.front().copied());
+            let next=self.script_path.as_ref().and_then(|(_,path,_)|path.front().copied());
             if let Some(next)=next{
                 if self.world.can_walk(next.0,next.1)&&(next.0-self.player.0).abs()+(next.1-self.player.1).abs()==1{delta=(next.0-self.player.0,next.1-self.player.1);}
-                else if let Some((request,_))=self.script_path.take(){self.script.reply(request,false);}
+                else if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}
             }
         }
         if delta != (0, 0) {
@@ -490,8 +493,8 @@ impl NativeApp {
                 let candidate = (self.player.0 + delta.0, self.player.1 + delta.1);
                 if self.world.can_walk(candidate.0, candidate.1) {
                     self.player = candidate;
-                    let arrived=self.script_path.as_mut().is_some_and(|(_,path)|{if path.front()==Some(&candidate){path.pop_front();}path.is_empty()});
-                    if arrived{if let Some((request,_))=self.script_path.take(){self.script.reply(request,true);}}
+                    let arrived=self.script_path.as_mut().is_some_and(|(_,path,_)|{if path.front()==Some(&candidate){path.pop_front();}path.is_empty()});
+                    if arrived{if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,true);}}
                     let direction = match delta { (0, -1) => 0, (1, 0) => 1, (0, 1) => 2, _ => 3 };
                     self.direction = direction;
                     self.moving = true;
@@ -512,26 +515,30 @@ impl NativeApp {
         let rect = painter.clip_rect();
         let tile = if self.remote { (self.world.tile_width as f32 * self.zoom).max(0.1) }
             else { ((rect.width()-24.)/self.world.width as f32).min((rect.height()-24.)/self.world.height as f32).max(0.1) };
-        let extent = Vec2::new(self.world.width as f32 * tile, self.world.height as f32 * tile);
+        let tile_y=if self.remote{self.world.tile_height as f32*self.zoom}else{tile};
+        let extent = Vec2::new(self.world.width as f32 * tile, self.world.height as f32 * tile_y);
         let origin = if self.remote {
-            let ideal=rect.center()-Vec2::new((self.player.0 as f32+0.5)*tile,(self.player.1 as f32+0.5)*tile);
+            let ideal=rect.center()-Vec2::new((self.player.0 as f32+0.5)*tile,(self.player.1 as f32+0.5)*tile_y);
             Pos2::new(if extent.x>rect.width() { ideal.x.clamp(rect.right()-extent.x,rect.left()) } else {rect.center().x-extent.x/2.},
                 if extent.y>rect.height() {ideal.y.clamp(rect.bottom()-extent.y,rect.top())} else {rect.center().y-extent.y/2.})
         } else { rect.center()-extent/2. };
         let x1 = (((rect.left() - origin.x) / tile).floor().max(0.0) as usize).min(self.world.width);
-        let y1 = (((rect.top() - origin.y) / tile).floor().max(0.0) as usize).min(self.world.height);
+        let y1 = (((rect.top() - origin.y) / tile_y).floor().max(0.0) as usize).min(self.world.height);
         let x2 = (((rect.right() - origin.x) / tile).ceil().max(0.0) as usize).min(self.world.width);
-        let y2 = (((rect.bottom() - origin.y) / tile).ceil().max(0.0) as usize).min(self.world.height);
+        let y2 = (((rect.bottom() - origin.y) / tile_y).ceil().max(0.0) as usize).min(self.world.height);
         let shape_stride = (((x2.saturating_sub(x1) * y2.saturating_sub(y1)) as f32 / 40_000.0).sqrt().ceil() as usize).max(1);
-        let stride = ((1.0 / tile).ceil() as usize).max(1).max(shape_stride);
+        let stride = ((1.0 / tile.min(tile_y)).ceil() as usize).max(1).max(shape_stride);
+        let mut foreground=vec![];
+        let animation_ms=self.animation_start.elapsed().as_millis() as u64;
+        let mut animated=false;
         if !self.remote || self.atlases.is_empty() || stride > 1 {
             let mut mesh = egui::Mesh::default();
             for y in (y1..y2).step_by(stride) {
                 for x in (x1..x2).step_by(stride) {
                     let gid = self.world.tiles[y*self.world.width+x];
-                    let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile);
+                    let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile_y);
                     let size = Vec2::new(stride.min(self.world.width - x) as f32 * tile,
-                        stride.min(self.world.height - y) as f32 * tile);
+                        stride.min(self.world.height - y) as f32 * tile_y);
                     mesh.add_colored_rect(Rect::from_min_size(pos,size), tile_color(gid,self.remote));
                 }
             }
@@ -547,27 +554,31 @@ impl NativeApp {
                     for x in x1..x2 {
                         let raw = layer[y*self.world.width+x];
                         if raw & world::GID_MASK == 0 { continue; }
-                        let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile);
-                        let quad = Rect::from_min_size(pos,Vec2::splat(tile));
+                        let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile_y);
+                        let quad = Rect::from_min_size(pos,Vec2::new(tile,tile_y));
+                        let (raw,anim)=self.world.animated_gid(raw,animation_ms);animated|=anim;
+                        let tint=Color32::from_white_alpha((info.opacity*255.) as u8);
                         if let Some((index,uv)) = self.atlases.iter().enumerate().rev()
                             .find_map(|(i,atlas)| atlas.layout.uv_corners(raw).map(|uv| (i,uv))) {
                             let mesh = &mut meshes[index];
                             let offset = mesh.vertices.len() as u32;
                             let points = [quad.left_top(), quad.right_top(), quad.right_bottom(), quad.left_bottom()];
                             for (point, uv) in points.into_iter().zip(uv) {
-                                mesh.vertices.push(egui::epaint::Vertex { pos: point, uv, color: Color32::WHITE });
+                                mesh.vertices.push(egui::epaint::Vertex { pos: point, uv, color: tint });
                             }
                             mesh.indices.extend([offset,offset+1,offset+2,offset,offset+2,offset+3]);
-                        } else { fallback.add_colored_rect(quad,tile_color(raw & world::GID_MASK,true)); }
+                        } else { fallback.add_colored_rect(quad,tile_color(raw & world::GID_MASK,true).gamma_multiply(info.opacity)); }
                     }
                 }
-                if !fallback.indices.is_empty() { painter.add(egui::Shape::mesh(fallback)); }
-                for mesh in meshes {
-                    if !mesh.indices.is_empty() { painter.add(egui::Shape::mesh(mesh)); }
+                for mesh in std::iter::once(fallback).chain(meshes){
+                    if !mesh.indices.is_empty(){
+                        let shape=egui::Shape::mesh(mesh);
+                        if info.foreground{foreground.push(shape);}else{painter.add(shape);}
+                    }
                 }
             }
         }
-        let scale = Vec2::new(tile / self.world.tile_width as f32, tile / self.world.tile_height as f32);
+        let scale = Vec2::new(tile / self.world.tile_width as f32, tile_y / self.world.tile_height as f32);
         let point = |x: f32, y: f32| origin + Vec2::new(x*scale.x, y*scale.y);
         // Keep only visible textures in the working set, with depth order shared by people and objects.
         let mut draws: Vec<(f32, egui::Shape)> = Vec::new();
@@ -635,6 +646,8 @@ impl NativeApp {
         }
         draws.sort_by(|a,b| a.0.total_cmp(&b.0));
         for (_,shape) in draws { painter.add(shape); }
+        for shape in foreground{painter.add(shape);}
+        if animated{ui.ctx().request_repaint_after(Duration::from_millis(32));}
         for (p,name) in labels { painter.text(p+Vec2::new(0.,-tile*0.6),egui::Align2::CENTER_BOTTOM,name,egui::FontId::proportional(11.),Color32::WHITE); }
     }
 }
@@ -661,7 +674,8 @@ impl eframe::App for NativeApp {
         self.move_player(ctx);
         if self.joined{
             let pos=self.location(self.direction);
-            let areas=self.scene.areas.iter().filter(|a|self.scene.can_enter(a)&&a.contains(pos.x as f32,pos.y as f32)).map(|a|a.name.clone()).filter(|n|!n.is_empty()).take(128).collect();
+            let mut areas:std::collections::BTreeSet<String>=self.scene.areas.iter().filter(|a|self.scene.can_enter(a)&&a.contains(pos.x as f32,pos.y as f32)).map(|a|a.name.clone()).filter(|n|!n.is_empty()).take(128).collect();
+            areas.extend(self.world.legacy_names(pos.x as f32,pos.y as f32));
             let layers=self.world.active_layers(self.player.0,self.player.1).into_iter().collect();
             self.script.position(pos,areas,layers);
             for text in self.social.script_messages.drain(..){self.script.dispatch("chat",serde_json::json!(text));}
@@ -670,7 +684,7 @@ impl eframe::App for NativeApp {
         if self.joined{
             if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
                 let pos=self.location(self.direction);
-                let (exit,left)=self.zones.update(&self.scene,room,pos.x as f32,pos.y as f32,self.social.status,self.matrix_announced.is_some(),session);
+                let (exit,left)=self.zones.update(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32,self.social.status,self.matrix_announced.is_some(),session);
                 self.social.zone_status=self.zones.imposed;
                 for id in left{self.matrix.hide_area(&id);}
                 area_exit=exit;
@@ -689,7 +703,7 @@ impl eframe::App for NativeApp {
         }
         self.meter.tick();
         if self.automated_benchmark && self.meter.finished(){
-            print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
+            self.automated_benchmark=false;print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
         }
         if self.meter.running() { ctx.request_repaint_after(Duration::from_secs(1)); }
 
@@ -851,6 +865,16 @@ impl eframe::App for NativeApp {
                         }
                     }
                     let pos = self.location(self.direction);
+                    let legacy=self.world.legacy_properties(pos.x as f32,pos.y as f32);
+                    for key in ["openWebsite","openTab"]{
+                        if let Some(link)=legacy.get(key).and_then(|v|v.as_str()){
+                            let target=url::Url::parse(&self.map_url).ok().and_then(|base|base.join(link).ok()).and_then(|url|network::validated_url(url.as_str()).ok());
+                            if let Some(target)=target{
+                                let label=legacy.get("openWebsiteTriggerMessage").and_then(|v|v.as_str()).unwrap_or("Ouvrir le lien de la carte");
+                                if ui.button(label).clicked(){if let Err(e)=auth::launch(&target){self.status=e;}}
+                            }
+                        }
+                    }
                     for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)) {
                         if !area.name.is_empty() { ui.label(&area.name); }
                         for prop in &area.properties {

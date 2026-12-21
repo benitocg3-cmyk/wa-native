@@ -65,13 +65,35 @@ fn properties(scene:&wam::Scene,room:&str,x:f32,y:f32)->Current{
     }
     c
 }
+fn legacy_exit(room:&str,map:&str,reference:&str)->Option<String>{
+    let map=crate::network::validated_url(map).ok()?;
+    let target=crate::network::validated_url(map.join(reference).ok()?.as_str()).ok()?;
+    if target.query().is_some(){return None;}
+    let mut room=crate::network::validated_url(room).ok()?;
+    let mut segments=room.path_segments()?;
+    let kind=segments.next().unwrap_or("");
+    let instance=if kind=="_"||kind=="*"{segments.next().unwrap_or("global").to_owned()}else{"global".into()};
+    let host=target.host_str()?;
+    let authority=match target.port(){Some(port)=>format!("{host}:{port}"),None=>host.to_owned()};
+    let path=format!("/_/{instance}/{authority}{}",target.path());
+    room.set_path(&path);room.set_query(None);room.set_fragment(target.fragment());
+    Some(room.to_string())
+}
+fn with_legacy(scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32)->Current{
+    let mut c=properties(scene,room,x,y);
+    let p=world.legacy_properties(x,y);
+    if p.get("silent").is_some_and(|v|!v.is_null()&&v.as_bool()!=Some(false)&&v.as_str()!=Some("")){c.silent=true;}
+    if let Some(target)=p.get("exitUrl").and_then(|v|v.as_str()).filter(|v|!v.is_empty()&&v.len()<=2048){c.exits.insert(target.to_owned());}
+    if let Some(target)=p.get("exitSceneUrl").and_then(|v|v.as_str()).filter(|v|!v.is_empty()&&v.len()<=2048).and_then(|v|legacy_exit(room,map,v)){c.exits.insert(target);}
+    c
+}
 impl Zones{
-    pub fn prime(&mut self,scene:&wam::Scene,room:&str,x:f32,y:f32){
-        self.exits=properties(scene,room,x,y).exits;
+    pub fn prime(&mut self,scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32){
+        self.exits=with_legacy(scene,world,room,map,x,y).exits;
     }
     /// Reconcile overlapping zones instead of triggering enter actions every frame.
-    pub fn update(&mut self,scene:&wam::Scene,room:&str,x:f32,y:f32,status:i32,matrix_ready:bool,session:&live::Session)->(Option<String>,Vec<String>){
-        let now=properties(scene,room,x,y);
+    pub fn update(&mut self,scene:&wam::Scene,world:&World,room:&str,map:&str,x:f32,y:f32,status:i32,matrix_ready:bool,session:&live::Session)->(Option<String>,Vec<String>){
+        let now=with_legacy(scene,world,room,map,x,y);
         for name in self.meetings.difference(&now.meetings).cloned().collect::<Vec<_>>(){
             if session.command(live::Command::ExitArea(name.clone())).is_ok(){self.meetings.remove(&name);}
         }
@@ -96,7 +118,7 @@ impl Zones{
 }
 pub fn spawn_at(scene:&wam::Scene,world:&World,name:&str)->Option<(i32,i32)>{
     if name.is_empty(){return None;}
-    let zone=scene.areas.iter().find(|a|scene.can_enter(a)&&(a.name==name||a.id==name))?;
+    let Some(zone)=scene.areas.iter().find(|a|scene.can_enter(a)&&(a.name==name||a.id==name)) else{return world.legacy_spawn(name)};
     let tw=world.tile_width as f32;let th=world.tile_height as f32;
     let x0=(zone.x/tw).floor().clamp(0.,world.width as f32) as i32;
     let y0=(zone.y/th).floor().clamp(0.,world.height as f32) as i32;
@@ -108,6 +130,9 @@ pub fn spawn_at(scene:&wam::Scene,world:&World,name:&str)->Option<(i32,i32)>{
 #[cfg(test)]
 mod tests{
     #[test]fn room_prefix(){assert_eq!(super::conference_name("abc","Réunion A"),"22ci-reunion-a");}
+    #[test]fn legacy_map_exit(){
+        assert_eq!(super::legacy_exit("https://play.example/_/world/maps.example/a.json","https://maps.example/a.json","b.json#entry").as_deref(),Some("https://play.example/_/world/maps.example/b.json#entry"));
+    }
     #[test]fn overlapping_area_rules(){
         let a=serde_json::from_str(r#"{"x":0,"y":0,"width":100,"height":100,"properties":[{"type":"silent"},{"type":"matrixRoomPropertyData","serverData":{"matrixRoomId":"!a:example.org"},"shouldOpenAutomatically":true}]}"#).unwrap();
         let b=serde_json::from_str(r#"{"x":80,"y":0,"width":100,"height":100,"properties":[{"type":"exit","url":"/room","areaName":"entry"}]}"#).unwrap();
