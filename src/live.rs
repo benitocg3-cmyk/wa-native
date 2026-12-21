@@ -1,5 +1,5 @@
-//! Native anonymous real-time adapter, with bounded UI queues and no media.
-use crate::{network, protocol::*};
+//! Native room and conversation transport with bounded queues.
+use crate::{network, protocol::*, space};
 use eframe::egui;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
@@ -15,15 +15,30 @@ pub enum Update {
     Move(PeerPosition),
     Leave(i32),
     End(String),
+    SpaceOpened(String,String), SpaceClosed(String),
+    SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
+    SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn),
+    Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
 }
 
+pub enum Command {
+    Chat{room:String,text:String,quote:Option<space::Quote>},
+    Reaction{room:String,reaction:space::Reaction},
+    Typing{room:String,typing:bool},
+    Say(String), Emote(String), Availability(i32), ChatId(String),
+    EnterArea(space::Request), ExitArea(String),
+}
 pub struct Session {
     pub inbox: Receiver<Update>,
     moves: watch::Sender<Position>,
     stop: watch::Sender<bool>,
+    commands: tokio::sync::mpsc::Sender<Command>,
 }
 impl Session {
     pub fn move_to(&self, position: Position) { self.moves.send_replace(position); }
+    pub fn command(&self,command:Command)->Result<(),String>{
+        self.commands.try_send(command).map_err(|_|"File d'envoi indisponible.".into())
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) { self.stop.send_replace(true); }
@@ -139,20 +154,22 @@ pub fn start(room: String, pusher: String, name: String, initial: Position, view
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
     let (stop, cancel) = watch::channel(false);
+    let (commands,cmd_rx)=tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
         let result = prepare(&room, &pusher, token, selection).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;
-            rt.block_on(run(connection, name, initial, view, positions, cancel, &tx, &ctx))
+            rt.block_on(run(connection, name, initial, view, positions, cancel, cmd_rx, &tx, &ctx))
         });
         let _ = notify(&tx, &ctx, Update::End(result.err().unwrap_or_else(|| "Session terminée.".into())));
     });
-    Session { inbox, moves, stop }
+    Session { inbox, moves, stop, commands }
 }
 
 async fn run(
     connection: Connection, name: String, initial: Position, view: View,
     mut positions: watch::Receiver<Position>, mut cancel: watch::Receiver<bool>,
+    mut commands: tokio::sync::mpsc::Receiver<Command>,
     tx: &SyncSender<Update>, ctx: &egui::Context,
 ) -> Result<(), String> {
     if *cancel.borrow() { return Ok(()); }
@@ -168,6 +185,8 @@ async fn run(
     let mut incoming = 0u32;
     let mut local_join_requested = false;
     let mut joined = false;
+    let mut spaces=space::Tracker::default();
+    let mut local_textures=Vec::new();
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut next_out = move |body: Out| {
         let frame = encode(nonce, body);
@@ -186,6 +205,43 @@ async fn run(
                         .map_err(|_| "Envoi interrompu.")?;
                 }
             }
+            command = commands.recv() => {
+                let Some(command)=command else {return Ok(())};
+                if !joined {continue;}
+                let mut outgoing=Vec::new();
+                let mut echo=None;
+                match command {
+                    Command::Chat{room,text,quote} if !text.trim().is_empty() && text.len()<=16_000=>{
+                        if let Some(self_id)=spaces.active(&room){
+                            let chat=space::Chat{text, textures:local_textures.clone(),sender_name:Some(name.clone()),id:Some(Uuid::new_v4().to_string()),quote};
+                            let event=space::PublicEvent{kind:Some(space::PublicKind::Chat(chat))};
+                            outgoing.push(Out::Public(space::PublicOut{name:room.clone(),event:Some(event.clone())}));
+                            echo=Some(space::PublicIn{name:room,event:Some(event),sender:self_id.to_owned()});
+                        }
+                    }
+                    Command::Reaction{room,reaction} if reaction.emoji.len()<=64=>{
+                        if let Some(self_id)=spaces.active(&room){
+                            let event=space::PublicEvent{kind:Some(space::PublicKind::Reaction(reaction))};
+                            outgoing.push(Out::Public(space::PublicOut{name:room.clone(),event:Some(event.clone())}));
+                            echo=Some(space::PublicIn{name:room,event:Some(event),sender:self_id.to_owned()});
+                        }
+                    }
+                    Command::Typing{room,typing}=>{
+                        if spaces.active(&room).is_some(){
+                            outgoing.push(Out::Public(space::PublicOut{name:room,event:Some(space::PublicEvent{kind:Some(space::PublicKind::Typing(space::Typing{typing,textures:local_textures.clone(),sender_name:Some(name.clone())}))})}));
+                        }
+                    }
+                    Command::Say(text)=>outgoing.push(Out::Details(Details{say:Some(Say{text:text.chars().take(240).collect(),kind:0}),..Default::default()})),
+                    Command::Emote(emote) if emote.len()<=64=>outgoing.push(Out::Emote(EmotePrompt{emote})),
+                    Command::Availability(availability) if matches!(availability,1|2|3|6|8|9|10)=>outgoing.push(Out::Details(Details{availability,..Default::default()})),
+                    Command::ChatId(id) if id.starts_with('@') && id.len()<=512=>outgoing.push(Out::Details(Details{chat_id:Some(StringValue{value:id}),..Default::default()})),
+                    Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
+                    Command::ExitArea(name)=>{outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
+                    _=>{}
+                }
+                for out in outgoing {sink.send(next_out(out)).await.map_err(|_|"Envoi interrompu.")?;}
+                if let Some(echo)=echo{notify(tx,ctx,Update::SpaceEvent(echo))?;}
+            }
             message = stream.next() => {
                 let message = message.ok_or("Serveur déconnecté.")?.map_err(|_| "Transport interrompu.")?;
                 match message {
@@ -202,8 +258,25 @@ async fn run(
                             }
                             Some(In::Joined(user)) if local_join_requested => {
                                 joined = true;
+                                local_textures=user.textures.clone();
                                 notify(tx, ctx, Update::Joined(user))?;
                             }
+                            Some(In::JoinSpace(request)) if joined=>{
+                                for out in spaces.request(request){sink.send(next_out(out)).await.map_err(|_|"Join espace interrompu.")?;}
+                            }
+                            Some(In::LeaveSpace(space)) if joined=>{
+                                for out in spaces.leave(&space.name){sink.send(next_out(out)).await.map_err(|_|"Sortie espace interrompue.")?;}
+                                notify(tx,ctx,Update::SpaceClosed(space.name))?;
+                            }
+                            Some(In::Answer(answer)) if joined=>{
+                                let transition=spaces.answer(answer);
+                                for out in transition.outgoing {sink.send(next_out(out)).await.map_err(|_|"Espace interrompu.")?;}
+                                if let Some((name,id))=transition.opened{notify(tx,ctx,Update::SpaceOpened(name,id))?;}
+                                if let Some(name)=transition.closed{notify(tx,ctx,Update::SpaceClosed(name))?;}
+                                if let Some(error)=transition.error{notify(tx,ctx,Update::Notice(error))?;}
+                            }
+                            Some(In::MoveTo(msg)) if joined=>{if let Some(position)=msg.position{notify(tx,ctx,Update::MoveTo(position))?;}}
+                            Some(In::Teleport(msg)) if joined=>notify(tx,ctx,Update::Teleport(msg.map))?,
                             Some(In::Batch(batch)) => {
                                 for event in batch.events.into_iter().filter_map(|s| s.event) {
                                     match event {
@@ -213,6 +286,14 @@ async fn run(
                                         Event::Enter(peer) if joined => notify(tx, ctx, Update::Enter(peer))?,
                                         Event::Position(peer) if joined => notify(tx, ctx, Update::Move(peer))?,
                                         Event::Leave(peer) if joined => notify(tx, ctx, Update::Leave(peer.id))?,
+                                        Event::Details(details) if joined=>notify(tx,ctx,Update::Details(details))?,
+                                        Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
+                                        Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
+                                        Event::SpaceUser(user)|Event::SpaceUpdate(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUser(user))?,
+                                        Event::SpaceUserLeft(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUserLeft(user))?,
+                                        Event::SpaceDestroyed(space)=>{spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
+                                        Event::Public(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpaceEvent(event))?,
+                                        Event::Private(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpacePrivate(event))?,
                                         _ => {}
                                     }
                                 }
@@ -281,10 +362,11 @@ mod tests {
         let initial = Position { x: 16, y: 16, direction: 2, moving: false };
         let (move_tx, move_rx) = watch::channel(initial);
         let (_stop_tx, stop_rx) = watch::channel(false);
+        let (_commands, cmd_rx)=tokio::sync::mpsc::channel(64);
         let ctx = egui::Context::default();
         let session = async {
             run(Connection { url: url::Url::parse(&format!("ws://{address}")).unwrap(), token: "fixture-token".into() },
-                "fixture".into(), initial, View { left: 0, top: 0, right: 100, bottom: 100 }, move_rx, stop_rx, &tx, &ctx).await
+                "fixture".into(), initial, View { left: 0, top: 0, right: 100, bottom: 100 }, move_rx, stop_rx, cmd_rx, &tx, &ctx).await
         };
         let movement = async {
             loop {
@@ -303,4 +385,64 @@ mod tests {
             server_result.unwrap();
         }).await.unwrap();
     }
+    #[tokio::test(flavor="current_thread")]
+    async fn space_chat_roundtrip_with_join_and_leave(){
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address=listener.local_addr().unwrap();
+        let server=tokio::spawn(async move{
+            let (tcp,_)=listener.accept().await.unwrap();
+            let mut socket=tokio_tungstenite::accept_hdr_async(tcp,|_:&Request,mut resp:Response|{
+                resp.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL,HeaderValue::from_static("fixture-token"));Ok(resp)
+            }).await.unwrap();
+            async fn recv(socket:&mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>)->Out{
+                let data=socket.next().await.unwrap().unwrap().into_data();
+                Outbound::decode(data.as_ref()).unwrap().payload.unwrap().kind.unwrap()
+            }
+            async fn send(socket:&mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,nonce:u32,kind:In){
+                socket.send(Message::Binary(Inbound{nonce,payload:Some(Server{kind:Some(kind)})}.encode_to_vec().into())).await.unwrap();
+            }
+            send(&mut socket,1,In::Connected(Empty{})).await;
+            assert!(matches!(recv(&mut socket).await,Out::Join(_)));
+            send(&mut socket,2,In::Joined(Joined{id:7,textures:vec![]})).await;
+            send(&mut socket,3,In::JoinSpace(space::Request{name:"bubble".into(),properties:vec!["name".into()]})).await;
+            let Out::Query(query)=recv(&mut socket).await else{panic!("missing space query")};
+            assert!(matches!(query.kind,Some(space::QueryKind::Join(space::Join{ref name,filter:0,..})) if name=="bubble"));
+            send(&mut socket,4,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Join(space::Joined{self_id:"me".into()}))})).await;
+            assert!(matches!(recv(&mut socket).await,Out::AddFilter(_)));
+            send(&mut socket,5,In::Batch(Batch{events:vec![Sub{event:Some(Event::SpaceUsers(space::Users{name:"bubble".into(),users:vec![space::User{id:"peer".into(),name:"Alice".into(),..Default::default()}]}))}]})).await;
+            let Out::Public(public)=recv(&mut socket).await else{panic!("missing chat")};
+            assert_eq!(public.name,"bubble");
+            assert!(matches!(public.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Bonjour"));
+            send(&mut socket,6,In::Batch(Batch{events:vec![Sub{event:Some(Event::Public(space::PublicIn{name:"bubble".into(),sender:"peer".into(),event:Some(space::PublicEvent{kind:Some(space::PublicKind::Chat(space::Chat{text:"Salut".into(),id:Some("reply".into()),..Default::default()}))})}))}]})).await;
+            send(&mut socket,7,In::LeaveSpace(space::Name{name:"bubble".into()})).await;
+            assert!(matches!(recv(&mut socket).await,Out::RemoveFilter(_)));
+            let Out::Query(query)=recv(&mut socket).await else{panic!("missing leave")};
+            assert!(matches!(query.kind,Some(space::QueryKind::Leave(_))));
+            send(&mut socket,8,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Leave(Empty{}))})).await;
+            socket.send(Message::Close(None)).await.unwrap();
+        });
+        let (tx,inbox)=mpsc::sync_channel(256);
+        let initial=Position{x:16,y:16,direction:2,moving:false};
+        let (_moves,positions)=watch::channel(initial);
+        let (_stop,cancel)=watch::channel(false);
+        let (cmd,commands)=tokio::sync::mpsc::channel(64);
+        let ctx=egui::Context::default();
+        let session=run(Connection{url:url::Url::parse(&format!("ws://{address}")).unwrap(),token:"fixture-token".into()},"Moi".into(),initial,View{left:0,top:0,right:100,bottom:100},positions,cancel,commands,&tx,&ctx);
+        let ui=async{
+            let mut received=false;
+            loop{
+                match inbox.try_recv(){
+                    Ok(Update::SpaceOpened(name,id))=>{assert_eq!(id,"me");cmd.send(Command::Chat{room:name,text:"Bonjour".into(),quote:None}).await.unwrap();}
+                    Ok(Update::SpaceEvent(event)) if event.sender=="peer"=>{assert!(matches!(event.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Salut"));received=true;}
+                    Ok(Update::SpaceClosed(name)) if name=="bubble"=>{assert!(received);break;}
+                    Ok(_)|Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(5)).await,
+                    Err(mpsc::TryRecvError::Disconnected)=>panic!("missing space close"),
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8),async{
+            let (session,_,server)=tokio::join!(session,ui,server);session.unwrap();server.unwrap();
+        }).await.unwrap();
+    }
+
 }

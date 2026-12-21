@@ -9,6 +9,8 @@ mod benchmark;
 mod wam;
 mod sprites;
 mod auth;
+mod space;
+mod social;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -63,6 +65,8 @@ struct NativeApp {
     joined: bool,
     player_name: String,
     peers: BTreeMap<i32, protocol::Peer>,
+    social: social::Social,
+    teleport: Option<String>,
 }
 
 impl NativeApp {
@@ -75,7 +79,7 @@ impl NativeApp {
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(),
+            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), teleport: None,
         }
     }
 
@@ -227,6 +231,8 @@ impl NativeApp {
         self.session = None;
         self.joined = false;
         self.peers.clear();
+        self.social.reset();
+        self.teleport=None;
         self.textures.clear();
         self.moving = false;
     }
@@ -259,13 +265,41 @@ impl NativeApp {
                     Ok(live::Update::Joined(user)) => {
                         self.textures = user.textures;
                         self.joined = true;
-                        self.status = "Connecté au salon · présence uniquement ; média non implémenté".into();
+                        self.social.reset();
+                        self.social.self_id=user.id;
+                        self.status = "Connecté au salon".into();
                     }
-                    Ok(live::Update::Enter(peer)) => { self.peers.insert(peer.id, peer); }
+                    Ok(live::Update::Enter(peer)) => {
+                        if let Some(say)=peer.say.clone(){self.social.incoming_say(peer.id,say);}
+                        if self.peers.len()<4096 || self.peers.contains_key(&peer.id){self.peers.insert(peer.id,peer);}
+                    }
                     Ok(live::Update::Move(peer)) => {
                         if let Some(old) = self.peers.get_mut(&peer.id) { old.position = peer.position; }
                     }
-                    Ok(live::Update::Leave(id)) => { self.peers.remove(&id); }
+                    Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
+                    Ok(live::Update::SpaceOpened(name,id))=>self.social.open(name,id),
+                    Ok(live::Update::SpaceClosed(name))=>self.social.close(&name),
+                    Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
+                    Ok(live::Update::SpaceUser(user))=>self.social.user(user),
+                    Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
+                    Ok(live::Update::SpaceEvent(event))=>self.social.event(event),
+                    Ok(live::Update::SpacePrivate(_event))=>{},
+                    Ok(live::Update::Details(update))=>{
+                        if let Some(details)=update.details{
+                            if let Some(peer)=self.peers.get_mut(&update.id){
+                                if details.availability!=0{peer.availability=details.availability;}
+                                if let Some(chat)=details.chat_id{peer.chat_id=Some(chat.value);}
+                            }
+                            if let Some(say)=details.say{self.social.incoming_say(update.id,say);}
+                        }
+                    }
+                    Ok(live::Update::Emote(emote))=>self.social.incoming_emote(emote),
+                    Ok(live::Update::MoveTo(position))=>{
+                        let x=position.x.div_euclid(self.world.tile_width);let y=position.y.div_euclid(self.world.tile_height);
+                        if self.world.can_walk(x,y){self.player=(x,y);self.direction=position.direction;}
+                    }
+                    Ok(live::Update::Teleport(target))=>self.teleport=Some(target),
+                    Ok(live::Update::Notice(notice))=>self.status=notice,
                     Ok(live::Update::End(reason)) => { ended = Some(reason); break; }
                     Err(mpsc::TryRecvError::Disconnected) => { ended = Some("Connexion terminée.".into()); break; }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -392,12 +426,12 @@ impl NativeApp {
         let tick = (self.animation_start.elapsed().as_millis()/100) as usize;
         let mut avatars = Vec::new();
         for peer in self.peers.values() {
-            if let Some(p) = peer.position { avatars.push((p, &peer.textures[..], peer.name.as_str(), false)); }
+            if let Some(p) = peer.position { avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id)); }
         }
         if !self.remote || self.joined {
-            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true));
+            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id));
         }
-        for (position, textures, name, local) in avatars {
+        for (position, textures, name, local, id) in avatars {
             let p = point(position.x as f32, position.y as f32);
             if !rect.expand(tile*2.).contains(p) { continue; }
             let target = Rect::from_center_size(p,Vec2::new(32.*scale.x,32.*scale.y));
@@ -422,6 +456,15 @@ impl NativeApp {
             }
             if position.moving { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
             if tile >= 12. && !local { labels.push((p,name)); }
+            if let Some((text,_))=self.social.speech.get(&id){
+                let galley=painter.layout(text.clone(),egui::FontId::proportional(12.),Color32::WHITE,180.);
+                let at=p-Vec2::new(galley.size().x/2.,tile*0.9+galley.size().y);
+                painter.rect_filled(Rect::from_min_size(at,galley.size()).expand(5.),6.,Color32::from_rgb(28,38,47));
+                painter.galley(at,galley,Color32::WHITE);
+            }
+            if let Some((emote,_))=self.social.emotes.get(&id){
+                painter.text(p+Vec2::new(tile*0.6,-tile*0.7),egui::Align2::CENTER_CENTER,emote,egui::FontId::proportional(20.),Color32::WHITE);
+            }
         }
         draws.sort_by(|a,b| a.0.total_cmp(&b.0));
         for (_,shape) in draws { painter.add(shape); }
@@ -436,6 +479,7 @@ impl eframe::App for NativeApp {
         self.poll_catalogue();
         self.cache.poll(ctx);
         self.poll_live();
+        if let Some(session)=&self.session{if self.joined{self.social.update(ctx,session);}}
         self.move_player(ctx);
         let scenario = if self.pending.is_some() { "loading" } else if self.joined { "native-room-no-media" }
             else if self.remote { "map-preview" } else { "local-demo" };
@@ -571,6 +615,7 @@ impl eframe::App for NativeApp {
             });
         });
 
+        if self.joined{if let Some(session)=&self.session{self.social.panel(ctx,session);}}
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(&self.title);
             if self.remote {
@@ -580,6 +625,7 @@ impl eframe::App for NativeApp {
                 });
                 if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
                 if self.joined {
+                    if let Some(session)=&self.session{self.social.toolbar(ui,session);}
                     let pos = self.location(self.direction);
                     for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)) {
                         if !area.name.is_empty() { ui.label(&area.name); }
@@ -600,7 +646,14 @@ impl eframe::App for NativeApp {
                     }
                 }
                 if self.missing_atlases > 0 { ui.label("Atlas non pris en charge : couleurs de remplacement."); }
-                ui.label("Présence expérimentale · collisions simples · pas d’audio/vidéo.");
+                if let Some(target)=self.teleport.clone(){
+                    if ui.button("Rejoindre la destination").clicked(){
+                        // The server provides the destination; never forward credentials to a new origin.
+                        if let Some(url)=self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok()).and_then(|base|base.join(&target).ok()).and_then(|url|network::validated_url(url.as_str()).ok()){
+                            self.disconnect();self.room=url.to_string();self.pusher.clear();self.loaded=None;self.load(ctx);
+                        }
+                    }
+                }
             } else {
                 ui.label("Déplace le point vert avec les flèches du clavier.");
             }

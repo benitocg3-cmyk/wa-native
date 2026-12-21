@@ -2,6 +2,7 @@
 //! Field numbers refer to the public wire contract of v1.36.1. No upstream
 //! source file or generated SDK is included. Unknown fields are skipped.
 use prost::Message;
+use crate::space;
 
 #[derive(Clone, Copy, PartialEq, Message)]
 pub struct Position {
@@ -38,13 +39,19 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 21")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 20, 21, 25, 26, 43")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
     #[prost(message, tag = "1")] Join(Join),
     #[prost(message, tag = "2")] Move(Move),
+    #[prost(message, tag = "6")] Details(Details),
+    #[prost(message, tag = "13")] Emote(EmotePrompt),
+    #[prost(message, tag = "20")] Query(space::Query),
     #[prost(message, tag = "21")] Pong(Empty),
+    #[prost(message, tag = "25")] AddFilter(space::Filter),
+    #[prost(message, tag = "26")] RemoveFilter(space::Filter),
+    #[prost(message, tag = "43")] Public(space::PublicOut),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -54,7 +61,7 @@ pub struct Inbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Server {
-    #[prost(oneof = "In", tags = "1, 2, 3, 4, 20, 24, 26, 41, 42")] pub kind: Option<In>,
+    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 20, 24, 26, 28, 31, 33, 34, 41, 42")] pub kind: Option<In>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum In {
@@ -62,9 +69,14 @@ pub enum In {
     #[prost(message, tag = "2")] Error(ErrorText),
     #[prost(message, tag = "3")] Connected(Empty),
     #[prost(message, tag = "4")] Joined(Joined),
+    #[prost(message, tag = "10")] Teleport(Teleport),
     #[prost(message, tag = "20")] Expired(Empty),
     #[prost(message, tag = "24")] InvalidAvatar(Empty),
     #[prost(message, tag = "26")] Rejected(Empty),
+    #[prost(message, tag = "28")] Answer(space::Answer),
+    #[prost(message, tag = "31")] MoveTo(MoveTo),
+    #[prost(message, tag = "33")] JoinSpace(space::Request),
+    #[prost(message, tag = "34")] LeaveSpace(space::Name),
     #[prost(message, tag = "41")] Duplicate(Empty),
     #[prost(message, tag = "42")] Closed(Empty),
 }
@@ -83,13 +95,22 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 11")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 10, 11, 16, 17, 18, 23, 25, 29, 30")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
     #[prost(message, tag = "4")] Enter(Peer),
     #[prost(message, tag = "5")] Leave(PeerId),
+    #[prost(message, tag = "7")] Emote(EmoteEvent),
+    #[prost(message, tag = "10")] Details(PeerDetails),
     #[prost(message, tag = "11")] Ping(Empty),
+    #[prost(message, tag = "16")] SpaceUser(space::UserChange),
+    #[prost(message, tag = "17")] SpaceUpdate(space::UserChange),
+    #[prost(message, tag = "18")] SpaceUserLeft(space::UserLeft),
+    #[prost(message, tag = "23")] SpaceDestroyed(space::Name),
+    #[prost(message, tag = "25")] SpaceUsers(space::Users),
+    #[prost(message, tag = "29")] Public(space::PublicIn),
+    #[prost(message, tag = "30")] Private(space::PrivateIn),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PeerPosition {
@@ -102,9 +123,42 @@ pub struct Peer {
     #[prost(string, tag = "3")] pub name: String,
     #[prost(message, repeated, tag = "4")] pub textures: Vec<CharacterTexture>,
     #[prost(message, optional, tag = "5")] pub position: Option<Position>,
+    #[prost(int32, tag = "11")] pub availability:i32,
+    #[prost(string, optional, tag = "13")] pub chat_id:Option<String>,
+    #[prost(message, optional, tag = "14")] pub say:Option<Say>,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PeerId { #[prost(int32, tag = "1")] pub id: i32 }
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Say {
+    #[prost(string,tag="1")] pub text:String,
+    #[prost(int32,tag="2")] pub kind:i32,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct StringValue { #[prost(string,tag="1")] pub value:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct Details {
+    #[prost(int32,tag="6")] pub availability:i32,
+    #[prost(message,optional,tag="8")] pub chat_id:Option<StringValue>,
+    #[prost(message,optional,tag="9")] pub say:Option<Say>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PeerDetails {
+    #[prost(int32,tag="1")] pub id:i32,
+    #[prost(message,optional,tag="2")] pub details:Option<Details>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct EmotePrompt { #[prost(string,tag="2")] pub emote:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct EmoteEvent {
+    #[prost(int32,tag="1")] pub id:i32,
+    #[prost(string,tag="2")] pub emote:String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Teleport { #[prost(string,tag="1")] pub map:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct MoveTo { #[prost(message,optional,tag="1")] pub position:Option<Position> }
 
 pub fn encode(nonce: u32, kind: Out) -> Vec<u8> {
     Outbound { nonce, payload: Some(Client { kind: Some(kind) }) }.encode_to_vec()

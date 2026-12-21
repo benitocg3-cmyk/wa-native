@@ -1,0 +1,329 @@
+//! Native wire model and state machine for server-authorized conversation spaces.
+//! Schema numbers follow the public WorkAdventure 1.36.1 wire contract.
+use crate::protocol::{CharacterTexture, Empty, ErrorText, Out};
+use prost::Message;
+use std::collections::{BTreeMap, VecDeque};
+
+#[derive(Clone, PartialEq, Message)]
+pub struct Request {
+    #[prost(string, tag="1")] pub name:String,
+    #[prost(string, repeated, tag="2")] pub properties:Vec<String>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Name {
+    #[prost(string, tag="1")] pub name:String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Query {
+    #[prost(int32, tag="1")] pub id:i32,
+    #[prost(oneof="QueryKind",tags="14,15")] pub kind:Option<QueryKind>,
+}
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum QueryKind {
+    #[prost(message, tag="14")] Join(Join),
+    #[prost(message, tag="15")] Leave(Name),
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Join {
+    #[prost(string, tag="1")] pub name:String,
+    #[prost(int32, tag="2")] pub filter:i32,
+    #[prost(string, repeated, tag="3")] pub properties:Vec<String>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Answer {
+    #[prost(int32, tag="1")] pub id:i32,
+    #[prost(oneof="AnswerKind",tags="2,16,17")] pub kind:Option<AnswerKind>,
+}
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum AnswerKind {
+    #[prost(message,tag="2")] Error(ErrorText),
+    #[prost(message,tag="16")] Join(Joined),
+    #[prost(message,tag="17")] Leave(Empty),
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Joined { #[prost(string,tag="1")] pub self_id:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct Filter { #[prost(message,optional,tag="1")] pub name:Option<Name> }
+#[derive(Clone, PartialEq, Message)]
+pub struct User {
+    #[prost(string,tag="1")] pub id:String,
+    #[prost(string,tag="2")] pub name:String,
+    #[prost(message,repeated,tag="5")] pub textures:Vec<CharacterTexture>,
+    #[prost(int32,tag="7")] pub availability:i32,
+    #[prost(bool,tag="11")] pub camera:bool,
+    #[prost(bool,tag="12")] pub microphone:bool,
+    #[prost(bool,tag="13")] pub screen:bool,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct UserChange {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,optional,tag="2")] pub user:Option<User>,
+    #[prost(message,optional,tag="4")] pub mask:Option<FieldMask>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct FieldMask { #[prost(string,repeated,tag="1")] pub paths:Vec<String> }
+#[derive(Clone, PartialEq, Message)]
+pub struct Users {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,repeated,tag="2")] pub users:Vec<User>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct UserLeft {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(string,tag="2")] pub id:String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PublicOut {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,optional,tag="2")] pub event:Option<PublicEvent>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PublicIn {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(message,optional,tag="2")] pub event:Option<PublicEvent>,
+    #[prost(string,tag="3")] pub sender:String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PublicEvent {
+    #[prost(oneof="PublicKind",tags="1,2,5")] pub kind:Option<PublicKind>,
+}
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum PublicKind {
+    #[prost(message,tag="1")] Chat(Chat),
+    #[prost(message,tag="2")] Typing(Typing),
+    #[prost(message,tag="5")] Reaction(Reaction),
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Chat {
+    #[prost(string,tag="1")] pub text:String,
+    #[prost(message,repeated,tag="2")] pub textures:Vec<CharacterTexture>,
+    #[prost(string,optional,tag="3")] pub sender_name:Option<String>,
+    #[prost(string,optional,tag="4")] pub id:Option<String>,
+    #[prost(message,optional,tag="5")] pub quote:Option<Quote>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Quote {
+    #[prost(string,tag="1")] pub id:String,
+    #[prost(string,tag="2")] pub excerpt:String,
+    #[prost(string,optional,tag="3")] pub sender:Option<String>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Typing {
+    #[prost(bool,tag="1")] pub typing:bool,
+    #[prost(message,repeated,tag="2")] pub textures:Vec<CharacterTexture>,
+    #[prost(string,optional,tag="3")] pub sender_name:Option<String>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Reaction {
+    #[prost(string,tag="1")] pub message_id:String,
+    #[prost(string,tag="2")] pub emoji:String,
+    #[prost(bool,tag="3")] pub added:bool,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PrivateIn {
+    #[prost(string,tag="1")] pub name:String,
+    #[prost(string,tag="2")] pub receiver:String,
+    #[prost(message,optional,tag="3")] pub sender:Option<User>,
+    #[prost(message,optional,tag="4")] pub event:Option<PrivateEvent>,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct PrivateEvent {
+    #[prost(oneof="PrivateKind",tags="4,6,8,9,10,11,12,13,14")] pub kind:Option<PrivateKind>,
+}
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum PrivateKind {
+    #[prost(message,tag="4")] WebRtcStart(WebRtcStart),
+    #[prost(message,tag="6")] WebRtcSignal(WebRtcSignal),
+    #[prost(message,tag="8")] ScreenSignal(WebRtcSignal),
+    #[prost(message,tag="9")] WebRtcDisconnect(WebRtcDisconnect),
+    #[prost(message,tag="10")] Strategy(Strategy),
+    #[prost(message,tag="11")] Switch(Strategy),
+    #[prost(message,tag="12")] Finalize(Strategy),
+    #[prost(message,tag="13")] LiveKit(LiveKitInvitation),
+    #[prost(message,tag="14")] LiveKitDisconnect(Empty),
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct Strategy { #[prost(string,tag="1")] pub strategy:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct WebRtcStart {
+    #[prost(string,tag="1")] pub user_id:String,
+    #[prost(bool,tag="3")] pub initiator:bool,
+    #[prost(string,tag="4")] pub connection_id:String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct WebRtcSignal {
+    #[prost(string,tag="2")] pub signal:String,
+    #[prost(string,tag="3")] pub connection_id:String,
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct WebRtcDisconnect { #[prost(string,tag="1")] pub user_id:String }
+#[derive(Clone, PartialEq, Message)]
+pub struct LiveKitInvitation {
+    #[prost(string,tag="1")] pub token:String,
+    #[prost(string,tag="2")] pub server_url:String,
+}
+
+// Join/leave replies are correlated independently of WebSocket nonces.
+// A leave arriving during an in-flight join is completed after the join reply.
+// Only server-requested or explicitly authorized areas are joined.
+const MAX_SPACES:usize=24;
+#[derive(Clone)]
+enum Pending { Join(String), Leave(String) }
+
+#[derive(Default)]
+pub struct Tracker {
+    next_id:i32,
+    wanted:BTreeMap<String,Vec<String>>,
+    joined:BTreeMap<String,String>,
+    pending:BTreeMap<i32,Pending>,
+}
+#[derive(Default)]
+pub struct Transition {
+    pub outgoing:Vec<Out>,
+    pub opened:Option<(String,String)>,
+    pub closed:Option<String>,
+    pub error:Option<String>,
+}
+impl Tracker {
+    fn query(&mut self, pending:Pending, kind:QueryKind)->Out {
+        self.next_id=self.next_id.checked_add(1).unwrap_or(1);
+        while self.pending.contains_key(&self.next_id) { self.next_id=self.next_id.checked_add(1).unwrap_or(1); }
+        self.pending.insert(self.next_id,pending);
+        Out::Query(Query{id:self.next_id,kind:Some(kind)})
+    }
+    fn reconcile(&mut self,name:&str)->Vec<Out>{
+        if self.pending.values().any(|entry|match entry {Pending::Join(n)|Pending::Leave(n)=>n==name}) { return vec![]; }
+        match (self.wanted.get(name), self.joined.contains_key(name)) {
+            (Some(properties),false)=>{
+                let join=Join{name:name.to_owned(),filter:0,properties:properties.clone()};
+                vec![self.query(Pending::Join(name.to_owned()),QueryKind::Join(join))]
+            }
+            (None,true)=>{
+                let name=Name{name:name.to_owned()};
+                let filter=Out::RemoveFilter(Filter{name:Some(name.clone())});
+                vec![filter,self.query(Pending::Leave(name.name.clone()),QueryKind::Leave(name))]
+            }
+            _=>vec![],
+        }
+    }
+    pub fn request(&mut self,r:Request)->Vec<Out>{
+        if r.name.is_empty() || r.name.len()>1024 || (!self.wanted.contains_key(&r.name) && self.wanted.len()>=MAX_SPACES) || self.pending.len()>=MAX_SPACES*2 {return vec![];}
+        self.wanted.insert(r.name.clone(),r.properties.into_iter().filter(|s|s.len()<=128).take(64).collect());
+        self.reconcile(&r.name)
+    }
+    pub fn leave(&mut self,name:&str)->Vec<Out>{
+        self.wanted.remove(name);
+        self.reconcile(name)
+    }
+    pub fn active(&self,name:&str)->Option<&str>{
+        self.joined.get(name).filter(|_|self.wanted.contains_key(name)).map(String::as_str)
+    }
+    pub fn answer(&mut self,a:Answer)->Transition{
+        let Some(pending)=self.pending.remove(&a.id) else{return Transition::default()};
+        let mut t=Transition::default();
+        match (pending,a.kind) {
+            (Pending::Join(name),Some(AnswerKind::Join(joined)))=>{
+                self.joined.insert(name.clone(),joined.self_id.clone());
+                if self.wanted.contains_key(&name){
+                    t.outgoing.push(Out::AddFilter(Filter{name:Some(Name{name:name.clone()})}));
+                    t.opened=Some((name,joined.self_id));
+                }else{t.outgoing.extend(self.reconcile(&name));}
+            }
+            (Pending::Leave(name),Some(AnswerKind::Leave(_)))=>{
+                self.joined.remove(&name);
+                t.closed=Some(name.clone());
+                t.outgoing.extend(self.reconcile(&name));
+            }
+            (Pending::Join(name)|Pending::Leave(name),_)=>{
+                self.wanted.remove(&name);
+                self.joined.remove(&name);
+                t.closed=Some(name);
+                t.error=Some("Le serveur a refusé la conversation.".into());
+            }
+        }
+        t
+    }
+    pub fn destroy(&mut self,name:&str){
+        self.wanted.remove(name);
+        self.joined.remove(name);
+        self.pending.retain(|_,p|match p {Pending::Join(n)|Pending::Leave(n)=>n!=name});
+    }
+}
+
+// Bounded view state, retained only for current spaces; no fake global chat.
+#[derive(Clone)]
+pub struct Line {
+    pub id:String,pub sender:String,pub text:String,pub quote:Option<Quote>,
+    pub mine:bool,pub reactions:BTreeMap<String,Vec<String>>,
+}
+#[derive(Default)]
+pub struct Conversation {
+    pub self_id:String,
+    pub users:BTreeMap<String,User>,
+    pub messages:VecDeque<Line>,
+    pub typing:BTreeMap<String,std::time::Instant>,
+}
+impl Conversation {
+    pub fn insert(&mut self, sender:String, c:Chat){
+        let id=c.id.unwrap_or_else(||uuid::Uuid::new_v4().to_string());
+        if id.len()>128 || self.messages.iter().any(|m|m.id==id){return;}
+        let name=self.users.get(&sender).map(|u|u.name.clone()).or(c.sender_name).unwrap_or_else(||"Participant".into());
+        self.messages.push_back(Line{id,sender:name.chars().take(100).collect(),text:c.text.chars().take(4000).collect(),quote:c.quote.map(|q|Quote{id:q.id.chars().take(128).collect(),excerpt:q.excerpt.chars().take(300).collect(),sender:q.sender.map(|s|s.chars().take(100).collect())}),mine:sender==self.self_id,reactions:BTreeMap::new()});
+        while self.messages.len()>200{self.messages.pop_front();}
+    }
+    pub fn reaction(&mut self,sender:String,r:Reaction){
+        if r.emoji.len()>64{return;}
+        if let Some(line)=self.messages.iter_mut().find(|m|m.id==r.message_id){
+            if line.reactions.len()>=32 && !line.reactions.contains_key(&r.emoji){return;}
+            let users=line.reactions.entry(r.emoji.clone()).or_default();
+            if r.added && users.len()<100 && !users.contains(&sender){users.push(sender);}
+            else if !r.added{users.retain(|s|s!=&sender);}
+            if users.is_empty(){line.reactions.remove(&r.emoji);}
+        }
+    }
+    pub fn change(&mut self,change:UserChange){
+        let Some(user)=change.user else{return};
+        if let Some(current)=self.users.get_mut(&user.id){
+            if let Some(mask)=change.mask{
+                for field in mask.paths {
+                    match field.as_str(){
+                        "name"=>current.name=user.name.clone(),
+                        "characterTextures"|"character_textures"=>current.textures=user.textures.clone(),
+                        "availabilityStatus"|"availability_status"=>current.availability=user.availability,
+                        "cameraState"|"camera_state"=>current.camera=user.camera,
+                        "microphoneState"|"microphone_state"=>current.microphone=user.microphone,
+                        "screenSharingState"|"screen_sharing_state"=>current.screen=user.screen,
+                        _=>{}
+                    }
+                }
+            }else{*current=user;}
+        }else if self.users.len()<512{self.users.insert(user.id.clone(),user);}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn leave_during_join_is_not_reopened(){
+        let mut t=Tracker::default();
+        let sent=t.request(Request{name:"bubble".into(),properties:vec![]});
+        let Out::Query(q)=&sent[0] else{panic!("missing query")};
+        assert!(t.leave("bubble").is_empty());
+        let reply=t.answer(Answer{id:q.id,kind:Some(AnswerKind::Join(Joined{self_id:"me".into()}))});
+        assert!(reply.opened.is_none());
+        assert!(matches!(reply.outgoing.as_slice(),[Out::RemoveFilter(_),Out::Query(_)]));
+        assert!(t.active("bubble").is_none());
+    }
+    #[test] fn join_adds_filter_and_message_ids_are_unique(){
+        let mut t=Tracker::default();
+        let sent=t.request(Request{name:"bubble".into(),properties:vec![]});
+        let Out::Query(q)=&sent[0] else{panic!("missing query")};
+        let reply=t.answer(Answer{id:q.id,kind:Some(AnswerKind::Join(Joined{self_id:"me".into()}))});
+        assert!(matches!(reply.outgoing.as_slice(),[Out::AddFilter(_)]));
+        assert_eq!(t.active("bubble"),Some("me"));
+        let mut room=Conversation{self_id:"me".into(),..Default::default()};
+        let chat=Chat{text:"Bonjour".into(),id:Some("a".into()),..Default::default()};
+        room.insert("me".into(),chat.clone());room.insert("me".into(),chat);
+        assert_eq!(room.messages.len(),1);assert!(room.messages[0].mine);
+    }
+}
