@@ -271,6 +271,8 @@ pub struct MediaUi{
     sources:Vec<capture::SourceInfo>,
     textures:BTreeMap<String,(String,egui::TextureHandle,Option<String>)>,
     focused_screen:Option<String>,
+    publish_permissions:Option<(bool,bool,bool)>,
+    last_permission_enforce:Option<Instant>,
 }
 impl MediaUi{
     pub fn private(&mut self,event:space::PrivateIn,ctx:&egui::Context){
@@ -444,7 +446,8 @@ impl MediaUi{
                     if let Some(restore)=self.restore.take(){
                         if self.input<self.inputs.len(){self.command(Command::Input(self.input));}
                         if self.output<self.outputs.len(){self.command(Command::Output(self.output));}
-                        if restore.mic{self.command(Command::Mic(true));}if restore.camera{self.command(Command::Camera(Some(self.camera_index)));}
+                        let (mic,cam,_)=self.publish_permissions.unwrap_or((true,true,true));
+                        if restore.mic&&mic{self.command(Command::Mic(true));}if restore.camera&&cam{self.command(Command::Camera(Some(self.camera_index)));}
                         if restore.screen{self.status="Transport changé · relancer le partage d’écran".into();}
                     }
                 }
@@ -475,6 +478,21 @@ impl MediaUi{
             }
         }
     }
+    pub fn target_room(&self)->Option<&str>{self.active.as_deref().or(self.consent.as_deref())}
+    pub fn set_publish_permissions(&mut self,permission:Option<(bool,bool,bool)>){
+        let (mic,cam,screen)=permission.unwrap_or((true,true,true));
+        let changed=self.publish_permissions!=permission;
+        self.publish_permissions=permission;
+        if !changed&&self.last_permission_enforce.is_some_and(|t|t.elapsed()<Duration::from_millis(500)){return;}
+        if let Some(worker)=&self.worker{
+            self.last_permission_enforce=Some(Instant::now());
+            let mut failed=false;
+            if !mic&&(changed||self.state.mic){failed|=worker.send.try_send(Command::Mic(false)).is_err();}
+            if !cam&&(changed||self.state.camera){failed|=worker.send.try_send(Command::Camera(None)).is_err();}
+            if !screen&&(changed||self.state.screen){failed|=worker.send.try_send(Command::Screen(None)).is_err();}
+            if failed{self.consent=None;self.begin_close(false);}
+        }
+    }
     pub fn controls(&mut self,ui:&mut egui::Ui,session:&live::Session){
         ui.horizontal_wrapped(|ui|{
             if self.worker.is_none(){
@@ -500,17 +518,18 @@ impl MediaUi{
                 ui.spinner();if ui.button("Annuler l’appel").clicked(){self.stop_report(session);}
             }
             let ready=self.ready&&!self.closing;
+            let (mic_allowed,cam_allowed,screen_allowed)=self.publish_permissions.unwrap_or((true,true,true));
             let availability=if ready{"Basculer le microphone"}else{"Rejoins une conversation pour utiliser le microphone"};
-            if crate::icons::button(ui,if self.state.mic{crate::icons::Icon::Mic}else{crate::icons::Icon::MicOff},if self.state.mic{"Micro actif"}else{"Micro coupé"},self.state.mic,ready,availability){
+            if crate::icons::button(ui,if self.state.mic{crate::icons::Icon::Mic}else{crate::icons::Icon::MicOff},if self.state.mic{"Micro actif"}else{"Micro coupé"},self.state.mic,ready&&(mic_allowed||self.state.mic),if mic_allowed{availability}else{"Le présentateur doit donner la parole"}){
                 self.command(Command::Mic(!self.state.mic));
             }
-            if crate::icons::button(ui,if self.state.camera{crate::icons::Icon::Camera}else{crate::icons::Icon::CameraOff},if self.state.camera{"Caméra active"}else{"Caméra coupée"},self.state.camera,ready,if ready{"Basculer la caméra"}else{"Rejoins une conversation pour utiliser la caméra"}){
+            if crate::icons::button(ui,if self.state.camera{crate::icons::Icon::Camera}else{crate::icons::Icon::CameraOff},if self.state.camera{"Caméra active"}else{"Caméra coupée"},self.state.camera,ready&&(cam_allowed||self.state.camera),if ready&&cam_allowed{"Basculer la caméra"}else{"Rejoins une conversation pour utiliser la caméra"}){
                 self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
             }
             if self.state.screen{
                 if crate::desktop::button(ui,"Arrêter l’écran",true,"Arrêter le partage d’écran"){self.command(Command::Screen(None));}
             }else{
-                ui.add_enabled_ui(ready,|ui|{
+                ui.add_enabled_ui(ready&&screen_allowed,|ui|{
                     ui.menu_button("Partager",|ui|{
                         if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
                         if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
@@ -545,7 +564,7 @@ impl MediaUi{
         });
         if let Some(i)=input{self.input=i;self.command(Command::Input(i));}
         if let Some(i)=output{self.output=i;self.command(Command::Output(i));}
-        if ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #")).changed()&&self.state.camera{
+        if ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #")).changed()&&self.state.camera&&self.publish_permissions.is_none_or(|(_,cam,_)|cam){
             self.command(Command::Camera(Some(self.camera_index)));
         }
     }

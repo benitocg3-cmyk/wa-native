@@ -77,6 +77,7 @@ pub struct User {
     #[prost(string,repeated,tag="10")] pub tags:Vec<String>,
     #[prost(bool,tag="14")] pub megaphone:bool,
     #[prost(string,tag="16")] pub uuid:String,
+    #[prost(bool,tag="19")] pub attendees:bool,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct UserChange {
@@ -229,12 +230,13 @@ pub struct LiveKitInvitation {
 // Only server-requested or explicitly authorized areas are joined.
 const MAX_SPACES:usize=24;
 #[derive(Clone)]
-enum Pending { Join(String), Leave(String) }
+enum Pending { Join(String), Leave(String), Kind(String) }
+struct Wanted{properties:Vec<String>,filter:i32,kind:&'static str}
 
 #[derive(Default)]
 pub struct Tracker {
     next_id:i32,
-    wanted:BTreeMap<String,Vec<String>>,
+    wanted:BTreeMap<String,Wanted>,
     joined:BTreeMap<String,String>,
     pending:BTreeMap<i32,Pending>,
 }
@@ -253,10 +255,10 @@ impl Tracker {
         Out::Query(Query{id:self.next_id,kind:Some(kind)})
     }
     fn reconcile(&mut self,name:&str)->Vec<Out>{
-        if self.pending.values().any(|entry|match entry {Pending::Join(n)|Pending::Leave(n)=>n==name}) { return vec![]; }
+        if self.pending.values().any(|entry|match entry {Pending::Join(n)|Pending::Leave(n)=>n==name,Pending::Kind(_)=>false}) { return vec![]; }
         match (self.wanted.get(name), self.joined.contains_key(name)) {
-            (Some(properties),false)=>{
-                let join=Join{name:name.to_owned(),filter:0,properties:properties.clone()};
+            (Some(wanted),false)=>{
+                let join=Join{name:name.to_owned(),filter:wanted.filter,properties:wanted.properties.clone()};
                 vec![self.query(Pending::Join(name.to_owned()),QueryKind::Join(join))]
             }
             (None,true)=>{
@@ -267,26 +269,32 @@ impl Tracker {
             _=>vec![],
         }
     }
-    pub fn request(&mut self,r:Request)->Vec<Out>{
+    pub fn request(&mut self,r:Request)->Vec<Out>{self.request_with(r,0,"bubble")}
+    pub fn request_with(&mut self,r:Request,filter:i32,kind:&'static str)->Vec<Out>{
         if r.name.is_empty() || r.name.len()>1024 || (!self.wanted.contains_key(&r.name) && self.wanted.len()>=MAX_SPACES) || self.pending.len()>=MAX_SPACES*2 {return vec![];}
-        self.wanted.insert(r.name.clone(),r.properties.into_iter().filter(|s|s.len()<=128).take(64).collect());
+        if !matches!((filter,kind),(0,"bubble"|"area")|(1|2,"speaker_zone"|"megaphone")){return vec![];}
+        if self.wanted.get(&r.name).is_some_and(|w|w.filter!=filter){return vec![];}
+        self.wanted.insert(r.name.clone(),Wanted{properties:r.properties.into_iter().filter(|s|s.len()<=128).take(64).collect(),filter,kind});
         self.reconcile(&r.name)
     }
     pub fn leave(&mut self,name:&str)->Vec<Out>{
         self.wanted.remove(name);
+        self.pending.retain(|_,p|!matches!(p,Pending::Kind(n) if n==name));
         self.reconcile(name)
     }
     pub fn active(&self,name:&str)->Option<&str>{
         self.joined.get(name).filter(|_|self.wanted.contains_key(name)).map(String::as_str)
     }
+    pub fn broadcast_filter(&self,name:&str)->Option<i32>{self.active(name)?;self.wanted.get(name).map(|w|w.filter).filter(|f|*f!=0)}
     pub fn answer(&mut self,a:Answer)->Transition{
         let Some(pending)=self.pending.remove(&a.id) else{return Transition::default()};
         let mut t=Transition::default();
         match (pending,a.kind) {
             (Pending::Join(name),Some(AnswerKind::Join(joined)))=>{
                 self.joined.insert(name.clone(),joined.self_id.clone());
-                if self.wanted.contains_key(&name){
+                if let Some(kind)=self.wanted.get(&name).map(|w|w.kind){
                     t.outgoing.push(Out::AddFilter(Filter{name:Some(Name{name:name.clone()})}));
+                    t.outgoing.push(self.query(Pending::Kind(name.clone()),QueryKind::Meeting(crate::meeting::Query{room:name.clone(),query:Some(crate::meeting::StateQuery{action:Some(crate::meeting::Action::SetKind(crate::meeting::SetKind{kind:kind.into()}))})})));
                     t.opened=Some((name,joined.self_id));
                 }else{t.outgoing.extend(self.reconcile(&name));}
             }
@@ -295,6 +303,7 @@ impl Tracker {
                 t.closed=Some(name.clone());
                 t.outgoing.extend(self.reconcile(&name));
             }
+            (Pending::Kind(_),_)=>{},
             (Pending::Join(name)|Pending::Leave(name),_)=>{
                 self.wanted.remove(&name);
                 self.joined.remove(&name);
@@ -307,7 +316,7 @@ impl Tracker {
     pub fn destroy(&mut self,name:&str){
         self.wanted.remove(name);
         self.joined.remove(name);
-        self.pending.retain(|_,p|match p {Pending::Join(n)|Pending::Leave(n)=>n!=name});
+        self.pending.retain(|_,p|match p {Pending::Join(n)|Pending::Leave(n)|Pending::Kind(n)=>n!=name});
     }
 }
 
@@ -358,6 +367,7 @@ impl Conversation {
                         "tags"=>current.tags=user.tags.clone(),
                         "megaphoneState"|"megaphone_state"=>current.megaphone=user.megaphone,
                         "uuid"=>current.uuid=user.uuid.clone(),
+                        "attendeesState"|"attendees_state"=>current.attendees=user.attendees,
                         _=>{}
                     }
                 }
@@ -384,7 +394,7 @@ mod tests {
         let sent=t.request(Request{name:"bubble".into(),properties:vec![]});
         let Out::Query(q)=&sent[0] else{panic!("missing query")};
         let reply=t.answer(Answer{id:q.id,kind:Some(AnswerKind::Join(Joined{self_id:"me".into()}))});
-        assert!(matches!(reply.outgoing.as_slice(),[Out::AddFilter(_)]));
+        assert!(matches!(reply.outgoing.as_slice(),[Out::AddFilter(_),Out::Query(_)]));
         assert_eq!(t.active("bubble"),Some("me"));
         let mut room=Conversation{self_id:"me".into(),..Default::default()};
         let chat=Chat{text:"Bonjour".into(),id:Some("a".into()),..Default::default()};

@@ -33,12 +33,13 @@ pub fn invitation(value:&str)->Option<String>{
     u.set_query(None);u.set_fragment(None);Some(u.to_string())
 }
 #[derive(Clone,Copy,Debug)]
-pub struct Features{pub chat:bool,pub matrix:bool,pub people:bool,pub say:bool,pub upload:bool}
+pub struct Features{pub chat:bool,pub matrix:bool,pub people:bool,pub say:bool,pub upload:bool,pub recording:bool}
 impl Default for Features{fn default()->Self{Self::from_server(None,None,None,None)}}
 impl Features{
+    pub fn with_recording(mut self,allowed:bool)->Self{self.recording=allowed;self}
     pub fn with_upload(mut self,upload:Option<bool>)->Self{self.upload=upload.unwrap_or(true);self}
     pub fn from_server(chat:Option<bool>,matrix:Option<bool>,people:Option<bool>,say:Option<bool>)->Self{
-        Self{chat:chat.unwrap_or(true),matrix:matrix.unwrap_or(true),people:people.unwrap_or(true),say:say.unwrap_or(true),upload:true}
+        Self{chat:chat.unwrap_or(true),matrix:matrix.unwrap_or(true),people:people.unwrap_or(true),say:say.unwrap_or(true),upload:true,recording:false}
     }
 }
 #[derive(Default)]

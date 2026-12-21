@@ -31,6 +31,7 @@ mod icons;
 mod meeting;
 mod activities;
 mod annotation;
+mod broadcast;
 mod preferences;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -457,7 +458,7 @@ impl NativeApp {
                     Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
                     Ok(live::Update::MatrixAreaGranted(id))=>{if self.features.chat&&self.features.matrix{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=false;self.shell.people=false;}}}},
                     Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
-                    Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.media.leave(&name);},
+                    Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.zones.broadcast.closed(&name);self.media.leave(&name);},
                     Ok(live::Update::MeetingPatch(patch))=>self.meetings.patch(patch),
                     Ok(live::Update::MeetingResult(room,request,ok))=>self.meetings.result(&room,request,ok),
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
@@ -780,12 +781,17 @@ impl NativeApp {
             });
             if let Some(session)=&self.session{
                 self.meetings.tick(ctx);
+                self.zones.broadcast.ui(ui);
                 self.media.controls(ui,session);
                 self.media.control_notice(ui);
                 ui.horizontal_wrapped(|ui|{
                     let active=self.media.active_room();
                     let allowed=self.loaded.as_ref().zip(active).is_some_and(|((room,_),space)|zones::hand_allowed(&self.scene,room,space,self.player_px))&&self.social.zone_status!=Some(2);
-                    self.meetings.ui(ui,active,allowed,session);
+                    let hand=active.is_none_or(|room|self.zones.broadcast.hand_allowed(room));
+                    let host=active.is_some_and(|room|self.zones.broadcast.host(room));
+                    let admin=self.scene.tags.iter().any(|tag|tag=="admin");
+                    let can_record=self.account_connected&&self.features.recording&&active.is_some_and(|room|self.scene.settings.can_record(&self.scene.tags,self.zones.broadcast.is_broadcast(room)));
+                    self.meetings.ui(ui,active,allowed&&hand,host,admin,can_record,session);
                     if self.media.sharing_screen(){if let Some(room)=active{self.meetings.screen_controls(ui,room,session);}}
                     if self.features.chat{self.meetings.toggle_activities(ui);}
                 });
@@ -1220,6 +1226,10 @@ impl eframe::App for NativeApp {
         if self.joined{
             if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
                 let pos=self.location(self.direction);
+                self.zones.broadcast.update(&self.scene,room,(pos.x as f32,pos.y as f32),&self.meetings,&self.social.rooms,session);
+                let permission=self.media.target_room().and_then(|room|self.zones.broadcast.permissions(room,&self.meetings));
+                self.media.set_publish_permissions(permission);
+                self.social.blocked_chat=self.zones.broadcast.blocked_chat();
                 let (exit,left)=self.zones.update(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32,self.social.status,self.features.chat&&self.features.matrix&&self.matrix_announced.is_some(),session);
                 self.social.zone_status=self.zones.imposed;
                 for id in left{self.matrix.hide_area(&id);}

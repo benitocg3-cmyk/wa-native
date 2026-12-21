@@ -11,10 +11,16 @@ pub struct Patch{#[prost(string,tag="1")]pub room:String,#[prost(string,tag="2")
 #[derive(Clone,PartialEq,Message)]
 pub struct Query{#[prost(string,tag="1")]pub room:String,#[prost(message,optional,tag="2")]pub query:Option<StateQuery>}
 #[derive(Clone,PartialEq,Message)]
-pub struct StateQuery{#[prost(oneof="Action",tags="1,7,8,9,10,11,12,13,14,16,17,18,19")]pub action:Option<Action>}
+pub struct StateQuery{#[prost(oneof="Action",tags="1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19")]pub action:Option<Action>}
 #[derive(Clone,PartialEq,prost::Oneof)]
 pub enum Action{
     #[prost(message,tag="1")]RaiseHand(RaiseHand),
+    #[prost(message,tag="2")]LowerHand(FloorTarget),
+    #[prost(message,tag="3")]GiveFloor(FloorTarget),
+    #[prost(message,tag="4")]RevokeFloor(FloorTarget),
+    #[prost(message,tag="5")]StartRecording(crate::protocol::Empty),
+    #[prost(message,tag="6")]StopRecording(crate::protocol::Empty),
+    #[prost(message,tag="15")]SetKind(SetKind),
     #[prost(message,tag="7")]CreatePoll(crate::activities::CreatePoll),
     #[prost(message,tag="8")]VotePoll(crate::activities::VotePoll),
     #[prost(message,tag="9")]ClosePoll(crate::activities::ClosePoll),
@@ -30,12 +36,21 @@ pub enum Action{
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct RaiseHand{#[prost(bool,tag="1")]pub raised:bool}
+#[derive(Clone,PartialEq,Message)]
+pub struct FloorTarget{#[prost(string,tag="1")]pub target_space_user_id:String}
+#[derive(Clone,PartialEq,Message)]
+pub struct SetKind{#[prost(string,tag="1")]pub kind:String}
+pub fn valid_action(action:&Action)->bool{match action{
+    Action::LowerHand(t)|Action::GiveFloor(t)|Action::RevokeFloor(t)=>!t.target_space_user_id.is_empty()&&t.target_space_user_id.len()<=512,
+    Action::SetKind(k)=>matches!(k.kind.as_str(),"bubble"|"area"|"speaker_zone"|"megaphone"),
+    _=>true,
+}}
 
 const MAX_PATCH:usize=1024*1024;
 const MAX_STATE:usize=96*1024;
 const MAX_ACTIVITIES:usize=192*1024;
 use crate::{activities::{self,Completed},annotation};
-struct Pending{request:u64,kind:Completed,at:Instant}
+struct Pending{request:u64,kind:Completed,at:Instant,timeout:Duration}
 #[derive(Default)]
 struct State{own:String,data:Option<Value>,activities:Option<Value>,annotations:Option<Value>,drafts:annotation::Drafts,pending:Option<Pending>,notice:String}
 #[derive(Default)]
@@ -53,8 +68,8 @@ impl Meetings{
         if let Some(state)=self.rooms.get_mut(&event.room){
             let ops=if event.patch.len()<=MAX_PATCH{serde_json::from_str::<Vec<Value>>(&event.patch).ok().filter(|o|o.len()<=512)}else{None};
             if let Some(ops)=ops{
-                if touches(&ops,&["kind","raisedHands","recording"]){
-                    state.data=apply_ops(state.data.as_ref(),&ops,&["kind","raisedHands","recording"],root)
+                if touches(&ops,&["kind","raisedHands","floorHolders","recording"]){
+                    state.data=apply_ops(state.data.as_ref(),&ops,&["kind","raisedHands","floorHolders","recording"],root)
                         .filter(|data|valid_state(data)&&within(data,MAX_STATE));
                 }
                 // The activity budget is independent: an enormous poll must
@@ -84,18 +99,19 @@ impl Meetings{
     }
     pub fn tick(&mut self,ctx:&egui::Context){
         for state in self.rooms.values_mut(){
-            if state.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(12)){state.pending=None;state.notice="Aucune confirmation du serveur.".into();}
+            if state.pending.as_ref().is_some_and(|p|p.at.elapsed()>p.timeout){state.pending=None;state.notice="Aucune confirmation du serveur.".into();}
             if state.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
             state.drafts.tick(ctx);
         }
     }
     fn send(&mut self,room:&str,action:Action,kind:Completed,session:&crate::live::Session){
         let Some(state)=self.rooms.get_mut(room)else{return;};
-        if state.pending.is_some()||!activities::valid_action(&action)||!annotation::valid_action(&action){return;}
+        if state.pending.is_some()||!activities::valid_action(&action)||!annotation::valid_action(&action)||!valid_action(&action){return;}
         self.next_request=self.next_request.wrapping_add(1).max(1);
         let request=self.next_request;
+        let timeout=Duration::from_secs(if matches!(&action,Action::StartRecording(_)|Action::StopRecording(_)){60}else{12});
         match session.command(crate::live::Command::MeetingAction{room:room.to_owned(),request,action}){
-            Ok(())=>{state.pending=Some(Pending{request,kind,at:Instant::now()});state.notice.clear();}
+            Ok(())=>{state.pending=Some(Pending{request,kind,at:Instant::now(),timeout});state.notice.clear();}
             Err(e)=>state.notice=e,
         }
     }
@@ -107,6 +123,7 @@ impl Meetings{
         }
     }
     pub fn user_left(&mut self,room:&str,user:&str){if let Some(state)=self.rooms.get_mut(room){state.drafts.remove(user);}}
+    pub fn floor(&self,room:&str)->bool{self.rooms.get(room).is_some_and(State::floor)}
     pub fn own(&self,room:&str)->Option<&str>{self.rooms.get(room).map(|s|s.own.as_str())}
     pub fn paint_annotations(&self,ui:&egui::Ui,rect:egui::Rect,room:&str,target:&str){
         if let Some(state)=self.rooms.get(room){annotation::paint(ui,rect,target,state.annotations.as_ref(),&state.drafts);}
@@ -166,16 +183,29 @@ impl Meetings{
         self.activity_ui.visible=open;
         if let (Some(room),Some((a,kind)))=(target,action){self.send(&room,a,kind,session);}
     }
-    pub fn ui(&mut self,ui:&mut egui::Ui,room:Option<&str>,allow:bool,session:&crate::live::Session){
+    pub fn ui(&mut self,ui:&mut egui::Ui,room:Option<&str>,allow:bool,host:bool,admin:bool,can_record:bool,session:&crate::live::Session){
         let Some(room)=room else{return;};let Some(state)=self.rooms.get(room)else{return;};
         let Some(data)=state.data.as_ref()else{return;};
-        // The special floor-promotion transport of megaphone audiences is not yet implemented.
-        if data.get("kind").and_then(Value::as_str).is_some_and(|k|!matches!(k,"bubble"|"area")){return;}
+        let broadcast=matches!(data.get("kind").and_then(Value::as_str),Some("speaker_zone"|"megaphone"));
+        let floor=state.floor();
+        let moderate=admin||!broadcast||host&&!floor;
         let raised=state.raised();
         let recording=data.pointer("/recording/recording").and_then(Value::as_bool)==Some(true);
         let hands=data.get("raisedHands").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
         let mut action=None;
-        if recording{ui.colored_label(egui::Color32::LIGHT_RED,"Enregistrement en cours");}
+        let recording_status=data.pointer("/recording/status").and_then(Value::as_str).unwrap_or(if recording{"recording"}else{"idle"});
+        if recording||recording_status=="starting"{ui.colored_label(egui::Color32::LIGHT_RED,match recording_status{"starting"=>"Démarrage de l’enregistrement","stopping"=>"Arrêt de l’enregistrement",_=>"Enregistrement en cours"});}
+        let recorder=data.pointer("/recording/recorder").and_then(Value::as_str);
+        if recording_status=="recording"&&recorder==Some(state.own.as_str()){
+            if ui.add_enabled(state.pending.is_none(),egui::Button::new("Arrêter l’enregistrement")).clicked(){action=Some(Action::StopRecording(crate::protocol::Empty{}));}
+        }else if recording_status=="idle"&&can_record{
+            ui.add_enabled_ui(state.pending.is_none(),|ui|{
+                ui.menu_button("Enregistrer la réunion",|ui|{
+                    ui.label("L’enregistrement sera réalisé par le serveur de réunion.");
+                    if ui.button("Démarrer l’enregistrement").clicked(){action=Some(Action::StartRecording(crate::protocol::Empty{}));ui.close_menu();}
+                });
+            });
+        }
         if (allow||raised)&&ui.add_enabled(state.pending.is_none(),egui::Button::new(if raised{"Baisser la main"}else{"Lever la main"}).selected(raised)).clicked(){
             action=Some(Action::RaiseHand(RaiseHand{raised:!raised}));
         }
@@ -185,10 +215,32 @@ impl Meetings{
                     for entry in entries.iter().take(128){
                         let name=entry.get("name").and_then(Value::as_str).unwrap_or("Participant");
                         let own=entry.get("spaceUserId").and_then(Value::as_str)==Some(state.own.as_str());
-                        ui.label(if own{"Toi".into()}else{name.chars().take(80).collect::<String>()});
+                        ui.horizontal(|ui|{
+                            ui.label(if own{"Toi".into()}else{name.chars().take(80).collect::<String>()});
+                            if moderate&&!own&&state.pending.is_none(){
+                                if let Some(id)=entry.get("spaceUserId").and_then(Value::as_str){
+                                    if ui.small_button(if broadcast{"Donner la parole"}else{"Baisser"}).clicked(){action=Some(if broadcast{Action::GiveFloor(FloorTarget{target_space_user_id:id.into()})}else{Action::LowerHand(FloorTarget{target_space_user_id:id.into()})});}
+                                    if broadcast&&ui.small_button("Baisser").clicked(){action=Some(Action::LowerHand(FloorTarget{target_space_user_id:id.into()}));}
+                                }
+                            }
+                        });
                     }
                 }
             });
+        }
+        if floor&&ui.add_enabled(state.pending.is_none(),egui::Button::new("Rendre la parole")).clicked(){action=Some(Action::RevokeFloor(FloorTarget{target_space_user_id:state.own.clone()}));}
+        if broadcast&&moderate{
+            if let Some(list)=data.get("floorHolders").and_then(Value::as_array).filter(|l|!l.is_empty()){
+                ui.menu_button("Intervenants invités",|ui|{
+                    for e in list.iter().take(128){
+                        let Some(id)=e.get("spaceUserId").and_then(Value::as_str)else{continue;};
+                        ui.horizontal(|ui|{
+                            ui.label(e.get("name").and_then(Value::as_str).unwrap_or("Participant").chars().take(80).collect::<String>());
+                            if ui.add_enabled(state.pending.is_none(),egui::Button::new("Reprendre la parole")).clicked(){action=Some(Action::RevokeFloor(FloorTarget{target_space_user_id:id.into()}));}
+                        });
+                    }
+                });
+            }
         }
         if state.pending.is_some(){ui.spinner();}
         if !state.notice.is_empty(){ui.small(&state.notice);}
@@ -197,10 +249,11 @@ impl Meetings{
 }
 fn room_label(name:&str)->String{name.rsplit('/').next().unwrap_or(name).chars().take(48).collect()}
 impl State{
+    fn floor(&self)->bool{self.data.as_ref().and_then(|v|v.get("floorHolders")).and_then(Value::as_array).is_some_and(|v|v.iter().any(|e|e.get("spaceUserId").and_then(Value::as_str)==Some(self.own.as_str())))}
     fn raised(&self)->bool{self.data.as_ref().and_then(|v|v.get("raisedHands")).and_then(Value::as_array).is_some_and(|v|v.iter().any(|e|e.get("spaceUserId").and_then(Value::as_str)==Some(self.own.as_str())))}
 }
 fn root(value:&Value)->Option<Value>{
-    Some(json!({"kind":value.get("kind").cloned().unwrap_or(Value::Null),"raisedHands":value.get("raisedHands")?.clone(),"recording":value.get("recording")?.clone()}))
+    Some(json!({"kind":value.get("kind").cloned().unwrap_or(Value::Null),"raisedHands":value.get("raisedHands")?.clone(),"floorHolders":value.get("floorHolders").cloned().unwrap_or_else(||json!([])),"recording":value.get("recording")?.clone()}))
 }
 fn annotation_root(value:&Value)->Option<Value>{Some(json!({"annotations":value.get("annotations")?.clone()}))}
 fn activities_root(value:&Value)->Option<Value>{Some(json!({"polls":value.get("polls")?.clone(),"questions":value.get("questions")?.clone()}))}
@@ -209,6 +262,7 @@ fn valid_state(next:&Value)->bool{
     let Some(hands)=next.get("raisedHands").and_then(Value::as_array)else{return false;};
     hands.len()<=256&&!hands.iter().any(|x|x.get("spaceUserId").and_then(Value::as_str).is_none_or(|id|id.is_empty()||id.len()>512)||x.get("name").and_then(Value::as_str).is_none_or(|n|n.len()>1024))
         &&next.pointer("/recording/recording").is_some_and(Value::is_boolean)
+        &&next.get("floorHolders").and_then(Value::as_array).is_some_and(|v|v.len()<=256&&v.iter().all(|e|e.get("spaceUserId").and_then(Value::as_str).is_some_and(|id|!id.is_empty()&&id.len()<=512)&&e.get("name").and_then(Value::as_str).is_some_and(|n|n.len()<=1024)))
 }
 fn touches(ops:&[Value],keys:&[&str])->bool{
     ops.iter().any(|op|op.get("path").and_then(Value::as_str).is_none_or(|path|path.is_empty()||path.strip_prefix('/').and_then(|p|p.split('/').next()).is_none_or(|k|keys.contains(&k))))
@@ -253,7 +307,7 @@ fn apply_ops(previous:Option<&Value>,ops:&[Value],keys:&[&str],root:fn(&Value)->
 #[cfg(test)]
 fn apply(previous:Option<&Value>,patch:&str)->Option<Value>{
     let ops:Vec<Value>=serde_json::from_str(patch).ok()?;
-    apply_ops(previous,&ops,&["kind","raisedHands","recording"],root).filter(|data|valid_state(data)&&within(data,MAX_STATE))
+    apply_ops(previous,&ops,&["kind","raisedHands","floorHolders","recording"],root).filter(|data|valid_state(data)&&within(data,MAX_STATE))
 }
 #[cfg(test)]
 mod tests{

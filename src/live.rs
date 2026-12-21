@@ -50,7 +50,7 @@ pub enum Command {
     ScriptVariable{request:u64,variable:crate::protocol::Variable,player:Option<crate::protocol::PlayerVariable>},
     ScriptEvent{request:u64,event:crate::protocol::SendScriptEvent},
     Say(String), Emote(String), Availability(i32), ChatId(String), Outline(Option<u32>),
-    EnterArea(space::Request), ExitArea(String), MatrixAreaEnter(String), MatrixAreaLeave(String),
+    EnterArea(space::Request),EnterBroadcast{request:space::Request,filter:i32,global:bool},BroadcastState{room:String,speaker:bool,attendees:bool}, ExitArea(String), MatrixAreaEnter(String), MatrixAreaLeave(String),
     MediaState{room:String,mic:bool,camera:bool,screen:bool},
     MediaSignal{room:String,receiver:String,signal:space::WebRtcSignal,screen:bool},
     MediaRestart{room:String,user:Option<String>,connection:Option<String>},
@@ -237,7 +237,7 @@ async fn run(
     let mut local_textures=Vec::new();
     let mut ice_requested=false;
     let mut next_meeting_query=900_000_000i32;
-    let mut meeting_queries=BTreeMap::<i32,(String,u64,std::time::Instant)>::new();
+    let mut meeting_queries=BTreeMap::<i32,(String,u64,std::time::Instant,Duration)>::new();
     let mut next_matrix_query=1_000_000_001i32;
     let mut next_script_query=1_500_000_000i32;
     let mut next_file_query=2_000_000_000i32;
@@ -291,11 +291,12 @@ async fn run(
                 let mut script_ack=None;
                 match command {
                     Command::MeetingAction{room,request,action}=>{
-                        meeting_queries.retain(|_,(_,_,at)|at.elapsed()<Duration::from_secs(12));
-                        if spaces.active(&room).is_some()&&meeting_queries.len()<24&&!meeting_queries.values().any(|(r,_,_)|r==&room)&&crate::activities::valid_action(&action)&&crate::annotation::valid_action(&action){
+                        meeting_queries.retain(|_,(_,_,at,timeout)|at.elapsed()<*timeout);
+                        if spaces.active(&room).is_some()&&meeting_queries.len()<24&&!meeting_queries.values().any(|(r,_,_,_)|r==&room)&&crate::activities::valid_action(&action)&&crate::annotation::valid_action(&action)&&crate::meeting::valid_action(&action){
                             use crate::meeting::{Query,StateQuery};
                             let id=next_meeting_query;next_meeting_query=if id>=999_999_999{900_000_000}else{id+1};
-                            meeting_queries.insert(id,(room.clone(),request,std::time::Instant::now()));
+                            let timeout=Duration::from_secs(if matches!(&action,crate::meeting::Action::StartRecording(_)|crate::meeting::Action::StopRecording(_)){60}else{12});
+                            meeting_queries.insert(id,(room.clone(),request,std::time::Instant::now(),timeout));
                             outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::Meeting(Query{room,query:Some(StateQuery{action:Some(action)})}))}));
                         }else{notify(tx,ctx,Update::MeetingResult(room,request,false))?;}
                     }
@@ -401,8 +402,15 @@ async fn run(
                         }else{script_ack=Some((request,false));}
                     }
                     Command::Edit(edit) if can_edit&&edit.encoded_len()<=(if edit.uploads_file(){crate::mapedit::UPLOAD_LIMIT+4096}else{128*1024})=>outgoing.push(Out::MapEdit(edit)),
-                    Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
-                    Command::ExitArea(name)=>{meeting_queries.retain(|_,(r,_,_)|r!=&name);outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
+                    Command::EnterArea(request)=>outgoing.extend(spaces.request_with(request,0,"area")),
+                    Command::EnterBroadcast{request,filter,global}=>outgoing.extend(spaces.request_with(request,filter,if global{"megaphone"}else{"speaker_zone"})),
+                    Command::BroadcastState{room,speaker,attendees}=>{
+                        if let Some(filter)=spaces.broadcast_filter(&room){if let Some(id)=spaces.active(&room){
+                            let mut paths=vec!["megaphoneState".into()];if filter==2{paths.push("attendeesState".into());}
+                            outgoing.push(Out::MediaState(space::UserChange{name:room,user:Some(space::User{id:id.to_owned(),megaphone:speaker,attendees,..Default::default()}),mask:Some(space::FieldMask{paths})}));
+                        }}
+                    }
+                    Command::ExitArea(name)=>{meeting_queries.retain(|_,(r,_,_,_)|r!=&name);outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
                 }
                 for out in outgoing {sink.send(next_out(out)).await.map_err(|_|"Envoi interrompu.")?;}
@@ -449,7 +457,7 @@ async fn run(
                                 for out in spaces.request(request){sink.send(next_out(out)).await.map_err(|_|"Join espace interrompu.")?;}
                             }
                             Some(In::LeaveSpace(space)) if joined=>{
-                                meeting_queries.retain(|_,(r,_,_)|r!=&space.name);
+                                meeting_queries.retain(|_,(r,_,_,_)|r!=&space.name);
                                 for out in spaces.leave(&space.name){sink.send(next_out(out)).await.map_err(|_|"Sortie espace interrompue.")?;}
                                 notify(tx,ctx,Update::SpaceClosed(space.name))?;
                             }
@@ -462,7 +470,7 @@ async fn run(
                                     };
                                     notify(tx,ctx,Update::FileToken(request,token))?;continue;
                                 }
-                                if let Some((room,request,_))=meeting_queries.remove(&answer.id){if spaces.active(&room).is_some(){notify(tx,ctx,Update::MeetingResult(room,request,matches!(answer.kind,Some(space::AnswerKind::Meeting(_)))))?;}continue;}
+                                if let Some((room,request,_,_))=meeting_queries.remove(&answer.id){if spaces.active(&room).is_some(){notify(tx,ctx,Update::MeetingResult(room,request,matches!(answer.kind,Some(space::AnswerKind::Meeting(_)))))?;}continue;}
                                 if answer.id==1_000_000_000{
                                     if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
                                     continue;
@@ -515,7 +523,7 @@ async fn run(
                                         Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
                                         Event::SpaceUser(user)|Event::SpaceUpdate(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUser(user))?,
                                         Event::SpaceUserLeft(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUserLeft(user))?,
-                                        Event::SpaceDestroyed(space)=>{meeting_queries.retain(|_,(r,_,_)|r!=&space.name);spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
+                                        Event::SpaceDestroyed(space)=>{meeting_queries.retain(|_,(r,_,_,_)|r!=&space.name);spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
                                         Event::Public(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpaceEvent(event))?,
                                         Event::Private(event) if spaces.active(&event.name).is_some()=>{
                                             if !ice_requested && event.event.as_ref().and_then(|e|e.kind.as_ref()).is_some_and(|kind|matches!(kind,space::PrivateKind::WebRtcStart(_))){
@@ -671,6 +679,7 @@ mod tests {
             assert!(matches!(query.kind,Some(space::QueryKind::Join(space::Join{ref name,filter:0,..})) if name=="bubble"));
             send(&mut socket,4,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Join(space::Joined{self_id:"me".into()}))})).await;
             assert!(matches!(recv(&mut socket).await,Out::AddFilter(_)));
+            assert!(matches!(recv(&mut socket).await,Out::Query(space::Query{kind:Some(space::QueryKind::Meeting(_)),..})));
             send(&mut socket,5,In::Batch(Batch{events:vec![Sub{event:Some(Event::SpaceUsers(space::Users{name:"bubble".into(),users:vec![space::User{id:"peer".into(),name:"Alice".into(),..Default::default()}]}))}]})).await;
             let Out::Public(public)=recv(&mut socket).await else{panic!("missing chat")};
             assert_eq!(public.name,"bubble");

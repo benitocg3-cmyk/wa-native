@@ -6,6 +6,7 @@ use std::{collections::BTreeMap,time::{Duration,Instant}};
 #[derive(Default)]
 pub struct Social {
     pub rooms:BTreeMap<String,space::Conversation>,
+    pub blocked_chat:std::collections::BTreeSet<String>,
     selected:Option<String>,
     draft:String,
     quote:Option<space::Quote>,
@@ -50,6 +51,7 @@ impl Social {
         if let Some(room)=self.rooms.get_mut(&left.name){room.users.remove(&left.id);room.typing.remove(&left.id);}
     }
     pub fn event(&mut self,event:space::PublicIn){
+        if self.blocked_chat.contains(&event.name){return;}
         let Some(room)=self.rooms.get_mut(&event.name) else{return};
         match event.event.and_then(|e|e.kind){
             Some(space::PublicKind::Chat(chat))=>{
@@ -136,19 +138,23 @@ impl Social {
         });}
     }
     pub fn script_chat(&mut self,session:&live::Session,message:String){
-        if let Some(room)=self.selected.clone(){if !message.trim().is_empty()&&message.len()<=16_000{let _=self.send(session,live::Command::Chat{room,text:message,quote:None});}}
+        if let Some(room)=self.selected.clone().filter(|r|!self.blocked_chat.contains(r)){if !message.trim().is_empty()&&message.len()<=16_000{let _=self.send(session,live::Command::Chat{room,text:message,quote:None});}}
     }
     pub fn panel(&mut self,ctx:&egui::Context,session:&live::Session){
         if !self.visible{return;}
+        if self.selected.as_ref().is_none_or(|r|self.blocked_chat.contains(r)){
+            self.stop_typing(session);self.draft.clear();self.quote=None;
+            self.selected=self.rooms.keys().find(|r|!self.blocked_chat.contains(*r)).cloned();
+        }
         egui::SidePanel::right("proximity_chat").default_width(300.).min_width(230.).resizable(true).show(ctx,|ui|{
             ui.horizontal(|ui|{ui.heading("À proximité");if ui.button("Fermer").clicked(){self.visible=false;}});
-            if self.rooms.is_empty(){
+            if self.rooms.keys().all(|r|self.blocked_chat.contains(r)){
                 ui.label("Approche-toi d'un participant pour ouvrir une conversation de proximité.");
                 return;
             }
             let previous=self.selected.clone();
             egui::ComboBox::from_id_salt("space_selection").selected_text(self.selected.as_ref().map(|n| room_label(n)).unwrap_or_else(||"Conversation".into())).width(ui.available_width()).show_ui(ui,|ui|{
-                for name in self.rooms.keys(){
+                for name in self.rooms.keys().filter(|r|!self.blocked_chat.contains(*r)){
                     let count=self.unread.get(name).copied().unwrap_or(0);
                     let label=if count>0{format!("{} · {count}",room_label(name))}else{room_label(name)};
                     ui.selectable_value(&mut self.selected,Some(name.clone()),label);

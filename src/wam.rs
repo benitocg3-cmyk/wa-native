@@ -12,6 +12,7 @@ pub struct Document {
     #[serde(default)] entities: BTreeMap<String, Entity>,
     #[serde(default)] areas: Vec<Area>,
     #[serde(default)] entity_collections: Vec<CollectionSource>,
+    #[serde(default)] settings:Option<crate::broadcast::Settings>,
 }
 #[derive(Deserialize)]
 struct Entity {
@@ -88,6 +89,7 @@ pub struct Scene {
     pub(crate) object_property_bytes:usize,
     pub editable:bool,
     pub(crate) tags:Vec<String>,
+    pub(crate) settings:crate::broadcast::Settings,
     pub(crate) access_editor:bool,
     pub(crate) area_state:BTreeMap<(String,String,String),bool>,
     pub(crate) area_exit_allowed:std::collections::BTreeSet<String>,
@@ -109,7 +111,7 @@ impl Document {
     pub fn tiled_url(&self, base: &Url) -> Result<Url, String> { resource(base, &self.map_url) }
     pub fn has_entities(&self)->bool{!self.entities.is_empty()}
     pub fn instantiate(self, client: &Client, base: &Url, room:&Url, additional_collections: &[String], custom_collections:&[String], world: &mut World) -> Scene {
-        let mut scene = Scene { areas: self.areas.into_iter().take(10000).collect(), base_obstacles:world.obstacles.clone(),editable:true,..Scene::default() };
+        let mut scene = Scene { areas: self.areas.into_iter().take(10000).collect(), base_obstacles:world.obstacles.clone(),editable:true,settings:self.settings.unwrap_or_default(),..Scene::default() };
         let mut prefabs = BTreeMap::new();
         let mut collision_budget=0usize;
         let mut ids=BTreeMap::new();

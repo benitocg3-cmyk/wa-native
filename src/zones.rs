@@ -5,6 +5,7 @@ use unicode_normalization::{UnicodeNormalization,char::is_combining_mark};
 
 #[derive(Default)]
 pub struct Zones{
+    pub broadcast:crate::broadcast::Broadcasts,
     pub matrix:BTreeMap<String,bool>,
     meetings:BTreeSet<String>,
     exits:BTreeSet<String>,
@@ -107,7 +108,7 @@ impl Zones{
         for name in now.meetings.difference(&self.meetings).cloned().take(8).collect::<Vec<_>>(){
             if session.command(live::Command::EnterArea(space::Request{name:name.clone(),properties:vec!["cameraState".into(),"microphoneState".into(),"screenSharingState".into()]})).is_ok(){self.meetings.insert(name);}
         }
-        self.imposed=if !self.meetings.is_empty(){Some(11)}else if now.silent{Some(2)}else{None};
+        self.imposed=self.broadcast.imposed().or_else(||if !self.meetings.is_empty(){Some(11)}else if now.silent{Some(2)}else{None});
         let wanted=self.imposed.unwrap_or(status.max(1));
         if self.sent_status!=Some(wanted)&&session.command(live::Command::Availability(wanted)).is_ok(){self.sent_status=Some(wanted);}
         let mut left=Vec::new();
