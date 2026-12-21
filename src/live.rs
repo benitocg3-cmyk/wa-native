@@ -15,7 +15,7 @@ pub enum Update {
     Move(PeerPosition),
     Leave(i32),
     End(String),
-    SpaceOpened(String,String), SpaceClosed(String),
+    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
     SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
@@ -26,7 +26,7 @@ pub enum Command {
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
     Say(String), Emote(String), Availability(i32), ChatId(String),
-    EnterArea(space::Request), ExitArea(String),
+    EnterArea(space::Request), ExitArea(String), MatrixAreaEnter(String), MatrixAreaLeave(String),
     MediaState{room:String,mic:bool,camera:bool,screen:bool},
     MediaSignal{room:String,receiver:String,signal:space::WebRtcSignal,screen:bool},
     MediaRestart{room:String,user:Option<String>,connection:Option<String>},
@@ -192,6 +192,8 @@ async fn run(
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
     let mut ice_requested=false;
+    let mut next_matrix_query=1_000_000_001i32;
+    let mut matrix_queries=BTreeMap::<i32,String>::new();
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut next_out = move |body: Out| {
         let frame = encode(nonce, body);
@@ -238,7 +240,7 @@ async fn run(
                     }
                     Command::Say(text)=>outgoing.push(Out::Details(Details{say:Some(Say{text:text.chars().take(240).collect(),kind:0}),..Default::default()})),
                     Command::Emote(emote) if emote.len()<=64=>outgoing.push(Out::Emote(EmotePrompt{emote})),
-                    Command::Availability(availability) if matches!(availability,1|2|3|6|8|9|10)=>outgoing.push(Out::Details(Details{availability,..Default::default()})),
+                    Command::Availability(availability) if matches!(availability,1|2|3|4|6|7|8|9|10|11|12|14)=>outgoing.push(Out::Details(Details{availability,..Default::default()})),
                     Command::ChatId(id) if id.starts_with('@') && id.len()<=512=>outgoing.push(Out::Details(Details{chat_id:Some(StringValue{value:id}),..Default::default()})),
                     Command::MediaState{room,mic,camera,screen}=>{
                         if let Some(id)=spaces.active(&room){
@@ -260,6 +262,16 @@ async fn run(
                         if spaces.active(&room).is_some(){
                             outgoing.push(Out::Back(space::BackOut{name:room,event:Some(space::BackEvent{restart:None,microphone:Some(space::MicPublished{sid,language:"fr".into(),noise_suppression:"none".into()})})}));
                         }
+                    }
+                    Command::MatrixAreaEnter(room) if room.starts_with('!')&&room.len()<=1024&&matrix_queries.len()<32=>{
+                        if !matrix_queries.values().any(|r|r==&room){
+                            let id=next_matrix_query;next_matrix_query=next_matrix_query.checked_add(1).unwrap_or(1_000_000_001);
+                            matrix_queries.insert(id,room.clone());outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::MatrixEnter(space::Name{name:room}))}));
+                        }
+                    }
+                    Command::MatrixAreaLeave(room)=>{
+                        matrix_queries.retain(|_,r|r!=&room);
+                        outgoing.push(Out::MatrixLeave(space::Name{name:room}));
                     }
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
                     Command::ExitArea(name)=>{outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
@@ -297,6 +309,11 @@ async fn run(
                             Some(In::Answer(answer)) if joined=>{
                                 if answer.id==1_000_000_000{
                                     if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
+                                    continue;
+                                }
+                                if let Some(room)=matrix_queries.remove(&answer.id){
+                                    if matches!(answer.kind,Some(space::AnswerKind::MatrixEntered(_))){notify(tx,ctx,Update::MatrixAreaGranted(room))?;}
+                                    else{notify(tx,ctx,Update::Notice("Accès au salon Matrix de la zone refusé.".into()))?;}
                                     continue;
                                 }
                                 let transition=spaces.answer(answer);

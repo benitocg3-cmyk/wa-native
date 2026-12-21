@@ -14,7 +14,7 @@ enum Update{
     LoggedIn(String),Rooms(Vec<RoomInfo>),Message(String,Line),
     History(String,Vec<Line>,Option<String>),Select(String),Error(String),
 }
-enum Command{Send(String,String),History(String,Option<String>),Join(String),Leave(String),Direct(String)}
+enum Command{Send(String,String),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool)}
 struct Worker{
     send:tokio::sync::mpsc::Sender<Command>,
     recv:tokio::sync::mpsc::Receiver<Update>,
@@ -136,6 +136,14 @@ async fn handle(client:&Client,command:Command,tx:&tokio::sync::mpsc::Sender<Upd
             notify(tx,ctx,Update::Rooms(room_list(client)));
             notify(tx,ctx,Update::Select(room.room_id().to_string()));
         }
+        Command::Area(id,open)=>{
+            let target=RoomId::parse(id.as_str()).map_err(|_|"Salon Matrix invalide.")?;
+            let room=if let Some(room)=client.get_room(&target){
+                if room.state()==RoomState::Joined{room}else{client.join_room_by_id(&target).await.map_err(|_|"Salon de zone non rejoint.")?}
+            }else{client.join_room_by_id(&target).await.map_err(|_|"Salon de zone non rejoint.")?};
+            notify(tx,ctx,Update::Rooms(room_list(client)));
+            if open{notify(tx,ctx,Update::Select(room.room_id().to_string()));}
+        }
         Command::Join(id)=>{find(client,&id)?.join().await.map_err(|_|"Invitation refusée par le serveur.")?;}
         Command::Leave(id)=>{find(client,&id)?.leave().await.map_err(|_|"Impossible de quitter le salon.")?;}
         Command::History(id,from)=>{
@@ -246,6 +254,8 @@ impl MatrixUi{
         }
         self.status="Commande Matrix non envoyée.".into();false
     }
+    pub fn area(&mut self,id:String,open:bool){self.send(Command::Area(id,open));}
+    pub fn hide_area(&mut self,id:&str){if self.selected.as_deref()==Some(id){self.visible=false;self.selected=None;}self.send(Command::Leave(id.to_owned()));}
     pub fn direct(&mut self,user:String){if self.send(Command::Direct(user)){self.visible=true;}}
     pub fn panel(&mut self,ctx:&egui::Context){
         if !self.visible{return;}

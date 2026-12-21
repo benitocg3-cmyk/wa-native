@@ -15,6 +15,7 @@ mod matrix;
 mod media;
 mod p2p;
 mod capture;
+mod zones;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -25,6 +26,7 @@ use protocol::{Position, View};
 
 fn main() -> eframe::Result<()> {
     let _=rustls::crypto::ring::default_provider().install_default();
+    let automated=std::env::args().skip(1).any(|s|s=="--benchmark-local");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
@@ -32,9 +34,11 @@ fn main() -> eframe::Result<()> {
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
-    eframe::run_native("WA Native", options, Box::new(|cc| {
+    eframe::run_native("WA Native", options, Box::new(move |cc| {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        Ok(Box::new(NativeApp::new(cc.egui_ctx.clone())))
+        let mut app=NativeApp::new(cc.egui_ctx.clone());
+        app.automated_benchmark=automated;
+        Ok(Box::new(app))
     }))
 }
 
@@ -56,6 +60,7 @@ struct NativeApp {
     custom_avatar: bool,
     last_step: Instant,
     meter: benchmark::Meter,
+    automated_benchmark:bool,
     atlases: Vec<assets::Atlas>,
     missing_atlases: usize,
     scene: wam::Scene,
@@ -75,6 +80,10 @@ struct NativeApp {
     media: media::MediaUi,
     matrix_announced:Option<String>,
     teleport: Option<String>,
+    zones:zones::Zones,
+    travel_area:Option<String>,
+    join_after_load:bool,
+    travel_selection:Option<BTreeMap<String,String>>,
 }
 
 impl NativeApp {
@@ -86,8 +95,8 @@ impl NativeApp {
             status: "Hors ligne · aucun serveur contacté".into(),
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
-            meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,
+            meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
+            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
 
@@ -112,6 +121,7 @@ impl NativeApp {
         match self.catalogue_pending.as_ref().map(Receiver::try_recv) {
             Some(Ok(Ok(catalogue))) => {
                 self.selection=catalogue.default_selection();
+                if let Some(previous)=self.travel_selection.take(){if catalogue.selected_ids(&previous).is_ok(){self.selection=previous;}}
                 self.custom_avatar=!self.selection.contains_key("woka");
                 self.identity=Some(catalogue.identity.clone());
                 self.catalogue=Some(catalogue);
@@ -174,6 +184,7 @@ impl NativeApp {
         }
     }
     fn load(&mut self, ctx: &egui::Context) {
+        self.join_after_load=false;self.travel_area=None;self.travel_selection=None;
         self.clear_catalogue();
         self.identity=None;
         self.matrix.clear();
@@ -215,6 +226,8 @@ impl NativeApp {
                 self.atlases = preview.atlases.into_iter().map(|a| a.upload(ctx)).collect();
                 self.missing_atlases = preview.missing_atlases;
                 self.scene = preview.scene;
+                if let Some(area)=self.travel_area.take(){if let Some(spawn)=zones::spawn_at(&self.scene,&self.world,&area){self.world.spawn=spawn;}}
+                if let Some(identity)=&mut self.identity{if identity.pusher==preview.pusher_url{identity.room=preview.room_url.clone();}}
                 self.cache = sprites::Cache::new(ctx.clone());
                 self.zoom = 1.0;
                 self.player = self.world.spawn;
@@ -243,6 +256,39 @@ impl NativeApp {
         }
     }
 
+    fn travel(&mut self,ctx:&egui::Context,target:&str){
+        let Some((current,pusher))=self.loaded.clone() else{return};
+        let Ok(base)=url::Url::parse(&current) else{return};
+        let Ok(mut destination)=base.join(target) else{self.status="Destination invalide.".into();return};
+        if destination.query().is_some()||network::validated_url(destination.as_str()).is_err(){self.status="Destination refusée.".into();return;}
+        let area=destination.fragment().map(str::to_owned);destination.set_fragment(None);
+        if destination.as_str()==base.as_str(){
+            if let Some(spawn)=area.as_deref().and_then(|a|zones::spawn_at(&self.scene,&self.world,a)){
+                self.player=spawn;let pos=self.location(self.direction);
+                self.zones.prime(&self.scene,&current,pos.x as f32,pos.y as f32);
+                if let Some(session)=&self.session{session.move_to(pos);}
+            }
+            self.teleport=None;return;
+        }
+        let same_origin=destination.origin()==base.origin();
+        let selection=self.selection.clone();
+        let identity=if same_origin{
+            self.identity.as_ref().filter(|id|id.room==current&&id.pusher==pusher).map(|id|auth::Identity{room:destination.to_string(),pusher:pusher.clone(),token:id.token.clone()})
+        }else{None};
+        self.disconnect();self.clear_catalogue();
+        if !same_origin{self.matrix.clear();}
+        self.identity=identity.clone();
+        self.room=destination.to_string();
+        self.pusher=if same_origin{pusher}else{String::new()};
+        self.loaded=None;self.travel_area=area;self.travel_selection=Some(selection);self.join_after_load=true;
+        let (tx,rx)=mpsc::channel();self.pending=Some(rx);
+        let room=self.room.clone();let pusher=self.pusher.clone();let ui=ctx.clone();
+        self.status="Déplacement vers un autre salon…".into();
+        std::thread::spawn(move||{
+            let result=if let Some(id)=identity{network::discover_authenticated(&id)}else{network::discover(&room,&pusher)};
+            let _=tx.send(result);ui.request_repaint();
+        });
+    }
     fn disconnect(&mut self) {
         self.session = None;
         self.joined = false;
@@ -251,6 +297,7 @@ impl NativeApp {
         self.media.clear();
         self.matrix_announced=None;
         self.teleport=None;
+        self.zones=zones::Zones::default();
         self.textures.clear();
         self.moving = false;
     }
@@ -285,6 +332,8 @@ impl NativeApp {
                         self.joined = true;
                         self.social.reset();
                         self.social.self_id=user.id;
+                        let pos=self.location(self.direction);
+                        if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,room,pos.x as f32,pos.y as f32);}
                         self.status = "Connecté au salon".into();
                     }
                     Ok(live::Update::Enter(peer)) => {
@@ -295,6 +344,7 @@ impl NativeApp {
                         if let Some(old) = self.peers.get_mut(&peer.id) { old.position = peer.position; }
                     }
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
+                    Ok(live::Update::MatrixAreaGranted(id))=>{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=true;}}},
                     Ok(live::Update::SpaceOpened(name,id))=>self.social.open(name,id),
                     Ok(live::Update::SpaceClosed(name))=>{self.social.close(&name);self.media.leave(&name);},
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
@@ -496,6 +546,7 @@ impl eframe::App for NativeApp {
         self.poll(ctx);
         self.poll_auth(ctx);
         self.poll_catalogue();
+        if self.join_after_load && self.catalogue.is_some() && self.loaded.is_some() && self.session.is_none(){self.join_after_load=false;self.join(ctx);}
         self.cache.poll(ctx);
         self.poll_live(ctx);
         self.matrix.poll();
@@ -509,12 +560,31 @@ impl eframe::App for NativeApp {
             }
         }
         self.move_player(ctx);
-        let scenario = if self.pending.is_some() { "loading" } else if self.joined { "native-room-no-media" }
-            else if self.remote { "map-preview" } else { "local-demo" };
-        if self.meter.running() && !self.meter.same_scenario(scenario) {
+        let mut area_exit=None;
+        if self.joined{
+            if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
+                let pos=self.location(self.direction);
+                let (exit,left)=self.zones.update(&self.scene,room,pos.x as f32,pos.y as f32,self.social.status,self.matrix_announced.is_some(),session);
+                self.social.zone_status=self.zones.imposed;
+                for id in left{self.matrix.hide_area(&id);}
+                area_exit=exit;
+            }
+        }
+        if let Some(target)=area_exit{
+            let same_origin=self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok()).is_some_and(|base|base.join(&target).ok().is_some_and(|url|url.origin()==base.origin()));
+            if same_origin{self.travel(ctx,&target);}else{self.teleport=Some(target);}
+        }
+        let scenario = if self.pending.is_some() { "loading".into() } else if self.joined {
+            format!("native-room-{}-matrix{}",self.media.benchmark_mode(),self.matrix.user.is_some() as u8)
+        } else if self.remote {"map-preview".into()}else{"local-demo".to_owned()};
+        if self.automated_benchmark && !self.meter.running() && !self.meter.finished(){self.meter.start(scenario.clone());}
+        if self.meter.running() && !self.meter.same_scenario(&scenario) {
             self.meter.stop();
         }
         self.meter.tick();
+        if self.automated_benchmark && self.meter.finished(){
+            print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
+        }
         if self.meter.running() { ctx.request_repaint_after(Duration::from_secs(1)); }
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -677,7 +747,7 @@ impl eframe::App for NativeApp {
                             if prop.get("type").and_then(|v| v.as_str())==Some("tooltipPropertyData") {
                                 if let Some(content)=prop.get("content").and_then(|v|v.as_str()) { ui.label(content); }
                             }
-                            if prop.get("type").and_then(|v|v.as_str())==Some("openWebsite") {
+                            if matches!(prop.get("type").and_then(|v|v.as_str()),Some("openWebsite"|"openFile")) {
                                 if let Some(link)=prop.get("link").and_then(|v|v.as_str()) {
                                     let target = self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok())
                                         .and_then(|base|base.join(link).ok()).and_then(|url|network::validated_url(url.as_str()).ok());
@@ -692,10 +762,7 @@ impl eframe::App for NativeApp {
                 if self.missing_atlases > 0 { ui.label("Atlas non pris en charge : couleurs de remplacement."); }
                 if let Some(target)=self.teleport.clone(){
                     if ui.button("Rejoindre la destination").clicked(){
-                        // The server provides the destination; never forward credentials to a new origin.
-                        if let Some(url)=self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok()).and_then(|base|base.join(&target).ok()).and_then(|url|network::validated_url(url.as_str()).ok()){
-                            self.disconnect();self.room=url.to_string();self.pusher.clear();self.loaded=None;self.load(ctx);
-                        }
+                        self.travel(ctx,&target);
                     }
                 }
             } else {

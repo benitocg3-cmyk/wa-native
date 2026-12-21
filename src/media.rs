@@ -304,6 +304,7 @@ impl MediaUi{
         if self.active.as_deref()==Some(room){self.stop();}
     }
     pub fn clear(&mut self){*self=Self::default();}
+    pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
     fn stop(&mut self){
         self.worker=None;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
     }

@@ -19,11 +19,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux GUI dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev libpulse-dev libglib2.0-dev libdbus-1-dev libv4l-dev libdrm-dev libgbm-dev clang cmake pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev libpulse-dev libglib2.0-dev libdbus-1-dev libv4l-dev libdrm-dev libgbm-dev clang cmake pkg-config xvfb xauth
       - name: Run unit tests
         run: cargo test --all-targets
       - name: Compile release
         run: cargo build --release
+      - name: Measure native offline RSS (internal baseline)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist
+          timeout 90s xvfb-run -a target/release/wa-native --benchmark-local > dist/rss-offline.csv
+          python -c "import csv,statistics; rows=list(csv.DictReader(open('dist/rss-offline.csv'))); x=[int(r['rss_bytes']) for r in rows]; assert len(x)>=45; print('Offline RSS MiB: median',round(statistics.median(x)/1048576,1),'peak',round(max(x)/1048576,1))"
       - name: Package executable and test instructions
         shell: bash
         run: |

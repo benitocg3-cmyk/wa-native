@@ -35,6 +35,7 @@ struct Prefab {
 }
 #[derive(Deserialize)]
 pub struct Area {
+    #[serde(default)] pub id:String,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
     #[serde(default)] pub name: String,
     #[serde(default)] pub properties: Vec<serde_json::Value>,

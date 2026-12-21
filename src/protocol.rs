@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 20, 21, 25, 26, 30, 43, 44, 47")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 20, 21, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -54,6 +54,7 @@ pub enum Out {
     #[prost(message,tag="30")] MediaState(space::UserChange),
     #[prost(message, tag = "43")] Public(space::PublicOut),
     #[prost(message,tag="44")] Private(space::PrivateOut),
+    #[prost(message,tag="45")] MatrixLeave(space::Name),
     #[prost(message,tag="47")] Back(space::BackOut),
 }
 

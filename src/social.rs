@@ -14,6 +14,7 @@ pub struct Social {
     last_typing:Option<Instant>,
     pub self_id:i32,
     pub status:i32,
+    pub zone_status:Option<i32>,
     pub speech:BTreeMap<i32,(String,Instant)>,
     pub emotes:BTreeMap<i32,(String,Instant)>,
     pub speech_input:String,
@@ -97,10 +98,12 @@ impl Social {
     pub fn toolbar(&mut self,ui:&mut egui::Ui,session:&live::Session){
         ui.horizontal_wrapped(|ui|{
             let old=self.status;
+            if let Some(imposed)=self.zone_status{ui.label(availability(imposed));}else{
             egui::ComboBox::from_id_salt("availability").selected_text(availability(self.status)).show_ui(ui,|ui|{
                 for value in [1,2,3,6,8,9,10]{ui.selectable_value(&mut self.status,value,availability(value));}
             });
             if old!=self.status{let _=self.send(session,live::Command::Availability(self.status));}
+            }
             if ui.button(if self.visible{"Masquer chat"}else{"Afficher chat"}).clicked(){self.visible=!self.visible;}
             for emoji in ["👋","👍","❤️","😂","🎉"]{
                 if ui.button(emoji).clicked(){
