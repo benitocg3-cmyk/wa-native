@@ -171,7 +171,15 @@ pub struct BackOut {
     #[prost(message,optional,tag="2")] pub event:Option<BackEvent>,
 }
 #[derive(Clone, PartialEq, Message)]
-pub struct BackEvent { #[prost(message,optional,tag="3")] pub microphone:Option<MicPublished> }
+pub struct BackEvent {
+    #[prost(message,optional,tag="2")] pub restart:Option<MediaRestart>,
+    #[prost(message,optional,tag="3")] pub microphone:Option<MicPublished>
+}
+#[derive(Clone, PartialEq, Message)]
+pub struct MediaRestart {
+    #[prost(string,optional,tag="1")] pub user_id:Option<String>,
+    #[prost(string,optional,tag="2")] pub connection_id:Option<String>,
+}
 #[derive(Clone, PartialEq, Message)]
 pub struct MicPublished {
     #[prost(string,tag="1")] pub sid:String,

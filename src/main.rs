@@ -13,6 +13,7 @@ mod space;
 mod social;
 mod matrix;
 mod media;
+mod p2p;
 mod capture;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -301,7 +302,7 @@ impl NativeApp {
                     Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
                     Ok(live::Update::SpaceEvent(event))=>self.social.event(event),
                     Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
-                    Ok(live::Update::IceServers(_servers))=>{},
+                    Ok(live::Update::IceServers(servers))=>self.media.ice(servers),
                     Ok(live::Update::Details(update))=>{
                         if let Some(details)=update.details{
                             if let Some(peer)=self.peers.get_mut(&update.id){

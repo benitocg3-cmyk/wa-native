@@ -29,6 +29,7 @@ pub enum Command {
     EnterArea(space::Request), ExitArea(String),
     MediaState{room:String,mic:bool,camera:bool,screen:bool},
     MediaSignal{room:String,receiver:String,signal:space::WebRtcSignal,screen:bool},
+    MediaRestart{room:String,user:Option<String>,connection:Option<String>},
     MicrophonePublished{room:String,sid:String},
 }
 pub struct Session {
@@ -250,9 +251,14 @@ async fn run(
                             outgoing.push(Out::Private(space::PrivateOut{name:room,receiver,event:Some(space::PrivateEvent{kind:Some(kind)})}));
                         }
                     }
+                    Command::MediaRestart{room,user,connection}=>{
+                        if spaces.active(&room).is_some(){
+                            outgoing.push(Out::Back(space::BackOut{name:room,event:Some(space::BackEvent{restart:Some(space::MediaRestart{user_id:user,connection_id:connection}),microphone:None})}));
+                        }
+                    }
                     Command::MicrophonePublished{room,sid}=>{
                         if spaces.active(&room).is_some(){
-                            outgoing.push(Out::Back(space::BackOut{name:room,event:Some(space::BackEvent{microphone:Some(space::MicPublished{sid,language:"fr".into(),noise_suppression:"none".into()})})}));
+                            outgoing.push(Out::Back(space::BackOut{name:room,event:Some(space::BackEvent{restart:None,microphone:Some(space::MicPublished{sid,language:"fr".into(),noise_suppression:"none".into()})})}));
                         }
                     }
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),

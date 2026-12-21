@@ -1,6 +1,6 @@
 //! Native LiveKit media engine. No WebView and no device capture by default.
 //! Remote frames are downsampled and overwritten, never queued unboundedly.
-use crate::{capture,live,space};
+use crate::{capture,live,p2p,space};
 use eframe::egui;
 use futures_util::StreamExt;
 use livekit::{prelude::*,track::VideoQuality,webrtc::{
@@ -12,10 +12,10 @@ use tokio::task::JoinHandle;
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub struct State{pub mic:bool,pub camera:bool,pub screen:bool}
-struct Frame{size:[usize;2],rgb:Vec<u8>,name:String}
-type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
-enum Command{Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
-enum Update{Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
+pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String}
+pub(crate) type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
+pub(crate) enum Command{Peer(p2p::Instruction),Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
+pub(crate) enum Update{Ended,Restart{user:String,connection:Option<String>},Signal{receiver:String,signal:space::WebRtcSignal,screen:bool},Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
 struct Worker{
     send:tokio::sync::mpsc::Sender<Command>,
     recv:tokio::sync::mpsc::Receiver<Update>,
@@ -35,11 +35,27 @@ impl Worker{
                 .and_then(|rt|rt.block_on(run(invitation,commands,cancel,output,tx.clone(),ctx.clone())));
             if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
             emit(&tx,&ctx,Update::State(State::default()));
+            emit(&tx,&ctx,Update::Ended);
+        });
+        Self{send,recv,stop,frames}
+    }
+    fn start_p2p(ice:space::IceServers,ctx:egui::Context)->Self{
+        let (send,commands)=tokio::sync::mpsc::channel(160);
+        let (tx,recv)=tokio::sync::mpsc::channel(256);
+        let (stop,cancel)=tokio::sync::watch::channel(false);
+        let frames=Frames::default();let output=frames.clone();
+        std::thread::spawn(move||{
+            let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
+                .map_err(|_|"Runtime média indisponible.".to_owned())
+                .and_then(|rt|rt.block_on(p2p::run(ice,commands,cancel,output,tx.clone(),ctx.clone())));
+            if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
+            emit(&tx,&ctx,Update::State(State::default()));
+            emit(&tx,&ctx,Update::Ended);
         });
         Self{send,recv,stop,frames}
     }
 }
-fn emit(tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context,msg:Update){
+pub(crate) fn emit(tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context,msg:Update){
     if tx.try_send(msg).is_ok(){ctx.request_repaint();}
 }
 fn validated_server(value:&str)->Result<String,String>{
@@ -229,6 +245,10 @@ pub(crate) fn render_frame(buffer:&I420Buffer,rotation:VideoRotation)->Option<([
 #[derive(Default)]
 pub struct MediaUi{
     invitations:BTreeMap<String,space::LiveKitInvitation>,
+    peers:BTreeMap<String,Vec<p2p::Instruction>>,
+    ice:Option<space::IceServers>,
+    direct:bool,
+    known:BTreeMap<String,BTreeMap<String,String>>,
     active:Option<String>,
     worker:Option<Worker>,
     state:State,
@@ -242,24 +262,50 @@ pub struct MediaUi{
 impl MediaUi{
     pub fn private(&mut self,event:space::PrivateIn,ctx:&egui::Context){
         let room=event.name;
+        let sender=event.sender;
         match event.event.and_then(|e|e.kind){
             Some(space::PrivateKind::LiveKit(invite))=>{
                 if self.invitations.len()<8 || self.invitations.contains_key(&room){self.invitations.insert(room,invite);}
             }
-            Some(space::PrivateKind::LiveKitDisconnect(_))=>self.leave(&room),
+            Some(space::PrivateKind::LiveKitDisconnect(_))=>{self.invitations.remove(&room);if !self.direct && self.active.as_deref()==Some(&room){self.stop();}},
+            Some(space::PrivateKind::WebRtcStart(start))=>{
+                let name=sender.as_ref().map(|u|u.name.clone()).unwrap_or_default();
+                let user=sender.map(|u|u.id).filter(|id|!id.is_empty()).unwrap_or(start.user_id);
+                if self.known.len()<8||self.known.contains_key(&room){
+                    let peers=self.known.entry(room.clone()).or_default();
+                    if peers.len()<12||peers.contains_key(&user){peers.insert(user.clone(),start.connection_id.clone());}
+                }
+                self.peer_event(room,p2p::Instruction::Start{user,name,connection:start.connection_id,initiator:start.initiator});
+            }
+            Some(space::PrivateKind::WebRtcSignal(signal))=>{if let Some(user)=sender{self.peer_event(room,p2p::Instruction::Signal{user:user.id,signal,screen:false});}}
+            Some(space::PrivateKind::ScreenSignal(signal))=>{if let Some(user)=sender{self.peer_event(room,p2p::Instruction::Signal{user:user.id,signal,screen:true});}}
+            Some(space::PrivateKind::WebRtcDisconnect(disconnect))=>{
+                let user=sender.map(|u|u.id).filter(|id|!id.is_empty()).unwrap_or(disconnect.user_id);
+                if let Some(peers)=self.known.get_mut(&room){peers.remove(&user);}
+                self.peer_event(room,p2p::Instruction::Disconnect(user));
+            }
             Some(space::PrivateKind::MuteAudio(_))=>{if self.active.as_ref()==Some(&room){self.command(Command::Mic(false));}}
             Some(space::PrivateKind::MuteVideo(_))=>{if self.active.as_ref()==Some(&room){self.command(Command::Camera(None));}}
             _=>{}
         }
         ctx.request_repaint();
     }
+    pub fn ice(&mut self,ice:space::IceServers){self.ice=Some(ice);}
+    fn peer_event(&mut self,room:String,event:p2p::Instruction){
+        if self.direct && self.active.as_ref()==Some(&room){self.command(Command::Peer(event));return;}
+        if self.peers.len()>=8 && !self.peers.contains_key(&room){return;}
+        let queue=self.peers.entry(room).or_default();
+        if let p2p::Instruction::Disconnect(user)=&event{queue.retain(|e|e.user()!=user);}
+        else if queue.len()<128{queue.push(event);}
+    }
     pub fn leave(&mut self,room:&str){
+        self.peers.remove(room);self.known.remove(room);
         self.invitations.remove(room);
         if self.active.as_deref()==Some(room){self.stop();}
     }
     pub fn clear(&mut self){*self=Self::default();}
     fn stop(&mut self){
-        self.worker=None;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
+        self.worker=None;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
     }
     fn stop_report(&mut self,session:&live::Session){
         if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
@@ -281,6 +327,9 @@ impl MediaUi{
         }
         for update in updates{
             match update{
+                Update::Ended=>{self.stop_report(session);},
+                Update::Restart{user,connection}=>{if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaRestart{room,user:Some(user),connection});}},
+                Update::Signal{receiver,signal,screen}=>{if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaSignal{room,receiver,signal,screen});}},
                 Update::Ready(inputs,outputs)=>{self.inputs=inputs;self.outputs=outputs;self.ready=true;self.status="Média connecté · micro et caméra coupés".into();}
                 Update::State(state)=>self.state=state,
                 Update::Error(error)=>self.status=error,
@@ -296,7 +345,7 @@ impl MediaUi{
         }
     }
     pub fn ui(&mut self,ui:&mut egui::Ui,session:&live::Session){
-        if self.invitations.is_empty() && self.worker.is_none(){return;}
+        if self.invitations.is_empty() && self.known.values().all(|q|q.is_empty()) && self.worker.is_none(){return;}
         ui.horizontal_wrapped(|ui|{
             if self.worker.is_none(){
                 if let Some((room,invitation))=self.invitations.iter().next(){
@@ -305,6 +354,20 @@ impl MediaUi{
                         self.worker=Some(Worker::start(invitation.clone(),ui.ctx().clone()));
                         self.status="Connexion média…".into();
                     }
+                }else if let Some(room)=self.known.iter().find(|(_,q)|!q.is_empty()).map(|(r,_)|r.clone()){
+                    if let Some(ice)=self.ice.clone(){
+                        if ui.button("Activer la conversation directe").clicked(){
+                            self.active=Some(room.clone());self.direct=true;
+                            self.worker=Some(Worker::start_p2p(ice,ui.ctx().clone()));
+                            let pending=self.peers.remove(&room).unwrap_or_default();
+                            let initial=pending.iter().filter_map(|e|if let p2p::Instruction::Start{user,..}=e{Some(user.clone())}else{None}).collect::<Vec<_>>();
+                            for event in pending{self.command(Command::Peer(event));}
+                            if let Some(known)=self.known.get(&room){
+                                for (user,connection) in known{if !initial.contains(user){let _=session.command(live::Command::MediaRestart{room:room.clone(),user:Some(user.clone()),connection:Some(connection.clone())});}}
+                            }
+                            self.status="Connexion WebRTC directe…".into();
+                        }
+                    }else{ui.small("Configuration WebRTC…");}
                 }
             }else{
                 if ui.button("Couper la conversation").clicked(){self.stop_report(session);}

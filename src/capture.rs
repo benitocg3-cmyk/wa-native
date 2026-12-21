@@ -28,6 +28,9 @@ impl Capture{
         let screen=matches!(kind,Kind::Screen(_));
         let (width,height)=if screen{(960,540)}else{(640,480)};
         let source=NativeVideoSource::new(VideoResolution{width,height},screen);
+        Self::start_with_source(kind,source).await
+    }
+    pub async fn start_with_source(kind:Kind,source:NativeVideoSource)->Result<Self,String>{
         let source_worker=source.clone();
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
         let alive=Arc::new(AtomicBool::new(true));let running=alive.clone();
