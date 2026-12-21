@@ -7,7 +7,7 @@ use livekit::{prelude::*,track::VideoQuality,webrtc::{
     video_frame::{I420Buffer,VideoRotation,native::VideoFrameBufferExt},
     video_source::RtcVideoSource,video_stream::native::NativeVideoStream,
 }};
-use std::{collections::BTreeMap,sync::{Arc,Mutex},time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet},sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::task::JoinHandle;
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
@@ -21,6 +21,7 @@ struct Worker{
     recv:tokio::sync::mpsc::Receiver<Update>,
     stop:tokio::sync::watch::Sender<bool>,
     frames:Frames,
+    done:Arc<AtomicBool>,
 }
 impl Drop for Worker{fn drop(&mut self){self.stop.send_replace(true);}}
 impl Worker{
@@ -28,31 +29,31 @@ impl Worker{
         let (send,commands)=tokio::sync::mpsc::channel(24);
         let (tx,recv)=tokio::sync::mpsc::channel(64);
         let (stop,cancel)=tokio::sync::watch::channel(false);
-        let frames=Frames::default();let output=frames.clone();
+        let frames=Frames::default();let output=frames.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
         std::thread::spawn(move||{
             let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .map_err(|_|"Runtime média indisponible.".to_owned())
                 .and_then(|rt|rt.block_on(run(invitation,commands,cancel,output,tx.clone(),ctx.clone())));
             if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
             emit(&tx,&ctx,Update::State(State::default()));
-            emit(&tx,&ctx,Update::Ended);
+            emit(&tx,&ctx,Update::Ended);finished.store(true,Ordering::Release);ctx.request_repaint();
         });
-        Self{send,recv,stop,frames}
+        Self{send,recv,stop,frames,done}
     }
     fn start_p2p(ice:space::IceServers,ctx:egui::Context)->Self{
         let (send,commands)=tokio::sync::mpsc::channel(160);
         let (tx,recv)=tokio::sync::mpsc::channel(256);
         let (stop,cancel)=tokio::sync::watch::channel(false);
-        let frames=Frames::default();let output=frames.clone();
+        let frames=Frames::default();let output=frames.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
         std::thread::spawn(move||{
             let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .map_err(|_|"Runtime média indisponible.".to_owned())
                 .and_then(|rt|rt.block_on(p2p::run(ice,commands,cancel,output,tx.clone(),ctx.clone())));
             if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
             emit(&tx,&ctx,Update::State(State::default()));
-            emit(&tx,&ctx,Update::Ended);
+            emit(&tx,&ctx,Update::Ended);finished.store(true,Ordering::Release);ctx.request_repaint();
         });
-        Self{send,recv,stop,frames}
+        Self{send,recv,stop,frames,done}
     }
 }
 pub(crate) fn emit(tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context,msg:Update){
@@ -81,7 +82,7 @@ async fn stop_video(room:&Room,publication:&mut Option<VideoPublication>){
     if let Some(video)=publication.take(){
         video.track.mute();
         let sid=video.track.sid();drop(video.capture);
-        let _=room.local_participant().unpublish_track(&sid).await;
+        let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&sid)).await;
     }
 }
 async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc::Receiver<Command>,
@@ -146,7 +147,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         }
                     }
                     Command::Mic(false)=>{
-                        if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=room.local_participant().unpublish_track(&track.sid()).await;}
+                        if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&track.sid())).await;}
                         state.mic=false;
                     }
                     Command::Camera(Some(index)) if camera.is_none()=>{
@@ -213,10 +214,10 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
         }
         if *cancel.borrow(){break;}
     }
-    if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=room.local_participant().unpublish_track(&track.sid()).await;}
+    if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&track.sid())).await;}
     stop_video(&room,&mut camera).await;stop_video(&room,&mut screen).await;
     for (_,task) in remote{task.abort();}
-    let _=room.close().await;
+    let _=tokio::time::timeout(Duration::from_secs(4),room.close()).await;
     Ok(())
 }
 pub(crate) fn render_frame(buffer:&I420Buffer,rotation:VideoRotation)->Option<([usize;2],Vec<u8>)>{
@@ -242,12 +243,20 @@ pub(crate) fn render_frame(buffer:&I420Buffer,rotation:VideoRotation)->Option<([
     }}
     Some(([ow,oh],rgb))
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Transport{None,Direct,LiveKit}
+impl Transport{fn parse(value:&str)->Option<Self>{match value{"NONE"=>Some(Self::None),"WEBRTC"=>Some(Self::Direct),"LIVEKIT"=>Some(Self::LiveKit),_=>None}}}
 #[derive(Default)]
 pub struct MediaUi{
     invitations:BTreeMap<String,space::LiveKitInvitation>,
     peers:BTreeMap<String,Vec<p2p::Instruction>>,
     ice:Option<space::IceServers>,
     direct:bool,
+    desired:BTreeMap<String,Transport>,
+    consent:Option<String>,
+    closing:bool,
+    restore:Option<State>,
+    blocked:BTreeMap<String,BTreeSet<String>>,
     known:BTreeMap<String,BTreeMap<String,String>>,
     active:Option<String>,
     worker:Option<Worker>,
@@ -265,12 +274,39 @@ impl MediaUi{
         let sender=event.sender;
         match event.event.and_then(|e|e.kind){
             Some(space::PrivateKind::LiveKit(invite))=>{
-                if self.invitations.len()<8 || self.invitations.contains_key(&room){self.invitations.insert(room,invite);}
+                if self.invitations.len()<8 || self.invitations.contains_key(&room){self.invitations.insert(room.clone(),invite);self.desired.entry(room).or_insert(Transport::LiveKit);}
             }
-            Some(space::PrivateKind::LiveKitDisconnect(_))=>{self.invitations.remove(&room);if !self.direct && self.active.as_deref()==Some(&room){self.stop();}},
+            Some(space::PrivateKind::LiveKitDisconnect(_))=>{
+                self.invitations.remove(&room);
+                if !self.direct&&self.active.as_ref()==Some(&room){
+                    if self.desired.get(&room)==Some(&Transport::Direct){self.begin_close(true);}
+                    else{self.consent=None;self.begin_close(false);}
+                }
+            },
+            Some(space::PrivateKind::Strategy(strategy)|space::PrivateKind::Switch(strategy))=>{
+                if let Some(target)=Transport::parse(&strategy.strategy){self.switch(&room,target);}
+            }
+            // Finalize names the old transport. It must not be interpreted as a new request.
+            Some(space::PrivateKind::Finalize(_))=>{}
+            Some(space::PrivateKind::Kick(_))=>self.leave(&room),
+            Some(space::PrivateKind::Block(_))=>{
+                if let Some(user)=sender{
+                    let ids=self.blocked.entry(room.clone()).or_default();
+                    if ids.len()<256{ids.insert(user.id.clone());}
+                    // For a direct peer, refuse both sending and receiving. For LiveKit stop
+                    // the session rather than continue publication to an unknown subscriber.
+                    if self.active.as_ref()==Some(&room)&&!self.direct{self.consent=None;self.begin_close(false);}
+                    else{self.peer_event(room,p2p::Instruction::Disconnect(user.id));}
+                }
+            }
+            Some(space::PrivateKind::Unblock(_))=>{
+                if let Some(user)=sender{if let Some(ids)=self.blocked.get_mut(&room){ids.remove(&user.id);}}
+            }
             Some(space::PrivateKind::WebRtcStart(start))=>{
                 let name=sender.as_ref().map(|u|u.name.clone()).unwrap_or_default();
                 let user=sender.map(|u|u.id).filter(|id|!id.is_empty()).unwrap_or(start.user_id);
+                if self.blocked.get(&room).is_some_and(|ids|ids.contains(&user)){return;}
+                self.desired.entry(room.clone()).or_insert(Transport::Direct);
                 if self.known.len()<8||self.known.contains_key(&room){
                     let peers=self.known.entry(room.clone()).or_default();
                     if peers.len()<12||peers.contains_key(&user){peers.insert(user.clone(),start.connection_id.clone());}
@@ -284,15 +320,75 @@ impl MediaUi{
                 if let Some(peers)=self.known.get_mut(&room){peers.remove(&user);}
                 self.peer_event(room,p2p::Instruction::Disconnect(user));
             }
-            Some(space::PrivateKind::MuteAudio(_))=>{if self.active.as_ref()==Some(&room){self.command(Command::Mic(false));}}
-            Some(space::PrivateKind::MuteVideo(_))=>{if self.active.as_ref()==Some(&room){self.command(Command::Camera(None));}}
+            Some(space::PrivateKind::MuteAudio(_))=>self.mute(&room,true),
+            Some(space::PrivateKind::MuteVideo(_))=>self.mute(&room,false),
             _=>{}
         }
         ctx.request_repaint();
     }
+    fn mute(&mut self,room:&str,audio:bool){
+        if self.active.as_deref()!=Some(room)&&self.consent.as_deref()!=Some(room){return;}
+        if let Some(state)=&mut self.restore{if audio{state.mic=false;}else{state.camera=false;}}
+        if audio{self.command(Command::Mic(false));}else{self.command(Command::Camera(None));}
+    }
+    pub fn public(&mut self,event:&space::PublicIn){
+        match event.event.as_ref().and_then(|e|e.kind.as_ref()){
+            Some(space::PublicKind::MuteEveryoneAudio(_))=>self.mute(&event.name,true),
+            Some(space::PublicKind::MuteEveryoneVideo(_))=>self.mute(&event.name,false),
+            _=>{}
+        }
+    }
+    fn switch(&mut self,room:&str,target:Transport){
+        if self.desired.len()>=24&&!self.desired.contains_key(room){return;}
+        self.desired.insert(room.to_owned(),target);
+        if self.active.as_deref()==Some(room){
+            let actual=if self.direct{Transport::Direct}else{Transport::LiveKit};
+            if actual!=target{
+                if actual==Transport::Direct{self.peers.remove(room);self.known.remove(room);}
+                if actual==Transport::LiveKit{self.invitations.remove(room);}
+                if target==Transport::None{self.consent=None;self.begin_close(false);}
+                else{self.begin_close(true);}
+            }
+        }
+        if target==Transport::None{self.invitations.remove(room);self.peers.remove(room);self.known.remove(room);if self.consent.as_deref()==Some(room){self.consent=None;self.restore=None;}}
+    }
+    fn begin_close(&mut self,restore:bool){
+        if !restore{self.restore=None;}else if self.restore.is_none(){self.restore=Some(self.state);}
+        if let Some(worker)=&self.worker{worker.stop.send_replace(true);self.closing=true;self.ready=false;self.textures.clear();self.status=if restore{"Changement de transport…"}else{"Fin de la conversation…"}.into();}
+    }
+    fn available(&self,room:&str)->Option<Transport>{
+        match self.desired.get(room).copied(){
+            Some(Transport::None)=>None,
+            Some(Transport::LiveKit)=>(self.invitations.contains_key(room)&&self.blocked.get(room).is_none_or(|ids|ids.is_empty())).then_some(Transport::LiveKit),
+            Some(Transport::Direct)=> (self.ice.is_some()&&self.known.get(room).is_some_and(|x|!x.is_empty())).then_some(Transport::Direct),
+            None=>None,
+        }
+    }
+    fn activate(&mut self,room:String,ctx:&egui::Context,session:&live::Session){
+        if self.worker.is_some()||self.consent.as_ref()!=Some(&room){return;}
+        match self.available(&room){
+            Some(Transport::LiveKit)=>{
+                let Some(invitation)=self.invitations.get(&room).cloned()else{return};
+                self.active=Some(room);self.direct=false;self.worker=Some(Worker::start(invitation,ctx.clone()));self.status="Connexion média…".into();
+            }
+            Some(Transport::Direct)=>{
+                let Some(ice)=self.ice.clone()else{return};
+                self.active=Some(room.clone());self.direct=true;self.worker=Some(Worker::start_p2p(ice,ctx.clone()));
+                let pending=self.peers.remove(&room).unwrap_or_default();
+                let initial=pending.iter().filter_map(|e|if let p2p::Instruction::Start{user,..}=e{Some(user.clone())}else{None}).collect::<Vec<_>>();
+                for event in pending{self.command(Command::Peer(event));}
+                if let Some(known)=self.known.get(&room){
+                    for (user,connection) in known{if !initial.contains(user)&&!self.blocked.get(&room).is_some_and(|ids|ids.contains(user)){let _=session.command(live::Command::MediaRestart{room:room.clone(),user:Some(user.clone()),connection:Some(connection.clone())});}}
+                }
+                self.status="Connexion WebRTC directe…".into();
+            }
+            _=>{}
+        }
+    }
     pub fn ice(&mut self,ice:space::IceServers){self.ice=Some(ice);}
     fn peer_event(&mut self,room:String,event:p2p::Instruction){
-        if self.direct && self.active.as_ref()==Some(&room){self.command(Command::Peer(event));return;}
+        if !matches!(&event,p2p::Instruction::Disconnect(_))&&self.blocked.get(&room).is_some_and(|ids|ids.contains(event.user())){return;}
+        if self.direct && self.active.as_ref()==Some(&room)&&!self.closing{self.command(Command::Peer(event));return;}
         if self.peers.len()>=8 && !self.peers.contains_key(&room){return;}
         let queue=self.peers.entry(room).or_default();
         if let p2p::Instruction::Disconnect(user)=&event{queue.retain(|e|e.user()!=user);}
@@ -300,20 +396,21 @@ impl MediaUi{
     }
     pub fn leave(&mut self,room:&str){
         self.peers.remove(room);self.known.remove(room);
-        self.invitations.remove(room);
-        if self.active.as_deref()==Some(room){self.stop();}
+        self.invitations.remove(room);self.desired.remove(room);self.blocked.remove(room);
+        if self.consent.as_deref()==Some(room){self.consent=None;self.restore=None;}
+        if self.active.as_deref()==Some(room){self.begin_close(false);}
     }
     pub fn clear(&mut self){*self=Self::default();}
     pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
-    fn stop(&mut self){
-        self.worker=None;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
+    fn finish_stop(&mut self){
+        self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
     }
     fn stop_report(&mut self,session:&live::Session){
         if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
-        self.reported=State::default();self.stop();
+        self.reported=State::default();self.consent=None;self.begin_close(false);
     }
     fn command(&mut self,c:Command){
-        if let Some(w)=&self.worker{if w.send.try_send(c).is_err(){self.status="Commande média indisponible.".into();}}
+        if let Some(w)=&self.worker{if self.closing{return;}if w.send.try_send(c).is_err(){self.status="Commande média indisponible.".into();}}
     }
     pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session){
         let mut updates=Vec::new();
@@ -321,6 +418,7 @@ impl MediaUi{
             for _ in 0..64{match worker.recv.try_recv(){Ok(u)=>updates.push(u),Err(_)=>break,}}
             let frames=worker.frames.lock().ok().map(|mut frames|std::mem::take(&mut *frames)).unwrap_or_default();
             for (id,frame) in frames{
+                if self.closing{continue;}
                 let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
                 if let Some((name,texture))=self.textures.get_mut(&id){*name=frame.name;texture.set(image,egui::TextureOptions::LINEAR);}
                 else if self.textures.len()<4{self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR)));}
@@ -328,51 +426,59 @@ impl MediaUi{
         }
         for update in updates{
             match update{
-                Update::Ended=>{self.stop_report(session);},
-                Update::Restart{user,connection}=>{if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaRestart{room,user:Some(user),connection});}},
-                Update::Signal{receiver,signal,screen}=>{if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaSignal{room,receiver,signal,screen});}},
-                Update::Ready(inputs,outputs)=>{self.inputs=inputs;self.outputs=outputs;self.ready=true;self.status="Média connecté · micro et caméra coupés".into();}
-                Update::State(state)=>self.state=state,
+                Update::Ended=>{},
+                Update::Restart{user,connection}=>{if self.closing{continue;}if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaRestart{room,user:Some(user),connection});}},
+                Update::Signal{receiver,signal,screen}=>{if self.closing{continue;}if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaSignal{room,receiver,signal,screen});}},
+                Update::Ready(inputs,outputs)=>{
+                    if self.closing{continue;}
+                    self.inputs=inputs;self.outputs=outputs;self.ready=true;self.status="Média connecté · micro et caméra coupés".into();
+                    if let Some(restore)=self.restore.take(){
+                        if self.input<self.inputs.len(){self.command(Command::Input(self.input));}
+                        if self.output<self.outputs.len(){self.command(Command::Output(self.output));}
+                        if restore.mic{self.command(Command::Mic(true));}if restore.camera{self.command(Command::Camera(Some(self.camera_index)));}
+                        if restore.screen{self.status="Transport changé · relancer le partage d’écran".into();}
+                    }
+                }
+                Update::State(state)=>{if !self.closing{self.state=state;}},
                 Update::Error(error)=>self.status=error,
                 Update::Sources(sources)=>self.sources=sources,
                 Update::RemoveVideo(id)=>{self.textures.remove(&id);}
-                Update::MicPublished(sid)=>{if let Some(room)=self.active.clone(){let _=session.command(live::Command::MicrophonePublished{room,sid});}}
+                Update::MicPublished(sid)=>{if self.closing{continue;}if let Some(room)=self.active.clone(){let _=session.command(live::Command::MicrophonePublished{room,sid});}}
             }
         }
-        if self.reported!=self.state{
+        let done=self.worker.as_ref().is_some_and(|w|w.done.load(Ordering::Acquire));
+        if done{
+            if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
+            if !self.closing{self.consent=None;self.restore=None;}
+            self.reported=State::default();self.finish_stop();
+        }
+        if self.worker.is_none(){if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}}
+        if self.reported!=self.state&&!self.closing{
             if let Some(room)=self.active.clone(){
                 if session.command(live::Command::MediaState{room,mic:self.state.mic,camera:self.state.camera,screen:self.state.screen}).is_ok(){self.reported=self.state;}
             }
         }
     }
     pub fn ui(&mut self,ui:&mut egui::Ui,session:&live::Session){
-        if self.invitations.is_empty() && self.known.values().all(|q|q.is_empty()) && self.worker.is_none(){return;}
+        if self.invitations.is_empty() && self.known.values().all(|q|q.is_empty()) && self.worker.is_none()&&self.consent.is_none(){return;}
         ui.horizontal_wrapped(|ui|{
             if self.worker.is_none(){
-                if let Some((room,invitation))=self.invitations.iter().next(){
-                    if ui.button("Activer la conversation audio/vidéo").clicked(){
-                        self.active=Some(room.clone());
-                        self.worker=Some(Worker::start(invitation.clone(),ui.ctx().clone()));
-                        self.status="Connexion média…".into();
-                    }
-                }else if let Some(room)=self.known.iter().find(|(_,q)|!q.is_empty()).map(|(r,_)|r.clone()){
-                    if let Some(ice)=self.ice.clone(){
-                        if ui.button("Activer la conversation directe").clicked(){
-                            self.active=Some(room.clone());self.direct=true;
-                            self.worker=Some(Worker::start_p2p(ice,ui.ctx().clone()));
-                            let pending=self.peers.remove(&room).unwrap_or_default();
-                            let initial=pending.iter().filter_map(|e|if let p2p::Instruction::Start{user,..}=e{Some(user.clone())}else{None}).collect::<Vec<_>>();
-                            for event in pending{self.command(Command::Peer(event));}
-                            if let Some(known)=self.known.get(&room){
-                                for (user,connection) in known{if !initial.contains(user){let _=session.command(live::Command::MediaRestart{room:room.clone(),user:Some(user.clone()),connection:Some(connection.clone())});}}
+                let options:Vec<_>=self.desired.keys().filter(|room|self.available(room).is_some()).cloned().collect();
+                if let Some(room)=self.consent.clone(){
+                    ui.small("En attente du nouveau transport…");
+                    if ui.button("Annuler").clicked(){self.consent=None;self.restore=None;}
+                }else if !options.is_empty(){
+                    ui.menu_button("Activer la conversation",|ui|{
+                        for room in options{
+                            if ui.button(room.chars().take(80).collect::<String>()).clicked(){
+                                self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
                             }
-                            self.status="Connexion WebRTC directe…".into();
                         }
-                    }else{ui.small("Configuration WebRTC…");}
-                }
+                    });
+                }else{ui.small("Configuration média…");}
             }else{
-                if ui.button("Couper la conversation").clicked(){self.stop_report(session);}
-                if self.ready{
+                if ui.button(if self.closing{"Annuler la transition"}else{"Couper la conversation"}).clicked(){self.stop_report(session);}
+                if self.ready&&!self.closing{
                     if ui.button(if self.state.mic{"Couper le micro"}else{"Activer le micro"}).clicked(){self.command(Command::Mic(!self.state.mic));}
                     if ui.button(if self.state.camera{"Couper la caméra"}else{"Activer la caméra"}).clicked(){
                         self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
@@ -418,5 +524,22 @@ impl MediaUi{
                 });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod transition_tests{
+    use super::*;
+    #[test]fn no_room_auto_activates_from_invitation(){
+        let mut ui=MediaUi::default();
+        ui.desired.insert("room".into(),Transport::LiveKit);
+        ui.invitations.insert("room".into(),space::LiveKitInvitation{server_url:"wss://example.org".into(),token:"fixture".into()});
+        assert_eq!(ui.available("room"),Some(Transport::LiveKit));assert!(ui.consent.is_none());assert!(ui.worker.is_none());
+        ui.switch("room",Transport::None);assert_eq!(ui.available("room"),None);
+    }
+    #[test]fn known_strategy_does_not_confuse_finalize(){
+        assert_eq!(Transport::parse("LIVEKIT"),Some(Transport::LiveKit));
+        assert_eq!(Transport::parse("WEBRTC"),Some(Transport::Direct));
+        assert_eq!(Transport::parse("unsupported"),None);
     }
 }

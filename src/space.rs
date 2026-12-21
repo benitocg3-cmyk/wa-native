@@ -143,12 +143,15 @@ pub struct PrivateIn {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PrivateEvent {
-    #[prost(oneof="PrivateKind",tags="1,2,4,6,8,9,10,11,12,13,14")] pub kind:Option<PrivateKind>,
+    #[prost(oneof="PrivateKind",tags="1,2,3,4,6,8,9,10,11,12,13,14,20,21")] pub kind:Option<PrivateKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum PrivateKind {
     #[prost(message,tag="1")] MuteVideo(Mute),
     #[prost(message,tag="2")] MuteAudio(Mute),
+    #[prost(message,tag="3")] Kick(Empty),
+    #[prost(message,tag="20")] Block(Empty),
+    #[prost(message,tag="21")] Unblock(Empty),
     #[prost(message,tag="4")] WebRtcStart(WebRtcStart),
     #[prost(message,tag="6")] WebRtcSignal(WebRtcSignal),
     #[prost(message,tag="8")] ScreenSignal(WebRtcSignal),

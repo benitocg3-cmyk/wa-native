@@ -357,7 +357,7 @@ impl NativeApp {
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
                     Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
-                    Ok(live::Update::SpaceEvent(event))=>self.social.event(event),
+                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);self.social.event(event);},
                     Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
                     Ok(live::Update::IceServers(servers))=>self.media.ice(servers),
                     Ok(live::Update::Details(update))=>{
