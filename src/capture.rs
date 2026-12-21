@@ -24,13 +24,14 @@ pub struct Capture{
 }
 impl Drop for Capture{fn drop(&mut self){self.stop.store(true,Ordering::Release);}}
 impl Capture{
-    pub async fn start(kind:Kind)->Result<Self,String>{
+    pub async fn start_preview(kind:Kind,preview:Option<(crate::media::Frames,eframe::egui::Context)>)->Result<Self,String>{
         let screen=matches!(kind,Kind::Screen(_));
         let (width,height)=if screen{(960,540)}else{(640,480)};
         let source=NativeVideoSource::new(VideoResolution{width,height},screen);
-        Self::start_with_source(kind,source).await
+        Self::start_with_source_preview(kind,source,preview).await
     }
-    pub async fn start_with_source(kind:Kind,source:NativeVideoSource)->Result<Self,String>{
+    pub async fn start_with_source(kind:Kind,source:NativeVideoSource)->Result<Self,String>{Self::start_with_source_preview(kind,source,None).await}
+    pub async fn start_with_source_preview(kind:Kind,source:NativeVideoSource,preview:Option<(crate::media::Frames,eframe::egui::Context)>)->Result<Self,String>{
         let source_worker=source.clone();
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
         let alive=Arc::new(AtomicBool::new(true));let running=alive.clone();
@@ -38,7 +39,7 @@ impl Capture{
         std::thread::spawn(move||{
             match kind{
                 Kind::Camera(index)=>camera(index,source_worker,cancelled.clone(),ready),
-                Kind::Screen(selection)=>screen_capture(selection,source_worker,cancelled.clone(),ready),
+                Kind::Screen(selection)=>screen_capture(selection,source_worker,cancelled.clone(),ready,preview),
             }
             running.store(false,Ordering::Release);
         });
@@ -79,7 +80,7 @@ fn camera(index:u32,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::s
     }
     let _=camera.stop_stream();
 }
-fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>){
+fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,eframe::egui::Context)>){
     let kind=if selection.as_ref().is_some_and(|s|s.window){DesktopCaptureSourceType::Window}else{DesktopCaptureSourceType::Screen};
     #[cfg(target_os="linux")]
     let kind=if selection.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some(){DesktopCaptureSourceType::Generic}else{kind};
@@ -93,12 +94,21 @@ fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc
     if selected.is_none(){let _=ready.send(Err("Sélectionne un écran ou une fenêtre.".into()));return;}
     let callback_stop=stop.clone();
     let mut ready=Some(ready);
+    let mut last_preview=Instant::now()-Duration::from_secs(1);
     capturer.start_capture(selected,move|result|{
         if callback_stop.load(Ordering::Acquire){return;}
         match result{
             Ok(frame)=>{
                 if frame.width()<=0 || frame.height()<=0{return;}
                 if let Some(buffer)=rgb_to_i420(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true,960,540){
+                    if last_preview.elapsed()>Duration::from_millis(180){
+                        if let Some((frames,ctx))=&preview{
+                            if let Some((size,rgb))=crate::media::render_frame(&buffer,VideoRotation::VideoRotation0){
+                                if let Ok(mut map)=frames.lock(){map.insert("local-screen".into(),crate::media::Frame{size,rgb,name:"Mon écran".into(),screen_target:Some(String::new())});}
+                                ctx.request_repaint();last_preview=Instant::now();
+                            }
+                        }
+                    }
                     publish(&source,buffer);
                     if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
                 }

@@ -11,7 +11,7 @@ pub struct Patch{#[prost(string,tag="1")]pub room:String,#[prost(string,tag="2")
 #[derive(Clone,PartialEq,Message)]
 pub struct Query{#[prost(string,tag="1")]pub room:String,#[prost(message,optional,tag="2")]pub query:Option<StateQuery>}
 #[derive(Clone,PartialEq,Message)]
-pub struct StateQuery{#[prost(oneof="Action",tags="1,7,8,9,10,11,12,13,14")]pub action:Option<Action>}
+pub struct StateQuery{#[prost(oneof="Action",tags="1,7,8,9,10,11,12,13,14,16,17,18,19")]pub action:Option<Action>}
 #[derive(Clone,PartialEq,prost::Oneof)]
 pub enum Action{
     #[prost(message,tag="1")]RaiseHand(RaiseHand),
@@ -23,6 +23,10 @@ pub enum Action{
     #[prost(message,tag="12")]UpvoteQuestion(crate::activities::Upvote),
     #[prost(message,tag="13")]AnswerQuestion(crate::activities::Id),
     #[prost(message,tag="14")]DeleteQuestion(crate::activities::Id),
+    #[prost(message,tag="16")]AnnotationPermission(annotation::Permission),
+    #[prost(message,tag="17")]UpsertAnnotation(annotation::Upsert),
+    #[prost(message,tag="18")]RemoveAnnotation(annotation::Remove),
+    #[prost(message,tag="19")]ClearAnnotations(crate::protocol::Empty),
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct RaiseHand{#[prost(bool,tag="1")]pub raised:bool}
@@ -30,12 +34,12 @@ pub struct RaiseHand{#[prost(bool,tag="1")]pub raised:bool}
 const MAX_PATCH:usize=1024*1024;
 const MAX_STATE:usize=96*1024;
 const MAX_ACTIVITIES:usize=192*1024;
-use crate::activities::{self,Completed};
+use crate::{activities::{self,Completed},annotation};
 struct Pending{request:u64,kind:Completed,at:Instant}
 #[derive(Default)]
-struct State{own:String,data:Option<Value>,activities:Option<Value>,pending:Option<Pending>,notice:String}
+struct State{own:String,data:Option<Value>,activities:Option<Value>,annotations:Option<Value>,drafts:annotation::Drafts,pending:Option<Pending>,notice:String}
 #[derive(Default)]
-pub struct Meetings{rooms:BTreeMap<String,State>,next_request:u64,activity_ui:activities::Ui}
+pub struct Meetings{rooms:BTreeMap<String,State>,next_request:u64,activity_ui:activities::Ui,canvas:annotation::Canvas}
 impl Meetings{
     pub fn open(&mut self,room:String,own:String){
         if self.rooms.len()<24||self.rooms.contains_key(&room){self.rooms.insert(room,State{own,..Default::default()});}
@@ -59,9 +63,13 @@ impl Meetings{
                     state.activities=apply_ops(state.activities.as_ref(),&ops,&["polls","questions"],activities_root)
                         .filter(|data|within(data,MAX_ACTIVITIES)&&activities::valid_snapshot(data));
                 }
+                if touches(&ops,&["annotations"]){
+                    state.annotations=apply_ops(state.annotations.as_ref(),&ops,&["annotations"],annotation_root)
+                        .filter(|data|within(data,384*1024)&&annotation::validate(data));
+                }
                 if state.data.is_none(){state.notice="État de réunion non synchronisé.".into();}
             }else{
-                state.data=None;state.activities=None;
+                state.data=None;state.activities=None;state.annotations=None;
                 state.notice="État de réunion non synchronisé.".into();
             }
         }
@@ -78,11 +86,12 @@ impl Meetings{
         for state in self.rooms.values_mut(){
             if state.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(12)){state.pending=None;state.notice="Aucune confirmation du serveur.".into();}
             if state.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
+            state.drafts.tick(ctx);
         }
     }
     fn send(&mut self,room:&str,action:Action,kind:Completed,session:&crate::live::Session){
         let Some(state)=self.rooms.get_mut(room)else{return;};
-        if state.pending.is_some()||!activities::valid_action(&action){return;}
+        if state.pending.is_some()||!activities::valid_action(&action)||!annotation::valid_action(&action){return;}
         self.next_request=self.next_request.wrapping_add(1).max(1);
         let request=self.next_request;
         match session.command(crate::live::Command::MeetingAction{room:room.to_owned(),request,action}){
@@ -90,6 +99,40 @@ impl Meetings{
             Err(e)=>state.notice=e,
         }
     }
+    pub fn public(&mut self,event:&crate::space::PublicIn){
+        if let Some(state)=self.rooms.get_mut(&event.name){
+            if let Some(crate::space::PublicKind::Annotation(e))=event.event.as_ref().and_then(|e|e.kind.as_ref()){
+                if let Some(data)=&state.annotations{state.drafts.event(&event.sender,e,&state.own,data);}
+            }
+        }
+    }
+    pub fn user_left(&mut self,room:&str,user:&str){if let Some(state)=self.rooms.get_mut(room){state.drafts.remove(user);}}
+    pub fn own(&self,room:&str)->Option<&str>{self.rooms.get(room).map(|s|s.own.as_str())}
+    pub fn paint_annotations(&self,ui:&egui::Ui,rect:egui::Rect,room:&str,target:&str){
+        if let Some(state)=self.rooms.get(room){annotation::paint(ui,rect,target,state.annotations.as_ref(),&state.drafts);}
+    }
+    pub fn screen_controls(&mut self,ui:&mut egui::Ui,room:&str,session:&crate::live::Session){
+        let Some(state)=self.rooms.get(room)else{return;};
+        let Some(data)=&state.annotations else{return;};
+        let allowed=annotation::screen(data,&state.own).is_some_and(|s|s.others_allowed);
+        let mut action=None;
+        if ui.add_enabled(state.pending.is_none(),egui::Button::new(if allowed{"Réserver les annotations"}else{"Autoriser les annotations"}).selected(allowed)).clicked(){
+            action=Some(Action::AnnotationPermission(annotation::Permission{allowed:!allowed}));
+        }
+        if ui.add_enabled(state.pending.is_none(),egui::Button::new("Effacer les annotations")).clicked(){action=Some(Action::ClearAnnotations(crate::protocol::Empty{}));}
+        if let Some(a)=action{self.send(room,a,Completed::Other,session);}
+    }
+    pub fn annotation_canvas(&mut self,ui:&mut egui::Ui,texture:&egui::TextureHandle,room:&str,target:&str,session:&crate::live::Session){
+        let Some(state)=self.rooms.get(room)else{return;};
+        let Some(data)=&state.annotations else{
+            ui.small("Annotations non synchronisées.");
+            let size=texture.size_vec2();ui.image((texture.id(),size*(ui.available_width()/size.x).min(600./size.y).min(2.)));
+            return;
+        };
+        let action=self.canvas.ui(ui,texture,room,target,&state.own,data,&state.drafts,state.pending.is_some(),session);
+        if let Some(a)=action{self.send(room,a,Completed::Other,session);}
+    }
+    pub fn reset_canvas(&mut self){self.canvas.reset();}
     pub fn toggle_activities(&mut self,ui:&mut egui::Ui){
         if self.rooms.values().any(|s|s.activities.is_some()){
             if ui.button("Activités").clicked(){self.activity_ui.visible=!self.activity_ui.visible;}
@@ -159,6 +202,7 @@ impl State{
 fn root(value:&Value)->Option<Value>{
     Some(json!({"kind":value.get("kind").cloned().unwrap_or(Value::Null),"raisedHands":value.get("raisedHands")?.clone(),"recording":value.get("recording")?.clone()}))
 }
+fn annotation_root(value:&Value)->Option<Value>{Some(json!({"annotations":value.get("annotations")?.clone()}))}
 fn activities_root(value:&Value)->Option<Value>{Some(json!({"polls":value.get("polls")?.clone(),"questions":value.get("questions")?.clone()}))}
 fn within(value:&Value,limit:usize)->bool{serde_json::to_vec(value).ok().is_some_and(|v|v.len()<=limit)}
 fn valid_state(next:&Value)->bool{

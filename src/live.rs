@@ -41,6 +41,7 @@ pub enum Command {
     EntitySound{id:String,url:String},
     FileToken(u64),
     MeetingAction{room:String,request:u64,action:crate::meeting::Action},
+    AnnotationDraft{room:String,event:crate::annotation::Event},
     ZoneLock{area_id:String,property_id:String,locked:bool},
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
@@ -291,12 +292,17 @@ async fn run(
                 match command {
                     Command::MeetingAction{room,request,action}=>{
                         meeting_queries.retain(|_,(_,_,at)|at.elapsed()<Duration::from_secs(12));
-                        if spaces.active(&room).is_some()&&meeting_queries.len()<24&&!meeting_queries.values().any(|(r,_,_)|r==&room)&&crate::activities::valid_action(&action){
+                        if spaces.active(&room).is_some()&&meeting_queries.len()<24&&!meeting_queries.values().any(|(r,_,_)|r==&room)&&crate::activities::valid_action(&action)&&crate::annotation::valid_action(&action){
                             use crate::meeting::{Query,StateQuery};
                             let id=next_meeting_query;next_meeting_query=if id>=999_999_999{900_000_000}else{id+1};
                             meeting_queries.insert(id,(room.clone(),request,std::time::Instant::now()));
                             outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::Meeting(Query{room,query:Some(StateQuery{action:Some(action)})}))}));
                         }else{notify(tx,ctx,Update::MeetingResult(room,request,false))?;}
+                    }
+                    Command::AnnotationDraft{room,event}=>{
+                        if spaces.active(&room).is_some()&&crate::annotation::valid_event(&event)&&event.encoded_len()<=65536{
+                            outgoing.push(Out::Public(space::PublicOut{name:room,event:Some(space::PublicEvent{kind:Some(space::PublicKind::Annotation(event))})}));
+                        }
                     }
                     Command::ZoneLock{area_id,property_id,locked} if !area_id.is_empty()&&area_id.len()<=128&&!property_id.is_empty()&&property_id.len()<=128=>
                         outgoing.push(Out::SetAreaVariable(AreaVariable{area_id,property_id,key:"lock".into(),value:locked.to_string()})),

@@ -30,6 +30,7 @@ mod avatar_ui;
 mod icons;
 mod meeting;
 mod activities;
+mod annotation;
 mod preferences;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -461,8 +462,8 @@ impl NativeApp {
                     Ok(live::Update::MeetingResult(room,request,ok))=>self.meetings.result(&room,request,ok),
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
-                    Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
-                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);if self.features.chat{self.social.event(event);}},
+                    Ok(live::Update::SpaceUserLeft(user))=>{self.meetings.user_left(&user.name,&user.id);self.social.removed(user);},
+                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);self.meetings.public(&event);if self.features.chat{self.social.event(event);}},
                     Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
                     Ok(live::Update::IceServers(servers))=>self.media.ice(servers),
                     Ok(live::Update::Details(update))=>{
@@ -785,6 +786,7 @@ impl NativeApp {
                     let active=self.media.active_room();
                     let allowed=self.loaded.as_ref().zip(active).is_some_and(|((room,_),space)|zones::hand_allowed(&self.scene,room,space,self.player_px))&&self.social.zone_status!=Some(2);
                     self.meetings.ui(ui,active,allowed,session);
+                    if self.media.sharing_screen(){if let Some(room)=active{self.meetings.screen_controls(ui,room,session);}}
                     if self.features.chat{self.meetings.toggle_activities(ui);}
                 });
             }
@@ -1339,7 +1341,7 @@ impl eframe::App for NativeApp {
                             if ui.small_button("Fermer").clicked(){self.presence.announcements.pop_front();}
                         });
                     }
-                    self.media.video_strip(ui);
+                    self.media.video_strip(ui,&self.meetings);
                     // Current-zone actions are bounded and scroll instead of covering the map.
                     egui::ScrollArea::vertical().id_salt("context-actions").min_scrolled_height(0.).max_height(136.).show(ui,|ui|{
                     let pos = self.location(self.direction);
@@ -1393,6 +1395,7 @@ impl eframe::App for NativeApp {
             self.render_world(ui);
         });
         if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,session);}}
+        if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);}}
         self.desktop_settings(ctx,&scenario);
         self.object_panel(ctx);
         if self.joined{

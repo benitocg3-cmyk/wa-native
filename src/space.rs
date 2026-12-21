@@ -109,7 +109,7 @@ pub struct PublicIn {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PublicEvent {
-    #[prost(oneof="PublicKind",tags="1,2,3,4,5")] pub kind:Option<PublicKind>,
+    #[prost(oneof="PublicKind",tags="1,2,3,4,5,6")] pub kind:Option<PublicKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum PublicKind {
@@ -118,6 +118,7 @@ pub enum PublicKind {
     #[prost(message,tag="1")] Chat(Chat),
     #[prost(message,tag="2")] Typing(Typing),
     #[prost(message,tag="5")] Reaction(Reaction),
+    #[prost(message,tag="6")] Annotation(crate::annotation::Event),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Chat {

@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub struct State{pub mic:bool,pub camera:bool,pub screen:bool}
-pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String}
+pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String,pub(crate) screen_target:Option<String>}
 pub(crate) type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
 pub(crate) enum Command{Peer(p2p::Instruction),Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
 pub(crate) enum Update{Ended,Restart{user:String,connection:Option<String>},Signal{receiver:String,signal:space::WebRtcSignal,screen:bool},Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
@@ -68,8 +68,8 @@ fn validated_server(value:&str)->Result<String,String>{
     Ok(url.to_string())
 }
 struct VideoPublication{track:LocalVideoTrack,capture:capture::Capture}
-async fn publish_video(room:&Room,kind:capture::Kind,screen:bool)->Result<VideoPublication,String>{
-    let capture=capture::Capture::start(kind).await?;
+async fn publish_video(room:&Room,kind:capture::Kind,screen:bool,preview:Option<(Frames,egui::Context)>)->Result<VideoPublication,String>{
+    let capture=capture::Capture::start_preview(kind,preview).await?;
     let track=LocalVideoTrack::create_video_track(if screen{"screen"}else{"camera"},RtcVideoSource::Native(capture.source.clone()));
     let mut options=TrackPublishOptions::default();
     options.source=if screen{TrackSource::Screenshare}else{TrackSource::Camera};
@@ -151,7 +151,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         state.mic=false;
                     }
                     Command::Camera(Some(index)) if camera.is_none()=>{
-                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Camera(index),false)=>result};
+                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Camera(index),false,None)=>result};
                         match result{
                             Ok(p)=>{camera=Some(p);state.camera=true;}
                             Err(e)=>emit(&tx,&ctx,Update::Error(e)),
@@ -159,7 +159,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                     }
                     Command::Camera(None)=>{stop_video(&room,&mut camera).await;state.camera=false;}
                     Command::Screen(Some(selection)) if screen.is_none()=>{
-                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Screen(selection),true)=>result};
+                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Screen(selection),true,Some((frames.clone(),ctx.clone())))=>result};
                         match result{
                             Ok(p)=>{screen=Some(p);state.screen=true;}
                             Err(e)=>emit(&tx,&ctx,Update::Error(e)),
@@ -184,6 +184,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         let key=publication.sid().to_string();
                         if remote.len()>=4 || remote.contains_key(&key){continue;}
                         let output=frames.clone();let ctx=ctx.clone();let key2=key.clone();let name=participant.name();
+                        let screen_target=(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string());
                         let task=tokio::spawn(async move{
                             let mut stream=NativeVideoStream::new(track.rtc_track());
                             let mut last=Instant::now()-Duration::from_secs(1);
@@ -192,7 +193,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                                 let owned;
                                 let i420=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
                                 if let Some((size,rgb))=render_frame(i420,frame.rotation){
-                                    if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone()});}
+                                    if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone(),screen_target:screen_target.clone()});}
                                     ctx.request_repaint();last=Instant::now();
                                 }
                             }
@@ -268,7 +269,8 @@ pub struct MediaUi{
     status:String,
     inputs:Vec<String>,outputs:Vec<String>,input:usize,output:usize,camera_index:u32,
     sources:Vec<capture::SourceInfo>,
-    textures:BTreeMap<String,(String,egui::TextureHandle)>,
+    textures:BTreeMap<String,(String,egui::TextureHandle,Option<String>)>,
+    focused_screen:Option<String>,
 }
 impl MediaUi{
     pub fn private(&mut self,event:space::PrivateIn,ctx:&egui::Context){
@@ -424,8 +426,11 @@ impl MediaUi{
             for (id,frame) in frames{
                 if self.closing{continue;}
                 let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
-                if let Some((name,texture))=self.textures.get_mut(&id){*name=frame.name;texture.set(image,egui::TextureOptions::LINEAR);}
-                else if self.textures.len()<4{self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR)));}
+                if id=="local-screen"&&!self.state.screen{continue;}
+                if let Some((name,texture,target))=self.textures.get_mut(&id){*name=frame.name;*target=frame.screen_target;texture.set(image,egui::TextureOptions::LINEAR);}
+                else if id=="local-screen"||self.textures.keys().filter(|k|k.as_str()!="local-screen").count()<4{
+                    self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR),frame.screen_target));
+                }
             }
         }
         for update in updates{
@@ -463,6 +468,7 @@ impl MediaUi{
             }
             if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}
         }
+        if !self.state.screen{self.textures.remove("local-screen");}
         if self.reported!=self.state&&!self.closing{
             if let Some(room)=self.active.clone(){
                 if session.command(live::Command::MediaState{room,mic:self.state.mic,camera:self.state.camera,screen:self.state.screen}).is_ok(){self.reported=self.state;}
@@ -543,21 +549,43 @@ impl MediaUi{
             self.command(Command::Camera(Some(self.camera_index)));
         }
     }
-    pub fn video_strip(&self,ui:&mut egui::Ui){
+    pub fn sharing_screen(&self)->bool{self.state.screen&&!self.closing}
+    pub fn video_strip(&mut self,ui:&mut egui::Ui,meetings:&crate::meeting::Meetings){
         if !self.textures.is_empty(){
+            let room=self.active_room().map(str::to_owned);
+            let mut focus=None;
             egui::ScrollArea::horizontal().max_height(142.).show(ui,|ui|{
                 ui.horizontal(|ui|{
-                    for (name,texture) in self.textures.values(){
+                    for (id,(name,texture,target)) in &self.textures{
                         ui.vertical(|ui|{
-                            let [w,h]=texture.size();let width=180.;let height=width*h as f32/w.max(1) as f32;
-                            ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(width,height.min(110.))));
+                            let size=texture.size_vec2();let factor=(180./size.x).min(110./size.y);
+                            let response=ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor).sense(egui::Sense::click()));
+                            if let (Some(room),Some(target))=(room.as_deref(),target.as_deref()){
+                                let target=if target.is_empty(){meetings.own(room).unwrap_or("")}else{target};
+                                if !target.is_empty(){meetings.paint_annotations(ui,response.rect,room,target);}
+                                if response.clicked(){focus=Some(id.clone());}
+                            }
                             ui.small(name);
                         });
                     }
                 });
             });
+            if focus.is_some(){self.focused_screen=focus;}
         }
     }
+    pub fn screen_window(&mut self,ctx:&egui::Context,meetings:&mut crate::meeting::Meetings,session:&live::Session){
+        let Some(id)=self.focused_screen.clone()else{return;};
+        let Some(room)=self.active_room().map(str::to_owned)else{self.focused_screen=None;meetings.reset_canvas();return;};
+        let Some((name,texture,Some(target)))=self.textures.get(&id)else{self.focused_screen=None;meetings.reset_canvas();return;};
+        let target=if target.is_empty(){meetings.own(&room).unwrap_or("").to_owned()}else{target.clone()};
+        if target.is_empty(){return;}
+        let mut open=true;
+        egui::Window::new(format!("Partage d’écran · {name}")).id(egui::Id::new("native-screen-share")).open(&mut open).default_width(700.).show(ctx,|ui|{
+            meetings.annotation_canvas(ui,texture,&room,&target,session);
+        });
+        if !open{self.focused_screen=None;meetings.reset_canvas();}
+    }
+
 }
 
 #[cfg(test)]
