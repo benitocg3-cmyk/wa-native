@@ -16,7 +16,7 @@ pub struct Name {
 #[derive(Clone, PartialEq, Message)]
 pub struct Query {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="QueryKind",tags="6,9,13,14,15,16,25")] pub kind:Option<QueryKind>,
+    #[prost(oneof="QueryKind",tags="6,9,13,14,15,16,17,18,19,23,25")] pub kind:Option<QueryKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum QueryKind {
@@ -27,6 +27,10 @@ pub enum QueryKind {
     #[prost(message, tag="15")] Leave(Name),
     #[prost(message,tag="16")] MapStorageJwt(Empty),
     #[prost(message,tag="25")] Meeting(crate::meeting::Query),
+    #[prost(message,tag="17")] RecordingList(crate::recordings::ListQuery),
+    #[prost(message,tag="18")] RecordingDelete(crate::recordings::DeleteQuery),
+    #[prost(message,tag="19")] RecordingSigned(crate::recordings::SignedQuery),
+    #[prost(message,tag="23")] RecordingThumbnails(crate::recordings::ThumbnailsQuery),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Join {
@@ -37,7 +41,7 @@ pub struct Join {
 #[derive(Clone, PartialEq, Message)]
 pub struct Answer {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17,18,26")] pub kind:Option<AnswerKind>,
+    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17,18,19,20,21,24,26")] pub kind:Option<AnswerKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum AnswerKind {
@@ -49,6 +53,10 @@ pub enum AnswerKind {
     #[prost(message,tag="17")] Leave(Empty),
     #[prost(message,tag="18")] MapStorageJwt(StorageJwt),
     #[prost(message,tag="26")] Meeting(Empty),
+    #[prost(message,tag="19")] RecordingList(crate::recordings::ListAnswer),
+    #[prost(message,tag="20")] RecordingDelete(crate::recordings::DeleteAnswer),
+    #[prost(message,tag="21")] RecordingSigned(crate::recordings::SignedAnswer),
+    #[prost(message,tag="24")] RecordingThumbnails(crate::recordings::ThumbnailsAnswer),
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct StorageJwt{#[prost(string,tag="1")] pub jwt:String}

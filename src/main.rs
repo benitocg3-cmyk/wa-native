@@ -32,6 +32,7 @@ mod meeting;
 mod activities;
 mod annotation;
 mod broadcast;
+mod recordings;
 mod preferences;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -64,6 +65,7 @@ struct NativeApp {
     shell:desktop::Shell,
     avatar_picker:avatar_ui::Picker,
     meetings:meeting::Meetings,
+    recordings:recordings::Library,
     preferences:preferences::Preferences,
     features:desktop::Features,
     world: World,
@@ -134,7 +136,7 @@ impl NativeApp {
         let initial_room=preferences.rooms.first().map(|r|r.url.clone()).unwrap_or_default();
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
-            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),preferences,features:desktop::Features::default(),
+            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
@@ -348,7 +350,7 @@ impl NativeApp {
     }
     fn disconnect(&mut self) {
         self.session = None;
-        self.shell.leave();self.matrix.visible=false;self.meetings=meeting::Meetings::default();
+        self.shell.leave();self.matrix.visible=false;self.meetings=meeting::Meetings::default();self.recordings.clear();
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
         self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();self.files.clear();
         self.joined = false;
@@ -459,6 +461,7 @@ impl NativeApp {
                     Ok(live::Update::MatrixAreaGranted(id))=>{if self.features.chat&&self.features.matrix{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=false;self.shell.people=false;}}}},
                     Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
                     Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.zones.broadcast.closed(&name);self.media.leave(&name);},
+                    Ok(live::Update::Recording(request,result))=>self.recordings.result(ctx,request,result),
                     Ok(live::Update::MeetingPatch(patch))=>self.meetings.patch(patch),
                     Ok(live::Update::MeetingResult(room,request,ok))=>self.meetings.result(&room,request,ok),
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
@@ -782,6 +785,7 @@ impl NativeApp {
             if let Some(session)=&self.session{
                 self.meetings.tick(ctx);
                 self.zones.broadcast.ui(ui);
+                if self.account_connected&&ui.button("Enregistrements").clicked(){self.recordings.visible=!self.recordings.visible;}
                 self.media.controls(ui,session);
                 self.media.control_notice(ui);
                 ui.horizontal_wrapped(|ui|{
@@ -1190,7 +1194,7 @@ impl eframe::App for NativeApp {
         if self.join_after_load && self.catalogue.is_some() && self.loaded.is_some() && self.session.is_none(){self.join_after_load=false;self.join(ctx);}
         self.cache.poll(ctx);
         self.poll_live(ctx);
-        self.files.poll(ctx);
+        self.files.poll(ctx);self.recordings.poll(ctx);
         if let Some(at)=self.reconnect_at{
             if Instant::now()>=at&&self.session.is_none(){self.reconnect_at=None;self.join(ctx);}
             else{ctx.request_repaint_after(at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));}
@@ -1405,7 +1409,7 @@ impl eframe::App for NativeApp {
             self.render_world(ui);
         });
         if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,session);}}
-        if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);}}
+        if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);if self.account_connected{self.recordings.ui(ctx,session);}}}
         self.desktop_settings(ctx,&scenario);
         self.object_panel(ctx);
         if self.joined{
