@@ -22,6 +22,7 @@ mod map_audio;
 mod presence;
 mod objects;
 mod files;
+mod property_edit;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -786,7 +787,7 @@ impl NativeApp {
             self.last_view=Some(view);
             if let Some(session)=&self.session{session.viewport(view);}
         }
-        if response.clicked_by(egui::PointerButton::Secondary)||response.double_clicked(){
+        if !self.editor.visible&&(response.clicked_by(egui::PointerButton::Secondary)||response.double_clicked()){
             if let Some(p)=response.interact_pointer_pos(){
                 let target=((p.x-origin.x)/scale.x,(p.y-origin.y)/scale.y);
                 self.click_walk(target,ui.ctx());
@@ -819,6 +820,7 @@ impl NativeApp {
         let mut labels=Vec::new();
         let mut measured=Vec::new();
         let mut hovered:Option<(f32,String)>=None;
+        let mut editor_hovered:Option<(f32,String)>=None;
         let mut nearest:Option<(f32,String)>=None;
         let pointer=response.hover_pos();
         for (index,object) in self.scene.objects.iter().enumerate() {
@@ -834,7 +836,8 @@ impl NativeApp {
                 mesh.add_rect_with_uv(target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.)), Color32::WHITE);
                 let depth=object.y+h as f32+object.depth_offset;
                 draws.push((depth, egui::Shape::mesh(mesh)));
-                if self.joined&&object.interaction.is_some()&&objects::near(object,self.player_px)&&self.scene.can_read_object(object){
+                if self.editor.visible&&pointer.is_some_and(|p|target.contains(p))&&editor_hovered.as_ref().is_none_or(|(d,_)|depth>=*d){editor_hovered=Some((depth,object.id.clone()));}
+                if self.joined&&!self.editor.visible&&object.interaction.is_some()&&objects::near(object,self.player_px)&&self.scene.can_read_object(object){
                     let dx=object.x+w as f32/2.-self.player_px.0;let dy=object.y+h as f32/2.-self.player_px.1;
                     let distance=dx*dx+dy*dy;
                     if nearest.as_ref().is_none_or(|(d,_)|distance<*d){nearest=Some((distance,object.id.clone()));}
@@ -851,6 +854,15 @@ impl NativeApp {
             }
         }
         for (index,size) in measured{self.scene.objects[index].size=size;}
+        if self.editor.visible&&response.clicked_by(egui::PointerButton::Primary){
+            if let Some(p)=response.interact_pointer_pos(){
+                let x=(p.x-origin.x)/scale.x;let y=(p.y-origin.y)/scale.y;
+                if !self.editor.place_at(x,y){
+                    if self.editor.areas_tab(){self.editor.select_area(&self.scene,x,y);}
+                    else if let Some((_,id))=editor_hovered{self.editor.select_object(&self.scene,&id);}
+                }
+            }
+        }
         if let Some((_,id))=hovered{
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             if response.clicked_by(egui::PointerButton::Primary)&&!response.double_clicked(){self.selected_object=Some(id);}
@@ -915,6 +927,18 @@ impl NativeApp {
         draws.sort_by(|a,b| a.0.total_cmp(&b.0));
         for (_,shape) in draws { painter.add(shape); }
         for shape in foreground{painter.add(shape);}
+        if self.editor.visible{
+            if self.editor.areas_tab(){
+                for a in self.scene.areas.iter().take(10000){
+                    let bounds=Rect::from_min_max(point(a.x,a.y),point(a.x+a.width,a.y+a.height));
+                    if rect.intersects(bounds)&&bounds.width()>0.&&bounds.height()>0.{painter.rect_stroke(bounds,0.,egui::Stroke::new(1.0,Color32::from_rgba_unmultiplied(110,200,255,140)),egui::StrokeKind::Inside);}
+                }
+            }
+            if let Some((x,y,w,h))=self.editor.draft_rect(){
+                let bounds=Rect::from_min_max(point(x,y),point(x+w.max(1.),y+h.max(1.)));
+                if rect.intersects(bounds){painter.rect_stroke(bounds,1.,egui::Stroke::new(2.0,Color32::YELLOW),egui::StrokeKind::Inside);}
+            }
+        }
         if animated{ui.ctx().request_repaint_after(Duration::from_millis(32));}
         for (p,name) in labels { painter.text(p+Vec2::new(0.,-tile*0.6),egui::Align2::CENTER_BOTTOM,name,egui::FontId::proportional(11.),Color32::WHITE); }
     }
@@ -1120,7 +1144,7 @@ impl eframe::App for NativeApp {
             if self.matrix.visible{self.matrix.panel(ctx);}
             else if let Some(session)=&self.session{self.social.panel(ctx,session);}
         }
-        if let Some(session)=&self.session{if self.joined{let pos=self.location(self.direction);self.editor.ui(ctx,&self.scene,session,pos.x,pos.y);}}
+        if let Some(session)=&self.session{if self.joined{let pos=self.location(self.direction);self.editor.ui(ctx,&mut self.scene,&self.world,&mut self.cache,session,pos.x,pos.y);}}
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(&self.title);
             if self.remote {
@@ -1154,7 +1178,7 @@ impl eframe::App for NativeApp {
                         });
                     }
                     self.map_audio.ui(ui);
-                    if self.editor.allowed&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’éditeur"}else{"Modifier les zones"}).clicked(){self.editor.visible=!self.editor.visible;}
+                    if self.editor.allowed&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’éditeur"}else{"Modifier la carte"}).clicked(){self.editor.visible=!self.editor.visible;}
                     if self.matrix.connected(){
                         if ui.button(if self.matrix.visible{"Chat de proximité"}else{"Messagerie Matrix"}).clicked(){self.matrix.visible=!self.matrix.visible;self.social.visible=true;}
                         if self.matrix.user.is_some(){
