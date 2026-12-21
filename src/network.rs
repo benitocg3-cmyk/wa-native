@@ -211,7 +211,7 @@ mod tests {
                 let body = if first.starts_with("GET /map?playUri=") {
                     format!(r#"{{"wamUrl":"{expected}/world.wam"}}"#).into_bytes()
                 } else if first.starts_with("GET /world.wam ") {
-                    br#"{"mapUrl":"room.json","entityCollections":[{"url":"collection.json","type":"file"}],"entities":{"desk":{"x":16,"y":16,"prefabRef":{"collectionName":"fixture","id":"desk"}}},"areas":[]}"#.to_vec()
+                    br#"{"mapUrl":"room.json","entityCollections":[{"url":"collection.json","type":"marketplace"}],"entities":{"desk":{"x":16,"y":16,"prefabRef":{"collectionName":"fixture","id":"desk"}}},"areas":[]}"#.to_vec()
                 } else if first.starts_with("GET /room.json ") {
                     br#"{"width":2,"height":2,"orientation":"orthogonal","tilesets":[{"firstgid":1,"image":"tiles.png","tilewidth":16,"tileheight":16,"columns":1}],"layers":[{"type":"tilelayer","width":2,"height":2,"data":[1,1,1,1]}]}"#.to_vec()
                 } else if first.starts_with("GET /collection.json ") {

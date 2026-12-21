@@ -69,7 +69,7 @@ impl Document {
     pub fn instantiate(self, client: &Client, base: &Url, additional_collections: &[String], world: &mut World) -> Scene {
         let mut scene = Scene { areas: self.areas, ..Scene::default() };
         let mut prefabs = BTreeMap::new();
-        let declared = self.entity_collections.into_iter().filter(|s| s.kind == "file").map(|s| s.url);
+        let declared = self.entity_collections.into_iter().filter(|s| matches!(s.kind.as_str(), "file" | "marketplace")).map(|s| s.url);
         for reference in declared.chain(additional_collections.iter().cloned()).take(32) {
             let Ok(url) = resource(base, &reference) else { continue };
             let Ok(collection) = fetch::<Collection>(client, &url) else { continue };
