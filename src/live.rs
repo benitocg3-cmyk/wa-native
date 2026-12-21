@@ -345,7 +345,7 @@ async fn run(
                                     if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
                                     continue;
                                 }
-                                if let Some((request,_))=script_queries.remove(&answer.id){notify(tx,ctx,Update::ScriptReply(request,matches!(answer.kind,Some(space::AnswerKind::ScriptEvent(_))))?;continue;}
+                                if let Some((request,_))=script_queries.remove(&answer.id){notify(tx,ctx,Update::ScriptReply(request,matches!(answer.kind,Some(space::AnswerKind::ScriptEvent(_)))))?;continue;}
                                 if let Some(room)=matrix_queries.remove(&answer.id){
                                     if matches!(answer.kind,Some(space::AnswerKind::MatrixEntered(_))){notify(tx,ctx,Update::MatrixAreaGranted(room))?;}
                                     else{notify(tx,ctx,Update::Notice("Accès au salon Matrix de la zone refusé.".into()))?;}

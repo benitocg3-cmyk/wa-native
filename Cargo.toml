@@ -12,6 +12,7 @@ serde_json = "1"
 url = "2"
 prost = "0.13"
 prost-types = "0.13"
+rodio = { version = "=0.21.1", default-features = false, features = ["playback", "mp3", "mp4", "wav", "flac", "vorbis"] }
 rquickjs = { version = "=0.15.0", default-features = false, features = ["std", "loader"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }

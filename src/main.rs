@@ -18,6 +18,7 @@ mod capture;
 mod zones;
 mod mapedit;
 mod script;
+mod map_audio;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -47,6 +48,7 @@ fn main() -> eframe::Result<()> {
 struct NativeApp {
     world: World,
     script:script::Host,
+    map_audio:map_audio::AudioUi,
     map_url:String,
     account_connected:bool,
     script_path:Option<(u64,std::collections::VecDeque<(i32,i32)>,Instant)>,
@@ -97,7 +99,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(),script:script::Host::default(),map_url:String::new(),account_connected:false,script_path:None,outline:None, player: (2, 2), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),account_connected:false,script_path:None,outline:None, player: (2, 2), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -300,7 +302,7 @@ impl NativeApp {
     }
     fn disconnect(&mut self) {
         self.session = None;
-        self.script.clear();self.script_path=None;self.outline=None;
+        self.script.clear();self.script_path=None;self.outline=None;self.map_audio.clear();
         self.joined = false;
         self.peers.clear();
         self.social.reset();
@@ -680,6 +682,11 @@ impl eframe::App for NativeApp {
             self.script.position(pos,areas,layers);
             for text in self.social.script_messages.drain(..){self.script.dispatch("chat",serde_json::json!(text));}
         }
+        let sound=if self.joined{
+            let p=self.location(self.direction);
+            map_audio::current(&self.world,&self.scene,&self.map_url,p.x as f32,p.y as f32)
+        }else{None};
+        self.map_audio.update(ctx,sound);
         let mut area_exit=None;
         if self.joined{
             if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
@@ -850,6 +857,7 @@ impl eframe::App for NativeApp {
                 if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
                 if self.joined {
                     if let Some(session)=&self.session{self.social.toolbar(ui,session);self.media.ui(ui,session);}
+                    self.map_audio.ui(ui);
                     if self.editor.allowed&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’éditeur"}else{"Modifier les zones"}).clicked(){self.editor.visible=!self.editor.visible;}
                     if self.matrix.connected(){
                         if ui.button(if self.matrix.visible{"Chat de proximité"}else{"Messagerie Matrix"}).clicked(){self.matrix.visible=!self.matrix.visible;self.social.visible=true;}
