@@ -10,12 +10,19 @@ pub struct World {
     pub height: usize,
     pub tiles: Vec<u32>,
     pub obstacles: Vec<bool>,
+    pub tile_width: i32,
+    pub tile_height: i32,
+    pub spawn: (i32, i32),
 }
 
 #[derive(Deserialize)]
 struct TiledMap {
     width: u32,
     height: u32,
+    #[serde(default = "tile_size", rename = "tilewidth")]
+    tile_width: i32,
+    #[serde(default = "tile_size", rename = "tileheight")]
+    tile_height: i32,
     #[serde(default)]
     infinite: bool,
     #[serde(default)]
@@ -28,6 +35,8 @@ struct TiledMap {
 struct Layer {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    name: String,
     #[serde(default = "visible")]
     visible: bool,
     #[serde(default)]
@@ -45,6 +54,7 @@ struct Layer {
 }
 
 fn visible() -> bool { true }
+fn tile_size() -> i32 { 32 }
 
 impl World {
     pub fn demo() -> Self {
@@ -63,7 +73,7 @@ impl World {
                 else if y == 6 { tiles[idx] = 4; }
             }
         }
-        Self { width, height, tiles, obstacles }
+        Self { width, height, tiles, obstacles, tile_width: 32, tile_height: 32, spawn: (2, 2) }
     }
 
     pub fn from_tiled(bytes: &[u8]) -> Result<Self, String> {
@@ -76,7 +86,11 @@ impl World {
             return Err("Dimensions non prises en charge (1 à 512 tuiles par axe).".into());
         }
         let (width, height) = (map.width as usize, map.height as usize);
-        let mut world = Self { width, height, tiles: vec![0; width * height], obstacles: vec![false; width * height] };
+        if !(1..=512).contains(&map.tile_width) || !(1..=512).contains(&map.tile_height) {
+            return Err("Taille de tuile invalide.".into());
+        }
+        let mut world = Self { width, height, tiles: vec![0; width * height], obstacles: vec![false; width * height],
+            tile_width: map.tile_width, tile_height: map.tile_height, spawn: ((width/2) as i32, (height/2) as i32) };
         let mut layer_count = 0;
         world.composite(&map.layers, 0, 0, &mut layer_count)?;
         if layer_count == 0 {
@@ -103,7 +117,11 @@ impl World {
                     let x = x0 + (idx % w) as i64;
                     let y = y0 + (idx / w) as i64;
                     if gid != 0 && x >= 0 && y >= 0 && x < self.width as i64 && y < self.height as i64 {
-                        self.tiles[y as usize * self.width + x as usize] = gid;
+                        if layer.name == "start" {
+                            self.spawn = (x as i32, y as i32);
+                        } else {
+                            self.tiles[y as usize * self.width + x as usize] = gid;
+                        }
                     }
                 }
             }

@@ -21,9 +21,11 @@ struct RoomMetadata {
 pub struct Preview {
     pub name: String,
     pub world: World,
+    pub room_url: String,
+    pub pusher_url: String,
 }
 
-fn validated_url(value: &str) -> Result<Url, String> {
+pub(crate) fn validated_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value.trim()).map_err(|_| "URL invalide.")?;
     let loopback = match url.host() {
         Some(Host::Domain("localhost")) => true,
@@ -40,7 +42,7 @@ fn validated_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-fn metadata_url(base: &str, room: &Url) -> Result<Url, String> {
+pub(crate) fn endpoint(base: &str, path: &str) -> Result<Url, String> {
     let mut base = validated_url(base)?;
     if base.query().is_some() || base.fragment().is_some() {
         return Err("L’URL du pusher ne doit pas contenir de paramètres ni de fragment.".into());
@@ -49,12 +51,16 @@ fn metadata_url(base: &str, room: &Url) -> Result<Url, String> {
         let path = format!("{}/", base.path());
         base.set_path(&path);
     }
-    let mut endpoint = base.join("map").map_err(|_| "Base pusher invalide.")?;
+    base.join(path).map_err(|_| "Base pusher invalide.".into())
+}
+
+fn metadata_url(base: &str, room: &Url) -> Result<Url, String> {
+    let mut endpoint = endpoint(base, "map")?;
     endpoint.query_pairs_mut().append_pair("playUri", room.as_str());
     Ok(endpoint)
 }
 
-fn bytes(response: Response) -> Result<Vec<u8>, String> {
+pub(crate) fn bytes(response: Response) -> Result<Vec<u8>, String> {
     let status = response.status();
     if !status.is_success() {
         return Err(format!("Le serveur a répondu HTTP {status}."));
@@ -71,16 +77,67 @@ fn bytes(response: Response) -> Result<Vec<u8>, String> {
     Ok(buffer)
 }
 
+#[derive(Deserialize)]
+struct FrontConfig {
+    #[serde(rename = "PUSHER_URL")]
+    pusher_url: Option<String>,
+}
+
+fn read_pusher_config(html: &str) -> Option<String> {
+    let (_, tail) = html.split_once("window.env = ")?;
+    let config = serde_json::Deserializer::from_str(tail.trim_start())
+        .into_iter::<FrontConfig>().next()?.ok()?;
+    config.pusher_url
+}
+
+pub(crate) fn resolve_pusher(client: &Client, room: &Url, supplied: &str) -> Result<String, String> {
+    if !supplied.trim().is_empty() {
+        return Ok(validated_url(supplied)?.to_string());
+    }
+    let html = client.get(room.clone()).send().ok()
+        .and_then(|r| bytes(r).ok())
+        .and_then(|data| String::from_utf8(data).ok());
+    let configured = html.as_deref().and_then(read_pusher_config);
+    let base = match configured.as_deref() {
+        Some(value) if !value.is_empty() => room.join(value).map_err(|_| "Configuration pusher invalide.")?,
+        _ => room.join("/").map_err(|_| "Origine invalide.")?,
+    };
+    Ok(validated_url(base.as_str())?.to_string())
+}
+
+#[derive(Deserialize)]
+struct ServerVersion { version: String }
+
+pub(crate) fn api_version(client: &Client, base: &str) -> Result<&'static str, String> {
+    let target = endpoint(base, "server.json")?;
+    let data = bytes(client.get(target).send().map_err(|_| "Version serveur inaccessible.")?)?;
+    let version: ServerVersion = serde_json::from_slice(&data).map_err(|_| "Version serveur inconnue.")?;
+    match version.version.as_str() {
+        "dev" => Ok("dev"),
+        "v1.36.1" | "1.36.1" => Ok("ca56a1da"),
+        _ => Err("Version serveur non encore validée pour le transport natif.".into()),
+    }
+}
+
 pub fn discover(room: &str, pusher: &str) -> Result<Preview, String> {
-    let mut room_url = validated_url(room)?;
+    let room_url = validated_url(room)?;
     if room_url.query().is_some() || room_url.fragment().is_some() {
         return Err("Utilise une URL de salon sans jeton, paramètres ni fragment.".into());
     }
-    let client = Client::builder()
+    let client = http_client()?;
+    let pusher = resolve_pusher(&client, &room_url, pusher)?;
+    discover_inner(&client, room_url, &pusher)
+}
+
+pub(crate) fn http_client() -> Result<Client, String> {
+    Client::builder()
         .timeout(Duration::from_secs(12))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
-        .build().map_err(|_| "Impossible d'initialiser le client HTTP.")?;
+        .build().map_err(|_| "Impossible d'initialiser le client HTTP.".into())
+}
+
+fn discover_inner(client: &Client, mut room_url: Url, pusher: &str) -> Result<Preview, String> {
     for _ in 0..5 {
         let endpoint = metadata_url(pusher, &room_url)?;
         let response = client.get(endpoint.clone()).send()
@@ -108,7 +165,7 @@ pub fn discover(room: &str, pusher: &str) -> Result<Preview, String> {
         let map_url = validated_url(map_url.as_str())?;
         let map_bytes = bytes(client.get(map_url).send().map_err(|_| "Carte inaccessible.")?)?;
         let world = World::from_tiled(&map_bytes)?;
-        return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world });
+        return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world, room_url: room_url.to_string(), pusher_url: pusher.to_owned() });
     }
     Err("Trop de redirections internes.".into())
 }
@@ -148,6 +205,12 @@ mod tests {
         assert_eq!(result.name, "Local fixture");
         assert_eq!(result.world.tiles, vec![1, 2, 3, 4]);
         server.join().unwrap();
+    }
+    #[test]
+    fn reads_inline_config_without_running_javascript() {
+        let html = r#"<script>window.env = {"PUSHER_URL":"/api/","OTHER":"test"} window.capabilities = {}</script>"#;
+        assert_eq!(read_pusher_config(html).as_deref(), Some("/api/"));
+        assert_eq!(read_pusher_config("window.env = fetch('unknown')"), None);
     }
     #[test]
     fn endpoint_keeps_prefix_and_encodes_room() {

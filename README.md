@@ -2,7 +2,7 @@
 
 Client de bureau Rust indépendant, expérimental, conçu pour explorer une interopérabilité avec WorkAdventure sans Electron, Chromium, moteur WebView ni navigateur embarqué.
 
-**Statut : prototype v0.1, pas un remplacement fonctionnel de WorkAdventure.** Aucun résultat RAM n'a encore été mesuré. Les communications temps réel, l'authentification et l'audio/vidéo ne sont pas implémentés.
+**Statut : prototype v0.2, pas un remplacement complet de WorkAdventure.** Le transport anonyme natif est expérimental et testé contre une fixture locale ; le serveur officiel, l’identité OIDC, les textures/collisions distantes, les scripts, le chat et l’audio/vidéo restent à valider ou implémenter. Aucun résultat RAM comparable n’a encore été mesuré.
 
 ## Tester
 
@@ -14,8 +14,10 @@ cargo test
 ```
 
 - **Démonstration locale** : monde de tuiles original, déplacement avec les flèches et collisions locales. Aucun serveur requis.
-- **Aperçu distant** : saisir l'URL de salon et l'adresse de base du pusher correspondant. Le client résout la salle via GET `map?playUri=...`, puis tente de lire une carte Tiled JSON (orthogonale, finie, données de couches sous forme de tableaux). Les couleurs sont un aperçu des identifiants de tuiles, pas les textures réelles.
-- Aucune authentification, permission micro/caméra ni jeton de session demandé. Si une instance exige une authentification ou fournit seulement du WAM, le client signale que ce cas n'est pas encore implémenté.
+- **Aperçu distant** : saisir l'URL de salon ; le pusher est détecté depuis la configuration HTTP de l’instance sans exécuter JavaScript. Un champ optionnel permet de corriger les installations atypiques. Le client résout la salle via GET `map?playUri=...`, puis tente de lire une carte Tiled JSON (orthogonale, finie, données de couches sous forme de tableaux). Les couleurs sont un aperçu des identifiants de tuiles, pas les textures réelles.
+- **Rejoindre en natif (expérimental)** : après l’aperçu, demander une identité anonyme au pusher sélectionné, choisir un avatar par défaut autorisé et échanger des trames WebSocket/Protobuf natives. Présence, entrées/sorties, position et ping/pong sont implémentés ; pas d’audio/vidéo. Les déplacements et collisions distants restent imparfaits.
+- Aucun mot de passe, permission micro/caméra ni jeton personnel demandé. Le jeton anonyme temporaire reste en RAM. Les salles exigeant une connexion OIDC ou un WAM sans carte Tiled ne sont pas encore prises en charge.
+- Protocole expérimental ciblé : `dev` et version amont `v1.36.1` (empreinte API dérivée des sources étiquetées ; à vérifier sur l’image officielle). Les autres versions sont explicitement refusées plutôt que de simuler la compatibilité.
 - HTTPS obligatoire sauf loopback pour le développement; requêtes réseau sur un thread séparé, délais et taille des réponses bornés.
 
 ## Objectif
@@ -25,7 +27,7 @@ Viser **moins de 400 Mo de RAM** en utilisation équivalente à une installation
 - Rendu natif OpenGL par egui/eframe, sans DOM ni JavaScript.
 - Repaint piloté par les interactions et temporisé lors du déplacement.
 - Pas de média actif en arrière-plan.
-- Pas de duplication des textures ni de chargement automatique de pages web.
+- Chargement des métadonnées et lecture de la configuration HTML sans exécuter ou rendre la page web.
 - Le serveur WorkAdventure existant doit pouvoir rester en place; priorité à une compatibilité versionnée plutôt qu'à un fork du serveur.
 
 Voir [architecture et feuille de route](docs/architecture.md) pour les étapes suivantes et [protocole de mesures](docs/benchmark.md).

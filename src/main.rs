@@ -1,12 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod network;
+mod protocol;
+mod live;
 mod world;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 use world::World;
+use std::collections::BTreeMap;
+use protocol::{Position, View};
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -33,6 +37,11 @@ struct NativeApp {
     pending: Option<Receiver<Result<network::Preview, String>>>,
     last_step: Instant,
     memory: String,
+    loaded: Option<(String, String)>,
+    session: Option<live::Session>,
+    joined: bool,
+    player_name: String,
+    peers: BTreeMap<i32, protocol::Peer>,
 }
 
 impl NativeApp {
@@ -45,6 +54,7 @@ impl NativeApp {
             pending: None,
             last_step: Instant::now(),
             memory: memory_usage(),
+            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(),
         }
     }
 
@@ -62,6 +72,8 @@ impl NativeApp {
     }
 
     fn demo(&mut self) {
+        self.disconnect();
+        self.loaded = None;
         self.world = World::demo();
         self.remote = false;
         self.player = (2, 2);
@@ -75,6 +87,8 @@ impl NativeApp {
             Some(Ok(Ok(preview))) => {
                 self.title = preview.name;
                 self.world = preview.world;
+                self.player = self.world.spawn;
+                self.loaded = Some((preview.room_url, preview.pusher_url));
                 self.remote = true;
                 self.status = "Carte chargée · aperçu statique, sans connexion multijoueur".into();
                 self.pending = None;
@@ -91,8 +105,52 @@ impl NativeApp {
         }
     }
 
+    fn disconnect(&mut self) {
+        self.session = None;
+        self.joined = false;
+        self.peers.clear();
+    }
+
+    fn location(&self, direction: i32) -> Position {
+        Position { x: self.player.0 * self.world.tile_width + self.world.tile_width / 2,
+            y: self.player.1 * self.world.tile_height + self.world.tile_height / 2, direction, moving: false }
+    }
+
+    fn join(&mut self, ctx: &egui::Context) {
+        if let Some((room, pusher)) = self.loaded.clone() {
+            let initial = self.location(2);
+            let viewport = View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
+                right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) };
+            self.session = Some(live::start(room, pusher, self.player_name.trim().to_owned(), initial, viewport, ctx.clone()));
+            self.status = "Connexion native expérimentale…".into();
+        }
+    }
+
+    fn poll_live(&mut self) {
+        let mut ended = None;
+        if let Some(session) = self.session.as_ref() {
+            for _ in 0..256 {
+                match session.inbox.try_recv() {
+                    Ok(live::Update::Joined(_id)) => {
+                        self.joined = true;
+                        self.status = "Connecté au salon · présence uniquement ; média non implémenté".into();
+                    }
+                    Ok(live::Update::Enter(peer)) => { self.peers.insert(peer.id, peer); }
+                    Ok(live::Update::Move(peer)) => {
+                        if let Some(old) = self.peers.get_mut(&peer.id) { old.position = peer.position; }
+                    }
+                    Ok(live::Update::Leave(id)) => { self.peers.remove(&id); }
+                    Ok(live::Update::End(reason)) => { ended = Some(reason); break; }
+                    Err(mpsc::TryRecvError::Disconnected) => { ended = Some("Connexion terminée.".into()); break; }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+        }
+        if let Some(reason) = ended { self.disconnect(); self.status = reason; }
+    }
+
     fn move_player(&mut self, ctx: &egui::Context) {
-        if self.remote || ctx.wants_keyboard_input() {
+        if (self.remote && !self.joined) || ctx.wants_keyboard_input() {
             return;
         }
         let delta = ctx.input(|i| {
@@ -106,7 +164,11 @@ impl NativeApp {
             let interval = Duration::from_millis(95);
             if self.last_step.elapsed() >= interval {
                 let candidate = (self.player.0 + delta.0, self.player.1 + delta.1);
-                if self.world.can_walk(candidate.0, candidate.1) { self.player = candidate; }
+                if self.world.can_walk(candidate.0, candidate.1) {
+                    self.player = candidate;
+                    let direction = match delta { (0, -1) => 0, (1, 0) => 1, (0, 1) => 2, _ => 3 };
+                    if let Some(session) = &self.session { session.move_to(self.location(direction)); }
+                }
                 self.last_step = Instant::now();
             }
             ctx.request_repaint_after(Duration::from_millis(32));
@@ -137,7 +199,18 @@ impl NativeApp {
                 painter.rect_filled(Rect::from_min_size(pos, Vec2::new(w - gap, h - gap)), if tile > 10.0 { 2.0 } else { 0.0 }, color);
             }
         }
-        if !self.remote {
+        for peer in self.peers.values() {
+            if let Some(position) = peer.position {
+                let x = position.x as f32 / self.world.tile_width as f32;
+                let y = position.y as f32 / self.world.tile_height as f32;
+                if x < 0.0 || y < 0.0 || x >= self.world.width as f32 || y >= self.world.height as f32 { continue; }
+                let point = origin + Vec2::new(x * tile, y * tile);
+                painter.circle_filled(point, (tile * 0.28).max(2.0), Color32::from_rgb(241, 174, 85));
+                if tile >= 12.0 { painter.text(point + Vec2::new(0.0, -tile * 0.45), egui::Align2::CENTER_BOTTOM,
+                    &peer.name, egui::FontId::proportional(11.0), Color32::WHITE); }
+            }
+        }
+        if !self.remote || self.joined {
             let p = origin + Vec2::new((self.player.0 as f32 + 0.5) * tile, (self.player.1 as f32 + 0.5) * tile);
             let radius = tile * 0.30;
             painter.circle_filled(p, radius, Color32::from_rgb(93, 220, 184));
@@ -149,6 +222,7 @@ impl NativeApp {
 impl eframe::App for NativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
+        self.poll_live();
         self.move_player(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -156,7 +230,7 @@ impl eframe::App for NativeApp {
             ui.horizontal(|ui| {
                 ui.heading("WA Native");
                 ui.separator();
-                ui.label("Prototype 0.1 · moteur de rendu Rust");
+                ui.label("Prototype 0.2 · transport natif expérimental");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("SANS WEBVIEW").color(Color32::from_rgb(93, 220, 184)));
                 });
@@ -169,17 +243,29 @@ impl eframe::App for NativeApp {
             ui.heading("Salle");
             ui.label("URL du salon");
             ui.add(egui::TextEdit::singleline(&mut self.room).hint_text("https://…/@/…").desired_width(f32::INFINITY));
-            ui.label("URL du pusher");
+            ui.label("Pusher (optionnel)");
             ui.add(egui::TextEdit::singleline(&mut self.pusher).hint_text("https://…/").desired_width(f32::INFINITY));
-            ui.label("Adresse de base du service HTTP de ton instance.");
-            let enabled = self.pending.is_none() && !self.room.trim().is_empty() && !self.pusher.trim().is_empty();
+            ui.label("Laisse vide : détection automatique.");
+            let enabled = self.pending.is_none() && self.session.is_none() && !self.room.trim().is_empty();
             if ui.add_enabled(enabled, egui::Button::new("Charger un aperçu")).clicked() {
+                self.loaded = None;
                 self.load(ctx);
             }
             if ui.add_enabled(self.pending.is_none(), egui::Button::new("Démonstration locale")).clicked() {
                 self.demo();
             }
             if self.pending.is_some() { ui.spinner(); }
+            if self.remote && self.loaded.is_some() {
+                ui.separator();
+                ui.label("Nom public de ton avatar");
+                ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24));
+                if self.session.is_none() {
+                    if ui.add_enabled(!self.player_name.trim().is_empty(), egui::Button::new("Rejoindre en natif (expérimental)")).clicked() { self.join(ctx); }
+                } else {
+                    if ui.button("Déconnecter").clicked() { self.disconnect(); self.status = "Déconnecté.".into(); }
+                    ui.label(format!("{} personnes visibles", self.peers.len()));
+                }
+            }
             ui.add_space(6.0);
             ui.separator();
             ui.heading("Session");
@@ -196,7 +282,7 @@ impl eframe::App for NativeApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(&self.title);
             if self.remote {
-                ui.label("Aperçu des identifiants de tuiles. Textures et collisions distantes non intégrées.");
+                ui.label("Aperçu des tuiles · déplacements expérimentaux si connecté ; textures, collisions distantes et média non intégrés.");
             } else {
                 ui.label("Déplace le point vert avec les flèches du clavier.");
             }

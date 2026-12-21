@@ -19,7 +19,7 @@ Le dépôt amont confirme que le desktop est une coque Electron avec un WebConte
 ## Étapes vérifiables
 
 1. **0.1 (ce dépôt)** : fenêtre native, démo locale, découverte HTTP anonyme, aperçu Tiled borné, tests modèle/URL.
-2. **0.2** : choisir une instance de développement autorisée et sa version, vérifier endpoint pusher et empreinte API, implémenter join/leave et mises à jour de position, avec tests et 2 clients interopérant. Sources : [Room.ts](https://github.com/workadventure/workadventure/blob/master/play/src/front/Connection/Room.ts), [RoomConnection.ts](https://github.com/workadventure/workadventure/blob/master/play/src/front/Connection/RoomConnection.ts), [WorkAdventureWebSocket.ts](https://github.com/workadventure/workadventure/blob/master/play/src/front/Connection/WorkAdventureWebSocket.ts), [contrat des messages](https://github.com/workadventure/workadventure/blob/master/messages/protos/messages.proto). À étudier : ws/room, paramètres de session et version, sous-protocole d'auth, enveloppes Protobuf et nonces, reconnexion. Ne pas traiter une connexion WebSocket seule comme une session valide.
+2. **0.2 (en cours)** : découverte automatique du pusher, adaptateur binaire limité et transport anonyme, fixture WebSocket locale. Reste à valider sur l’image officielle auto-hébergée et avec un client officiel, puis la reconnexion, les autres versions et les permissions de salle. Sources : [Room.ts](https://github.com/workadventure/workadventure/blob/master/play/src/front/Connection/Room.ts), [RoomConnection.ts](https://github.com/workadventure/workadventure/blob/master/play/src/front/Connection/RoomConnection.ts), [WorkAdventureWebSocket.ts](https://github.com/workadventure/workadventure/blob/master/play/src/front/Connection/WorkAdventureWebSocket.ts), [contrat des messages](https://github.com/workadventure/workadventure/blob/master/messages/protos/messages.proto). À étudier : ws/room, paramètres de session et version, sous-protocole d'auth, enveloppes Protobuf et nonces, reconnexion. Ne pas traiter une connexion WebSocket seule comme une session valide.
 3. **0.3** : vrai rendu des cartes et personnages autorisés, synchronisation des positions, zones et collisions.
 4. **0.4** : identité, voix de proximité, disponibilité, appels audio; tester les codecs et la mémoire.
 5. **0.5** : vidéo, partage écran et chat; packaging, mises à jour, accès Windows/macOS/Linux.
@@ -30,6 +30,10 @@ Le dépôt amont confirme que le desktop est une coque Electron avec un WebConte
 - Tauri : binaire de distribution plus léger, utilise encore la pile WebView de l'OS et le front web de l'instance. Bonne solution transitoire, pas notre objectif.
 - Fork Electron : faible friction mais Chromium reste présent. Optimiser les fenêtres, le cache et le rendu serait utile si la réécriture s'avère trop coûteuse.
 - Réécrire tout le backend : hors périmètre.
+
+## Compatibilité fonctionnelle sans dépendre d’un salon personnel
+
+La validation cible les versions officielles dans leur environnement de développement reproductible. Les suites incluront le serveur de test, deux clients, cartes Tiled/WAM autorisées, connexion OIDC, présence et médias. Aucun salon du développeur ni identifiant personnel n’est nécessaire. Les interfaces personnalisées et scripts de cartes qui supposent DOM/iframe ne sont pas directement portables : implémenter la WA scripting API dans un moteur isolé et prévoir l’ouverture explicite d’une page externe pour les intégrations web restantes. Le socle natif doit rester utilisable sans charger ce moteur. Ne pas annoncer une parité totale avant la matrice de compatibilité et le benchmark complet.
 
 ## Risques
 
