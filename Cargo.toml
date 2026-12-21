@@ -25,6 +25,7 @@ base64 = "0.22"
 flate2 = "1"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 matrix-sdk = { version = "=0.21.0", default-features = false, features = ["e2e-encryption", "rustls-aws-lc-rs"] }
+matrix-sdk-crypto = { version = "=0.21.0", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 livekit = { version = "=0.15.0", default-features = false, features = ["native", "rustls-tls-webpki-roots", "glib-main-loop"] }
 nokhwa = { version = "=0.10.11", default-features = false, features = ["input-native", "decoding"] }

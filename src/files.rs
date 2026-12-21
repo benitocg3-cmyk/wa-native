@@ -42,7 +42,7 @@ fn spec(base:&str,root:Option<&Url>,link:&str,name:&str)->Result<Spec,String>{
     let name=safe_name(if name.is_empty(){url.path().rsplit('/').next().unwrap_or("")}else{name},kind);
     Ok(Spec{url,name,kind,private})
 }
-struct Preview{size:[usize;2],rgba:Vec<u8>}
+pub(crate) struct Preview{pub size:[usize;2],pub rgba:Vec<u8>}
 struct Data{bytes:Vec<u8>,preview:Option<Preview>}
 fn preview(bytes:&[u8],kind:Kind)->Result<Option<Preview>,String>{
     let Some(format)=kind.image()else{
@@ -63,6 +63,14 @@ fn preview(bytes:&[u8],kind:Kind)->Result<Option<Preview>,String>{
     reader.limits(limits);
     let pixels=reader.decode().map_err(|_|"Image non décodable.")?.into_rgba8();
     Ok(Some(Preview{size:[w as usize,h as usize],rgba:pixels.into_raw()}))
+}
+pub(crate) fn preview_image(bytes:&[u8])->Result<Option<Preview>,String>{
+    let kind=match image::guess_format(bytes).ok(){
+        Some(image::ImageFormat::Png)=>Kind::Png,Some(image::ImageFormat::Jpeg)=>Kind::Jpeg,
+        Some(image::ImageFormat::WebP)=>Kind::Webp,Some(image::ImageFormat::Gif)=>Kind::Gif,
+        Some(image::ImageFormat::Bmp)=>Kind::Bmp,_=>return Ok(None),
+    };
+    preview(bytes,kind)
 }
 fn fetch(spec:Spec,token:Option<String>,cancel:&AtomicBool)->Result<Data,String>{
     let mut url=spec.url;

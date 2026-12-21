@@ -12,6 +12,7 @@ mod auth;
 mod space;
 mod social;
 mod matrix;
+mod matrix_media;
 mod media;
 mod p2p;
 mod capture;
@@ -1186,7 +1187,7 @@ impl eframe::App for NativeApp {
             if Instant::now()>=at&&self.session.is_none(){self.reconnect_at=None;self.join(ctx);}
             else{ctx.request_repaint_after(at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));}
         }
-        self.matrix.poll();
+        self.matrix.poll(ctx);
         if let Some(session)=&self.session{
             if self.joined{
                 self.social.update(ctx,session);
@@ -1309,7 +1310,7 @@ impl eframe::App for NativeApp {
         if self.joined{
             if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;}
             self.script.ui(ctx);
-            if self.features.chat&&self.features.matrix&&self.matrix.visible{self.social.visible=false;self.shell.people=false;self.matrix.panel(ctx);}
+            if self.features.chat&&self.features.matrix&&self.matrix.visible{self.social.visible=false;self.shell.people=false;self.matrix.panel(ctx,self.features.upload);}
             else if self.features.chat&&self.social.visible{self.shell.people=false;if let Some(session)=&self.session{self.social.panel(ctx,session);}}
             else if self.features.people&&self.shell.people{self.people_panel(ctx);}
         }
