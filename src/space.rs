@@ -74,6 +74,9 @@ pub struct User {
     #[prost(bool,tag="11")] pub camera:bool,
     #[prost(bool,tag="12")] pub microphone:bool,
     #[prost(bool,tag="13")] pub screen:bool,
+    #[prost(string,repeated,tag="10")] pub tags:Vec<String>,
+    #[prost(bool,tag="14")] pub megaphone:bool,
+    #[prost(string,tag="16")] pub uuid:String,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct UserChange {
@@ -351,6 +354,9 @@ impl Conversation {
                         "cameraState"|"camera_state"=>current.camera=user.camera,
                         "microphoneState"|"microphone_state"=>current.microphone=user.microphone,
                         "screenSharingState"|"screen_sharing_state"=>current.screen=user.screen,
+                        "tags"=>current.tags=user.tags.clone(),
+                        "megaphoneState"|"megaphone_state"=>current.megaphone=user.megaphone,
+                        "uuid"=>current.uuid=user.uuid.clone(),
                         _=>{}
                     }
                 }

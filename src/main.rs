@@ -28,6 +28,7 @@ mod desktop;
 mod avatar_ui;
 mod icons;
 mod meeting;
+mod activities;
 mod preferences;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -456,7 +457,7 @@ impl NativeApp {
                     Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
                     Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.media.leave(&name);},
                     Ok(live::Update::MeetingPatch(patch))=>self.meetings.patch(patch),
-                    Ok(live::Update::MeetingResult(room,ok))=>self.meetings.result(&room,ok),
+                    Ok(live::Update::MeetingResult(room,request,ok))=>self.meetings.result(&room,request,ok),
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
                     Ok(live::Update::SpaceUserLeft(user))=>self.social.removed(user),
@@ -776,12 +777,14 @@ impl NativeApp {
                 }
             });
             if let Some(session)=&self.session{
+                self.meetings.tick(ctx);
                 self.media.controls(ui,session);
                 self.media.control_notice(ui);
                 ui.horizontal_wrapped(|ui|{
                     let active=self.media.active_room();
                     let allowed=self.loaded.as_ref().zip(active).is_some_and(|((room,_),space)|zones::hand_allowed(&self.scene,room,space,self.player_px))&&self.social.zone_status!=Some(2);
                     self.meetings.ui(ui,active,allowed,session);
+                    if self.features.chat{self.meetings.toggle_activities(ui);}
                 });
             }
         });
@@ -1388,6 +1391,7 @@ impl eframe::App for NativeApp {
             }
             self.render_world(ui);
         });
+        if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,session);}}
         self.desktop_settings(ctx,&scenario);
         self.object_panel(ctx);
         if self.joined{
