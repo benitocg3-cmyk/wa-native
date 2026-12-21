@@ -1,60 +1,113 @@
-//! An original tile preview model; no upstream maps, sprites or engine code.
+//! Native tile data, bounded decoded layers and collision metadata.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
+use std::io::Read;
 
 const MAX_SIDE: u32 = 512;
-const GID_MASK: u32 = 0x0fff_ffff;
+const MAX_CELLS: usize = 2_000_000;
+pub const GID_MASK: u32 = 0x0fff_ffff;
 
 #[derive(Debug, Clone)]
 pub struct World {
     pub width: usize,
     pub height: usize,
-    pub tiles: Vec<u32>,
+    pub tiles: Vec<u32>, // composite fallback
+    pub layers: Vec<Vec<u32>>, // ordered visible layers, flags preserved
     pub obstacles: Vec<bool>,
+    pub collision_gids: Vec<u32>,
+    pub tilesets: Vec<TilesetRef>,
     pub tile_width: i32,
     pub tile_height: i32,
     pub spawn: (i32, i32),
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TilesetRef {
+    pub firstgid: u32,
+    pub source: Option<String>,
+    #[serde(flatten)]
+    pub definition: TilesetDef,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TilesetDef {
+    pub image: Option<String>,
+    #[serde(default)] pub tilewidth: u32,
+    #[serde(default)] pub tileheight: u32,
+    #[serde(default)] pub columns: u32,
+    #[serde(default)] pub tilecount: u32,
+    #[serde(default)] pub margin: u32,
+    #[serde(default)] pub spacing: u32,
+    #[serde(default)] pub tiles: Vec<TileDef>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TileDef {
+    pub id: u32,
+    #[serde(default)] pub properties: Vec<Property>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct Property { pub name: String, pub value: serde_json::Value }
+
 #[derive(Deserialize)]
 struct TiledMap {
     width: u32,
     height: u32,
-    #[serde(default = "tile_size", rename = "tilewidth")]
-    tile_width: i32,
-    #[serde(default = "tile_size", rename = "tileheight")]
-    tile_height: i32,
-    #[serde(default)]
-    infinite: bool,
-    #[serde(default)]
-    orientation: String,
-    #[serde(default)]
-    layers: Vec<Layer>,
+    #[serde(default = "tile_size", rename = "tilewidth")] tile_width: i32,
+    #[serde(default = "tile_size", rename = "tileheight")] tile_height: i32,
+    #[serde(default)] infinite: bool,
+    #[serde(default)] orientation: String,
+    #[serde(default)] layers: Vec<Layer>,
+    #[serde(default)] tilesets: Vec<TilesetRef>,
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum TileData {
+    Array(Vec<u32>),
+    Base64(String),
+}
+#[derive(Deserialize)]
 struct Layer {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default = "visible")]
-    visible: bool,
-    #[serde(default)]
-    width: u32,
-    #[serde(default)]
-    height: u32,
-    #[serde(default)]
-    x: i32,
-    #[serde(default)]
-    y: i32,
-    #[serde(default)]
-    data: Option<Vec<u32>>,
-    #[serde(default)]
-    layers: Vec<Layer>,
+    #[serde(rename = "type")] kind: String,
+    #[serde(default)] name: String,
+    #[serde(default = "visible")] visible: bool,
+    #[serde(default)] width: u32,
+    #[serde(default)] height: u32,
+    #[serde(default)] x: i32,
+    #[serde(default)] y: i32,
+    #[serde(default)] data: Option<TileData>,
+    #[serde(default)] compression: String,
+    #[serde(default)] layers: Vec<Layer>,
+    #[serde(default)] properties: Vec<Property>,
 }
 
 fn visible() -> bool { true }
 fn tile_size() -> i32 { 32 }
+fn property_true(properties: &[Property], name: &str) -> bool {
+    properties.iter().any(|p| p.name == name && p.value.as_bool() == Some(true))
+}
+
+fn decode(data: &TileData, compression: &str, expected: usize) -> Result<Vec<u32>, String> {
+    match data {
+        TileData::Array(a) if a.len() == expected => Ok(a.clone()),
+        TileData::Array(_) => Err("Taille de couche incohérente.".into()),
+        TileData::Base64(b64) => {
+            let b64: String = b64.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+            let raw = STANDARD.decode(b64).map_err(|_| "Couche Base64 invalide.")?;
+            let limit = expected.checked_mul(4).ok_or("Taille de couche incohérente.")?;
+            let mut out = Vec::new();
+            match compression {
+                "" => out = raw,
+                "zlib" => { flate2::read::ZlibDecoder::new(raw.as_slice()).take(limit as u64 + 1).read_to_end(&mut out).map_err(|_| "Zlib invalide.")?; }
+                "gzip" => { flate2::read::GzDecoder::new(raw.as_slice()).take(limit as u64 + 1).read_to_end(&mut out).map_err(|_| "Gzip invalide.")?; }
+                _ => return Err("Compression de carte non prise en charge.".into()),
+            }
+            if out.len() != limit { return Err("Taille de couche décompressée incohérente.".into()); }
+            Ok(out.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        }
+    }
+}
 
 impl World {
     pub fn demo() -> Self {
@@ -73,7 +126,7 @@ impl World {
                 else if y == 6 { tiles[idx] = 4; }
             }
         }
-        Self { width, height, tiles, obstacles, tile_width: 32, tile_height: 32, spawn: (2, 2) }
+        Self { width, height, tiles, obstacles, layers: vec![], collision_gids: vec![], tilesets: vec![], tile_width: 32, tile_height: 32, spawn: (2, 2) }
     }
 
     pub fn from_tiled(bytes: &[u8]) -> Result<Self, String> {
@@ -90,43 +143,78 @@ impl World {
             return Err("Taille de tuile invalide.".into());
         }
         let mut world = Self { width, height, tiles: vec![0; width * height], obstacles: vec![false; width * height],
+            layers: vec![], collision_gids: vec![], tilesets: map.tilesets,
             tile_width: map.tile_width, tile_height: map.tile_height, spawn: ((width/2) as i32, (height/2) as i32) };
-        let mut layer_count = 0;
-        world.composite(&map.layers, 0, 0, &mut layer_count)?;
-        if layer_count == 0 {
-            return Err("Aucune couche de tuiles visible au format tableau JSON.".into());
+        let mut budget = 0;
+        world.composite(&map.layers, 0, 0, true, &mut budget)?;
+        if world.layers.is_empty() {
+            return Err("Aucune couche de tuiles visible.".into());
         }
+        let initial: Vec<_> = world.tilesets.iter().map(|t| (t.firstgid, t.definition.clone())).collect();
+        for (first, def) in initial { world.apply_collisions(first, &def); }
+        world.ensure_spawn();
         Ok(world)
     }
 
-    fn composite(&mut self, layers: &[Layer], dx: i64, dy: i64, count: &mut usize) -> Result<(), String> {
-        for layer in layers.iter().filter(|l| l.visible) {
+    fn composite(&mut self, layers: &[Layer], dx: i64, dy: i64, parent_visible: bool, budget: &mut usize) -> Result<(), String> {
+        for layer in layers {
             let x0 = dx + i64::from(layer.x);
             let y0 = dy + i64::from(layer.y);
+            let visible = parent_visible && layer.visible;
             if layer.kind == "group" {
-                self.composite(&layer.layers, x0, y0, count)?;
+                self.composite(&layer.layers, x0, y0, visible, budget)?;
             } else if layer.kind == "tilelayer" {
-                let data = layer.data.as_ref().ok_or("Couche encodée ou compressée non prise en charge.")?;
+                let start = layer.name == "start" || property_true(&layer.properties, "start");
+                let collision_layer = property_true(&layer.properties, "collides");
+                // Hidden start/collision layers remain meaningful for movement.
+                if !visible && !start && !collision_layer { continue; }
+                let data = layer.data.as_ref().ok_or("Couche de tuiles sans données.")?;
                 let (w, h) = (layer.width as usize, layer.height as usize);
-                if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize || data.len() != w * h {
+                if w == 0 || h == 0 || w > MAX_SIDE as usize || h > MAX_SIDE as usize {
                     return Err("Dimensions de couche incohérentes.".into());
                 }
-                *count += 1;
+                *budget += w * h + self.width * self.height;
+                if *budget > MAX_CELLS { return Err("Trop de données de couches (limite mémoire).".into()); }
+                let data = decode(data, &layer.compression, w * h)?;
+                let mut render_layer = vec![0; self.width * self.height];
                 for (idx, &raw_gid) in data.iter().enumerate() {
                     let gid = raw_gid & GID_MASK;
                     let x = x0 + (idx % w) as i64;
                     let y = y0 + (idx / w) as i64;
                     if gid != 0 && x >= 0 && y >= 0 && x < self.width as i64 && y < self.height as i64 {
-                        if layer.name == "start" {
-                            self.spawn = (x as i32, y as i32);
-                        } else {
-                            self.tiles[y as usize * self.width + x as usize] = gid;
+                        let dst = y as usize * self.width + x as usize;
+                        if start { self.spawn = (x as i32, y as i32); }
+                        if collision_layer { self.obstacles[dst] = true; }
+                        if visible && !start {
+                            render_layer[dst] = raw_gid;
+                            self.tiles[dst] = gid;
                         }
                     }
                 }
+                if visible && !start { self.layers.push(render_layer); }
             }
         }
         Ok(())
+    }
+
+    pub fn apply_collisions(&mut self, firstgid: u32, definition: &TilesetDef) {
+        let mut blocked: Vec<u32> = definition.tiles.iter().filter(|t| property_true(&t.properties, "collides"))
+            .filter_map(|t| firstgid.checked_add(t.id)).collect();
+        blocked.sort_unstable();
+        blocked.dedup();
+        for layer in &self.layers {
+            for (idx, gid) in layer.iter().enumerate() {
+                if blocked.binary_search(&(gid & GID_MASK)).is_ok() { self.obstacles[idx] = true; }
+            }
+        }
+        self.collision_gids.extend(blocked);
+    }
+
+    pub fn ensure_spawn(&mut self) {
+        if self.can_walk(self.spawn.0, self.spawn.1) { return; }
+        if let Some(idx) = self.tiles.iter().enumerate().find(|(i, gid)| **gid != 0 && !self.obstacles[*i]).map(|(i, _)| i) {
+            self.spawn = ((idx % self.width) as i32, (idx / self.width) as i32);
+        }
     }
 
     pub fn can_walk(&self, x: i32, y: i32) -> bool {
@@ -141,19 +229,28 @@ mod tests {
     #[test]
     fn demo_boundaries_and_furniture() {
         let w = World::demo();
-        assert!(w.can_walk(2, 2));
-        assert!(!w.can_walk(0, 0));
-        assert!(!w.can_walk(3, 3));
-        assert!(!w.can_walk(-1, 2));
+        assert!(w.can_walk(2, 2)); assert!(!w.can_walk(0, 0));
+        assert!(!w.can_walk(3, 3)); assert!(!w.can_walk(-1, 2));
     }
-
     #[test]
-    fn reads_visible_layers_and_removes_flip_bits() {
+    fn preserves_layers_and_flip_bits() {
         let json = br#"{"width":2,"height":2,"orientation":"orthogonal","layers":[{"type":"tilelayer","width":2,"height":2,"data":[1,2,3,4]},{"type":"tilelayer","width":2,"height":2,"data":[0,2147483653,0,0]}]}"#;
         let w = World::from_tiled(json).unwrap();
         assert_eq!(w.tiles, vec![1, 5, 3, 4]);
+        assert_eq!(w.layers[1][1], 2147483653);
     }
-
+    #[test]
+    fn reads_collision_and_hidden_spawn() {
+        let json = br#"{"width":2,"height":2,"orientation":"orthogonal","tilesets":[{"firstgid":1,"tiles":[{"id":1,"properties":[{"name":"collides","value":true}]}]}],"layers":[{"type":"tilelayer","width":2,"height":2,"data":[1,2,1,1]},{"type":"tilelayer","name":"start","visible":false,"width":2,"height":2,"data":[1,0,0,0]}]}"#;
+        let w = World::from_tiled(json).unwrap();
+        assert_eq!(w.spawn, (0,0)); assert!(!w.can_walk(1,0)); assert!(w.can_walk(0,0));
+    }
+    #[test]
+    fn base64_and_bounded_gzip() {
+        let data = TileData::Base64(STANDARD.encode([1,0,0,0,2,0,0,0]));
+        assert_eq!(decode(&data,"",2).unwrap(), vec![1,2]);
+        assert!(decode(&data,"",1).is_err());
+    }
     #[test]
     fn rejects_dimension_and_data_errors() {
         assert!(World::from_tiled(br#"{"width":99999,"height":2,"orientation":"orthogonal"}"#).is_err());

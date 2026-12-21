@@ -4,6 +4,8 @@ mod network;
 mod protocol;
 mod live;
 mod world;
+mod assets;
+mod benchmark;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Stroke, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -36,7 +38,11 @@ struct NativeApp {
     status: String,
     pending: Option<Receiver<Result<network::Preview, String>>>,
     last_step: Instant,
-    memory: String,
+    meter: benchmark::Meter,
+    atlases: Vec<assets::Atlas>,
+    missing_atlases: usize,
+    wam_base_only: bool,
+    zoom: f32,
     loaded: Option<(String, String)>,
     session: Option<live::Session>,
     joined: bool,
@@ -53,7 +59,7 @@ impl NativeApp {
             status: "Hors ligne · aucun serveur contacté".into(),
             pending: None,
             last_step: Instant::now(),
-            memory: memory_usage(),
+            meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, wam_base_only: false, zoom: 1.0,
             loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(),
         }
     }
@@ -74,6 +80,10 @@ impl NativeApp {
     fn demo(&mut self) {
         self.disconnect();
         self.loaded = None;
+        self.atlases.clear();
+        self.missing_atlases = 0;
+        self.wam_base_only = false;
+        self.zoom = 1.0;
         self.world = World::demo();
         self.remote = false;
         self.player = (2, 2);
@@ -81,12 +91,17 @@ impl NativeApp {
         self.status = "Hors ligne · aucun serveur contacté".into();
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let result = self.pending.as_ref().map(Receiver::try_recv);
         match result {
             Some(Ok(Ok(preview))) => {
                 self.title = preview.name;
                 self.world = preview.world;
+                self.atlases.clear();
+                self.atlases = preview.atlases.into_iter().map(|a| a.upload(ctx)).collect();
+                self.missing_atlases = preview.missing_atlases;
+                self.wam_base_only = preview.wam_base_only;
+                self.zoom = 1.0;
                 self.player = self.world.spawn;
                 self.loaded = Some((preview.room_url, preview.pusher_url));
                 self.remote = true;
@@ -179,24 +194,58 @@ impl NativeApp {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (_, painter) = ui.allocate_painter(available, egui::Sense::hover());
         let rect = painter.clip_rect();
-        let tile = ((rect.width() - 24.0) / self.world.width as f32)
-            .min((rect.height() - 24.0) / self.world.height as f32).max(0.1);
+        let tile = (((rect.width() - 24.0) / self.world.width as f32)
+            .min((rect.height() - 24.0) / self.world.height as f32).max(0.1) * self.zoom).max(0.1);
         let extent = Vec2::new(self.world.width as f32 * tile, self.world.height as f32 * tile);
-        let origin = rect.center() - extent / 2.0;
-        // For tiny previews, draw a bounded subsampling grid instead of hundreds
-        // of thousands of individual shapes every time the window is repainted.
-        let pixel_stride = ((1.0 / tile).ceil() as usize).max(1);
-        let shape_stride = ((self.world.tiles.len() as f32 / 40_000.0).sqrt().ceil() as usize).max(1);
-        let stride = pixel_stride.max(shape_stride);
-        for y in (0..self.world.height).step_by(stride) {
-            for x in (0..self.world.width).step_by(stride) {
-                let gid = self.world.tiles[y * self.world.width + x];
-                let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile);
-                let w = (stride.min(self.world.width - x)) as f32 * tile;
-                let h = (stride.min(self.world.height - y)) as f32 * tile;
-                let gap = if tile >= 10.0 { 0.6 } else { 0.0 };
-                let color = tile_color(gid, self.remote);
-                painter.rect_filled(Rect::from_min_size(pos, Vec2::new(w - gap, h - gap)), if tile > 10.0 { 2.0 } else { 0.0 }, color);
+        let origin = if self.zoom <= 1.0 { rect.center() - extent / 2.0 } else {
+            rect.center() - Vec2::new((self.player.0 as f32 + 0.5) * tile, (self.player.1 as f32 + 0.5) * tile)
+        };
+        let x1 = ((rect.left() - origin.x) / tile).floor().max(0.0) as usize;
+        let y1 = ((rect.top() - origin.y) / tile).floor().max(0.0) as usize;
+        let x2 = (((rect.right() - origin.x) / tile).ceil().max(0.0) as usize).min(self.world.width);
+        let y2 = (((rect.bottom() - origin.y) / tile).ceil().max(0.0) as usize).min(self.world.height);
+        let shape_stride = (((x2.saturating_sub(x1) * y2.saturating_sub(y1)) as f32 / 40_000.0).sqrt().ceil() as usize).max(1);
+        let stride = ((1.0 / tile).ceil() as usize).max(1).max(shape_stride);
+        if !self.remote || self.atlases.is_empty() || stride > 1 {
+            let mut mesh = egui::Mesh::default();
+            for y in (y1..y2).step_by(stride) {
+                for x in (x1..x2).step_by(stride) {
+                    let gid = self.world.tiles[y*self.world.width+x];
+                    let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile);
+                    let size = Vec2::new(stride.min(self.world.width - x) as f32 * tile,
+                        stride.min(self.world.height - y) as f32 * tile);
+                    mesh.add_colored_rect(Rect::from_min_size(pos,size), tile_color(gid,self.remote));
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        } else {
+            // Batch quads per atlas and per visible layer, preserving layer order.
+            for layer in &self.world.layers {
+                let mut meshes: Vec<egui::Mesh> = self.atlases.iter().map(|atlas|
+                    egui::Mesh::with_texture(atlas.texture.id())).collect();
+                let mut fallback = egui::Mesh::default();
+                for y in y1..y2 {
+                    for x in x1..x2 {
+                        let raw = layer[y*self.world.width+x];
+                        if raw & world::GID_MASK == 0 { continue; }
+                        let pos = origin + Vec2::new(x as f32 * tile, y as f32 * tile);
+                        let quad = Rect::from_min_size(pos,Vec2::splat(tile));
+                        if let Some((index,uv)) = self.atlases.iter().enumerate().rev()
+                            .find_map(|(i,atlas)| atlas.layout.uv_corners(raw).map(|uv| (i,uv))) {
+                            let mesh = &mut meshes[index];
+                            let offset = mesh.vertices.len() as u32;
+                            let points = [quad.left_top(), quad.right_top(), quad.right_bottom(), quad.left_bottom()];
+                            for (point, uv) in points.into_iter().zip(uv) {
+                                mesh.vertices.push(egui::epaint::Vertex { pos: point, uv, color: Color32::WHITE });
+                            }
+                            mesh.indices.extend([offset,offset+1,offset+2,offset,offset+2,offset+3]);
+                        } else { fallback.add_colored_rect(quad,tile_color(raw & world::GID_MASK,true)); }
+                    }
+                }
+                if !fallback.indices.is_empty() { painter.add(egui::Shape::mesh(fallback)); }
+                for mesh in meshes {
+                    if !mesh.indices.is_empty() { painter.add(egui::Shape::mesh(mesh)); }
+                }
             }
         }
         for peer in self.peers.values() {
@@ -221,16 +270,23 @@ impl NativeApp {
 
 impl eframe::App for NativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll();
+        self.poll(ctx);
         self.poll_live();
         self.move_player(ctx);
+        let scenario = if self.pending.is_some() { "loading" } else if self.joined { "native-room-no-media" }
+            else if self.remote { "map-preview" } else { "local-demo" };
+        if self.meter.running() && !self.meter.same_scenario(scenario) {
+            self.meter.stop();
+        }
+        self.meter.tick();
+        if self.meter.running() { ctx.request_repaint_after(Duration::from_secs(1)); }
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.heading("WA Native");
                 ui.separator();
-                ui.label("Prototype 0.2 · transport natif expérimental");
+                ui.label("Prototype 0.3 · rendu natif et benchmark");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new("SANS WEBVIEW").color(Color32::from_rgb(93, 220, 184)));
                 });
@@ -239,6 +295,7 @@ impl eframe::App for NativeApp {
         });
 
         egui::SidePanel::left("connection").resizable(true).default_width(260.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(12.0);
             ui.heading("Salle");
             ui.label("URL du salon");
@@ -274,15 +331,36 @@ impl eframe::App for NativeApp {
             ui.add_space(8.0);
             ui.separator();
             ui.heading("Mémoire");
-            ui.label(&self.memory);
-            if ui.button("Actualiser la mesure").clicked() { self.memory = memory_usage(); }
-            ui.label("Objectif à vérifier : moins de 400 Mo à scénario identique.");
+            if let Some(bytes) = self.meter.current { ui.label(format!("{:.1} Mio (RSS)", benchmark::mib(bytes))); }
+            else { ui.label("Mesure indisponible sur ce système."); }
+            if ui.button("Actualiser").clicked() { self.meter.refresh(); }
+            if self.meter.running() {
+                ui.add(egui::ProgressBar::new(self.meter.seconds() as f32 / 60.0).show_percentage());
+                if ui.button("Annuler").clicked() { self.meter.stop(); }
+            } else if ui.add_enabled(scenario != "loading", egui::Button::new("Mesurer pendant 60 s")).clicked() {
+                self.meter.start(scenario.to_owned());
+            }
+            if let Some((median, peak)) = self.meter.summary() {
+                ui.label(format!("Médiane : {:.1} Mio", benchmark::mib(median)));
+                ui.label(format!("Pic : {:.1} Mio · {} mesures", benchmark::mib(peak), self.meter.count()));
+            }
+            if self.meter.finished() && ui.button("Copier CSV").clicked() {
+                ctx.copy_text(self.meter.csv());
+            }
+            ui.label("RSS du seul processus natif, pas la VRAM. Aucun envoi de données.");
+            });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(&self.title);
             if self.remote {
-                ui.label("Aperçu des tuiles · déplacements expérimentaux si connecté ; textures, collisions distantes et média non intégrés.");
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} atlas chargés · {} manquants", self.atlases.len(), self.missing_atlases));
+                    ui.add(egui::Slider::new(&mut self.zoom, 1.0..=4.0).text("Zoom"));
+                });
+                if self.wam_base_only { ui.label("WAM : carte de base uniquement (entités et zones non intégrées)."); }
+                if self.missing_atlases > 0 { ui.label("Atlas non pris en charge : couleurs de remplacement."); }
+                ui.label("Présence expérimentale · collisions simples · pas d’audio/vidéo.");
             } else {
                 ui.label("Déplace le point vert avec les flèches du clavier.");
             }
@@ -307,16 +385,3 @@ fn tile_color(gid: u32, remote: bool) -> Color32 {
     Color32::from_rgb(48 + ((hash >> 16) & 127) as u8, 48 + ((hash >> 8) & 127) as u8, 48 + (hash & 127) as u8)
 }
 
-fn memory_usage() -> String {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-            if let Some(kib) = status.lines().find(|line| line.starts_with("VmRSS:"))
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|value| value.parse::<f64>().ok()) {
-                return format!("RSS du processus : {:.1} Mio", kib / 1024.0);
-            }
-        }
-    }
-    "Mesurer la mémoire du processus avec les outils du système.".into()
-}

@@ -2,7 +2,7 @@
 
 Client de bureau Rust indépendant, expérimental, conçu pour explorer une interopérabilité avec WorkAdventure sans Electron, Chromium, moteur WebView ni navigateur embarqué.
 
-**Statut : prototype v0.2, pas un remplacement complet de WorkAdventure.** Le transport anonyme natif est expérimental et testé contre une fixture locale ; le serveur officiel, l’identité OIDC, les textures/collisions distantes, les scripts, le chat et l’audio/vidéo restent à valider ou implémenter. Aucun résultat RAM comparable n’a encore été mesuré.
+**Statut : prototype v0.3, pas un remplacement complet de WorkAdventure.** Le transport anonyme natif est expérimental et testé contre une fixture locale ; le serveur officiel, l’identité OIDC, les avatars complets, les zones et entités WAM, les scripts, le chat et l’audio/vidéo restent à valider ou implémenter. Aucun résultat RAM comparable n’a encore été mesuré.
 
 ## Tester
 
@@ -14,11 +14,15 @@ cargo test
 ```
 
 - **Démonstration locale** : monde de tuiles original, déplacement avec les flèches et collisions locales. Aucun serveur requis.
-- **Aperçu distant** : saisir l'URL de salon ; le pusher est détecté depuis la configuration HTTP de l’instance sans exécuter JavaScript. Un champ optionnel permet de corriger les installations atypiques. Le client résout la salle via GET `map?playUri=...`, puis tente de lire une carte Tiled JSON (orthogonale, finie, données de couches sous forme de tableaux). Les couleurs sont un aperçu des identifiants de tuiles, pas les textures réelles.
-- **Rejoindre en natif (expérimental)** : après l’aperçu, demander une identité anonyme au pusher sélectionné, choisir un avatar par défaut autorisé et échanger des trames WebSocket/Protobuf natives. Présence, entrées/sorties, position et ping/pong sont implémentés ; pas d’audio/vidéo. Les déplacements et collisions distants restent imparfaits.
-- Aucun mot de passe, permission micro/caméra ni jeton personnel demandé. Le jeton anonyme temporaire reste en RAM. Les salles exigeant une connexion OIDC ou un WAM sans carte Tiled ne sont pas encore prises en charge.
+- **Aperçu distant** : saisir l'URL de salon ; le pusher est détecté depuis la configuration HTTP de l’instance sans exécuter JavaScript. Un champ optionnel permet de corriger les installations atypiques. Le client résout la salle via GET `map?playUri=...`, puis tente de lire une carte Tiled JSON (orthogonale, finie, données de couches sous forme de tableaux). Les atlas PNG/JPEG/WebP intégrés ou référencés par JSON sont chargés si compatibles, avec rendu par lots et culling ; une couleur de remplacement apparaît pour une texture manquante. Couches Base64/zlib/gzip prises en charge. La carte de base des WAM peut être résolue, sans leurs entités et zones.
+- **Rejoindre en natif (expérimental)** : après l’aperçu, demander une identité anonyme au pusher sélectionné, choisir un avatar par défaut autorisé et échanger des trames WebSocket/Protobuf natives. Présence, entrées/sorties, position et ping/pong sont implémentés ; pas d’audio/vidéo. Les déplacements restent expérimentaux ; les propriétés de collision simples sont traitées, pas toutes les règles serveur et zones.
+- Aucun mot de passe, permission micro/caméra ni jeton personnel demandé. Le jeton anonyme temporaire reste en RAM. Les salles exigeant une connexion OIDC ne sont pas encore prises en charge.
 - Protocole expérimental ciblé : `dev` et version amont `v1.36.1` (empreinte API dérivée des sources étiquetées ; à vérifier sur l’image officielle). Les autres versions sont explicitement refusées plutôt que de simuler la compatibilité.
 - HTTPS obligatoire sauf loopback pour le développement; requêtes réseau sur un thread séparé, délais et taille des réponses bornés.
+
+## Exécutable et mesure
+
+Les builds release sont disponibles dans GitHub Actions sous les archives `wa-native-Windows`, `wa-native-Linux`, `wa-native-macOS`. Chaque archive contient l'exécutable et le guide [TESTER.md](TESTER.md). Le benchmark intégré relève la mémoire résidente durant 60 secondes (Windows/Linux/macOS), affiche médiane/pic et copie le CSV. Le script Windows optionnel permet de mesurer l'arbre de processus d'Electron avec la même métrique. Les textes, données de session et résultats ne sont pas envoyés.
 
 ## Objectif
 

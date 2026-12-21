@@ -24,10 +24,19 @@ jobs:
         run: cargo test --all-targets
       - name: Compile release
         run: cargo build --release
+      - name: Package executable and test instructions
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp target/release/wa-native.exe dist/
+            cp scripts/measure-process-tree.ps1 dist/
+          else
+            cp target/release/wa-native dist/
+          fi
+          cp TESTER.md dist/
       - uses: actions/upload-artifact@v4
         with:
           name: wa-native-${{ runner.os }}
-          path: |
-            target/release/wa-native
-            target/release/wa-native.exe
+          path: dist/
           if-no-files-found: error

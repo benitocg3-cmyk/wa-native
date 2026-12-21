@@ -23,6 +23,9 @@ pub struct Preview {
     pub world: World,
     pub room_url: String,
     pub pusher_url: String,
+    pub atlases: Vec<crate::assets::AtlasPayload>,
+    pub missing_atlases: usize,
+    pub wam_base_only: bool,
 }
 
 pub(crate) fn validated_url(value: &str) -> Result<Url, String> {
@@ -156,16 +159,28 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str) -> Result<Pr
             room_url = validated_url(redirected.as_str())?;
             continue;
         }
+        let mut wam_base_only = false;
         let map_url = match meta.map_url {
-            Some(url) if !url.is_empty() => url,
-            _ if meta.wam_url.is_some() => return Err("Cette instance fournit une carte WAM sans carte Tiled directement accessible.".into()),
+            Some(url) if !url.is_empty() => room_url.join(&url).map_err(|_| "URL de la carte invalide.")?,
+            _ if meta.wam_url.is_some() => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Wam { map_url: String }
+                wam_base_only = true;
+                let wam = room_url.join(&meta.wam_url.unwrap()).map_err(|_| "URL WAM invalide.")?;
+                let wam = validated_url(wam.as_str())?;
+                let data = bytes(client.get(wam.clone()).send().map_err(|_| "WAM inaccessible.")?)?;
+                let file: Wam = serde_json::from_slice(&data).map_err(|_| "WAM incompatible.")?;
+                wam.join(&file.map_url).map_err(|_| "Carte WAM invalide.")?
+            }
             _ => return Err("Aucune carte Tiled exposée par le pusher.".into()),
         };
-        let map_url = room_url.join(&map_url).map_err(|_| "URL de la carte invalide.")?;
         let map_url = validated_url(map_url.as_str())?;
-        let map_bytes = bytes(client.get(map_url).send().map_err(|_| "Carte inaccessible.")?)?;
-        let world = World::from_tiled(&map_bytes)?;
-        return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world, room_url: room_url.to_string(), pusher_url: pusher.to_owned() });
+        let map_bytes = bytes(client.get(map_url.clone()).send().map_err(|_| "Carte inaccessible.")?)?;
+        let mut world = World::from_tiled(&map_bytes)?;
+        let (atlases, missing_atlases) = crate::assets::load(client, &map_url, &mut world);
+        return Ok(Preview { name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
+            room_url: room_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, wam_base_only });
     }
     Err("Trop de redirections internes.".into())
 }
@@ -173,6 +188,46 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str) -> Result<Pr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolves_wam_and_renders_atlas_assets_from_local_fixture() {
+        use std::{io::{BufRead, BufReader, Cursor, Write}, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let expected = base.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" { break; }
+                }
+                drop(reader);
+                let body = if first.starts_with("GET /map?playUri=") {
+                    format!(r#"{{"wamUrl":"{expected}/world.wam"}}"#).into_bytes()
+                } else if first.starts_with("GET /world.wam ") {
+                    br#"{"mapUrl":"room.json"}"#.to_vec()
+                } else if first.starts_with("GET /room.json ") {
+                    br#"{"width":2,"height":2,"orientation":"orthogonal","tilesets":[{"firstgid":1,"image":"tiles.png","tilewidth":16,"tileheight":16,"columns":1}],"layers":[{"type":"tilelayer","width":2,"height":2,"data":[1,1,1,1]}]}"#.to_vec()
+                } else {
+                    assert!(first.starts_with("GET /tiles.png "));
+                    let mut image = Cursor::new(Vec::new());
+                    image::DynamicImage::new_rgba8(16, 16).write_to(&mut image, image::ImageFormat::Png).unwrap();
+                    image.into_inner()
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                socket.write_all(&body).unwrap();
+            }
+        });
+        let result = discover(&format!("{base}/_/global/room"), &base).unwrap();
+        assert!(result.wam_base_only);
+        assert_eq!(result.atlases.len(), 1);
+        assert_eq!(result.atlases[0].rgba.len(), 1024);
+        server.join().unwrap();
+    }
     #[test]
     fn resolves_and_loads_a_local_fixture() {
         use std::{io::{BufRead, BufReader, Write}, net::TcpListener};

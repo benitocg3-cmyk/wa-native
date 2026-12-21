@@ -1,6 +1,6 @@
 [package]
 name = "wa-native"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Experimental native desktop client for interoperating with WorkAdventure"
 
@@ -15,6 +15,10 @@ tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", features = ["sink"] }
 uuid = { version = "1", features = ["v4"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+flate2 = "1"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 
 [profile.release]
 opt-level = 2
