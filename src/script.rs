@@ -82,7 +82,7 @@ pub enum Action{
     Log{message:String},
     Navigate{url:String,external:bool},
     Layer{name:String,visible:bool},
-    Move{request:u64,x:f64,y:f64,teleport:bool},
+    Move{request:u64,x:f64,y:f64,teleport:bool,#[serde(default)]speed:Option<f64>},
     Outline{#[serde(default)]r:f64,#[serde(default)]g:f64,#[serde(default)]b:f64,#[serde(default)]remove:bool},
 }
 fn drain(ctx:&Ctx<'_>)->rquickjs::Result<Vec<Action>>{
@@ -219,7 +219,9 @@ impl Host{
         let reason=if self.position.is_none(){"initial"}else{"move"};
         let p=(pos.x,pos.y,pos.direction,pos.moving);
         if self.position!=Some(p){
-            self.dispatch("move",json!({"x":pos.x,"y":pos.y,"direction":pos.direction,"moving":pos.moving}));
+            let direction=match pos.direction{0=>"up",1=>"right",2=>"down",_=>"left"};
+            let old=self.position.map(|p|(p.0,p.1));
+            self.dispatch("move",json!({"x":pos.x,"y":pos.y,"direction":direction,"moving":pos.moving,"oldX":old.map(|p|p.0),"oldY":old.map(|p|p.1)}));
             self.position=Some(p);
         }
         for area in self.areas.difference(&areas){self.dispatch(&format!("leave:{area}"),json!({"reason":"move"}));}

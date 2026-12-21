@@ -45,6 +45,7 @@ fn main() -> eframe::Result<()> {
     }))
 }
 
+struct ScriptWalk{request:u64,cells:std::collections::VecDeque<(i32,i32)>,deadline:Instant,end:(f32,f32),speed:f32}
 struct NativeApp {
     world: World,
     script:script::Host,
@@ -52,9 +53,11 @@ struct NativeApp {
     map_url:String,
     raw_map:Option<std::sync::Arc<str>>,
     account_connected:bool,
-    script_path:Option<(u64,std::collections::VecDeque<(i32,i32)>,Instant)>,
+    script_path:Option<ScriptWalk>,
     outline:Option<u32>,
     player: (i32, i32),
+    player_px:(f32,f32),
+    motion_clock:Instant,
     remote: bool,
     room: String,
     pusher: String,
@@ -103,7 +106,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,script_path:None,outline:None, player: (2, 2), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,script_path:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -230,7 +233,7 @@ impl NativeApp {
         self.zoom = 1.0;
         self.world = World::demo();
         self.remote = false;
-        self.player = (2, 2);
+        self.player = (2, 2);self.player_px=tile_center(&self.world,self.player);
         self.title = "Atelier de démonstration".into();
         self.status = "Hors ligne · aucun serveur contacté".into();
     }
@@ -247,7 +250,7 @@ impl NativeApp {
                 if let Some(identity)=&mut self.identity{if identity.pusher==preview.pusher_url{identity.room=preview.room_url.clone();}}
                 self.cache = sprites::Cache::new(ctx.clone());
                 self.zoom = 1.0;
-                self.player = self.world.spawn;
+                self.player = self.world.spawn;self.player_px=tile_center(&self.world,self.player);
                 self.loaded = Some((preview.room_url, preview.pusher_url));
                 self.remote = true;
                 self.status = "Carte chargée · aperçu statique, sans connexion multijoueur".into();
@@ -281,7 +284,7 @@ impl NativeApp {
         let area=destination.fragment().map(str::to_owned);destination.set_fragment(None);
         if destination.as_str()==base.as_str(){
             if let Some(spawn)=area.as_deref().and_then(|a|zones::spawn_at(&self.scene,&self.world,a)){
-                self.player=spawn;let pos=self.location(self.direction);
+                self.player=spawn;self.player_px=tile_center(&self.world,self.player);let pos=self.location(self.direction);
                 self.zones.prime(&self.scene,&self.world,&current,&self.map_url,pos.x as f32,pos.y as f32);
                 if let Some(session)=&self.session{session.move_to(pos);}
             }
@@ -323,8 +326,7 @@ impl NativeApp {
     }
 
     fn location(&self, direction: i32) -> Position {
-        Position { x: self.player.0 * self.world.tile_width + self.world.tile_width / 2,
-            y: self.player.1 * self.world.tile_height + self.world.tile_height / 2, direction, moving: self.moving }
+        Position { x: self.player_px.0.floor() as i32,y:self.player_px.1.floor() as i32,direction,moving:self.moving }
     }
 
     fn join(&mut self, ctx: &egui::Context) {
@@ -352,7 +354,7 @@ impl NativeApp {
                         self.joined = true;self.joined_at=Some(Instant::now());self.reconnect_at=None;
                         self.social.reset();
                         self.social.self_id=user.id;self.editor.allowed=user.can_edit;
-                        if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;session.move_to(self.location(self.direction));}
+                        if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;self.player_px=tile_center(&self.world,self.player);session.move_to(self.location(self.direction));}
                         let pos=self.location(self.direction);
                         if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,&self.world,room,&self.map_url,pos.x as f32,pos.y as f32);}
                         let room=self.loaded.as_ref().map(|(r,_)|script::public_url(r)).unwrap_or_default();
@@ -400,9 +402,9 @@ impl NativeApp {
                     }
                     Ok(live::Update::Emote(emote))=>self.social.incoming_emote(emote),
                     Ok(live::Update::MoveTo(position))=>{
-                        if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}
+                        if let Some(walk)=self.script_path.take(){self.script.reply(walk.request,false);}
                         let x=position.x.div_euclid(self.world.tile_width);let y=position.y.div_euclid(self.world.tile_height);
-                        if self.world.can_walk(x,y){self.player=(x,y);self.direction=position.direction;}
+                        if self.world.can_walk(x,y){self.player=(x,y);self.player_px=(position.x as f32,position.y as f32);self.direction=position.direction;}
                     }
                     Ok(live::Update::Teleport(target))=>self.teleport=Some(target),
                     Ok(live::Update::Notice(notice))=>self.status=notice,
@@ -421,7 +423,7 @@ impl NativeApp {
                 // Microphone, camera and screen are not silently reactivated.
                 let delay=Duration::from_secs(2u64.pow(u32::from(attempt-1)));
                 self.reconnect_attempt=attempt;self.reconnect_at=Some(Instant::now()+delay);
-                self.world.ensure_spawn();if !self.world.can_walk(self.player.0,self.player.1){self.player=self.world.spawn;}
+                self.world.ensure_spawn();if !self.world.can_walk(self.player.0,self.player.1){self.player=self.world.spawn;self.player_px=tile_center(&self.world,self.player);}
                 self.status=format!("Connexion perdue · reconnexion {attempt}/5 dans {} s",delay.as_secs());ctx.request_repaint_after(delay);
             }else{self.status=reason;}
         }
@@ -457,19 +459,22 @@ impl NativeApp {
                         if external{self.script.link(target);}else if target.query().is_none(){self.teleport=Some(target.to_string());}
                     }
                 }
-                Action::Move{request,x,y,teleport}=>{
-                    if let Some((previous,_,_))=self.script_path.take(){self.script.reply(previous,false);}
+                Action::Move{request,x,y,teleport,speed}=>{
+                    if let Some(walk)=self.script_path.take(){self.script.reply(walk.request,false);}
                     if !x.is_finite()||!y.is_finite()||x<0.||y<0.||x>i32::MAX as f64||y>i32::MAX as f64{
                         self.script.reply(request,false);continue;
                     }
                     let target=((x as i32).div_euclid(self.world.tile_width),(y as i32).div_euclid(self.world.tile_height));
                     if !self.world.can_walk(target.0,target.1){self.script.reply(request,false);continue;}
                     if teleport{
-                        self.player=target;self.moving=false;
+                        self.player=target;self.player_px=(x as f32,y as f32);self.moving=false;
                         if let Some(s)=&self.session{s.move_to(self.location(self.direction));}
                         self.script.reply(request,true);
-                    }else if let Some(path)=self.world.path(self.player,target){
-                        if path.is_empty(){self.script.move_result(request,self.location(self.direction),false);}else{self.script_path=Some((request,path,Instant::now()+Duration::from_secs(14)));}
+                    }else if let Some(mut cells)=self.world.path(self.player,target){
+                        let end=(x as f32,y as f32);
+                        if cells.is_empty(){cells.push_back(target);}
+                        let speed=speed.filter(|v|v.is_finite()&&*v>0.).unwrap_or(180.).clamp(10.,600.) as f32;
+                        self.script_path=Some(ScriptWalk{request,cells,deadline:Instant::now()+Duration::from_secs(60),end,speed});
                     }else{self.script.reply(request,false);}
                 }
                 Action::Outline{r,g,b,remove}=>{
@@ -489,51 +494,79 @@ impl NativeApp {
     }
 
     fn move_player(&mut self, ctx: &egui::Context) {
-        if self.script_path.as_ref().is_some_and(|(_,_,deadline)|Instant::now()>=*deadline){
-            if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}
+        let now=Instant::now();
+        let dt=now.duration_since(self.motion_clock).as_secs_f32().min(0.05);
+        self.motion_clock=now;
+        if self.script_path.as_ref().is_some_and(|walk|now>=walk.deadline){
+            if let Some(walk)=self.script_path.take(){self.script.reply(walk.request,false);}
         }
-        if (self.remote && !self.joined) || ctx.wants_keyboard_input() {
-            if self.moving {
-                self.moving=false;
-                if let Some(session)=&self.session { session.move_to(self.location(self.direction)); }
-            }
+        let was_moving=self.moving;
+        if (self.remote&&!self.joined)||ctx.wants_keyboard_input(){
+            if was_moving{self.moving=false;if let Some(session)=&self.session{session.move_to(self.location(self.direction));}}
             return;
         }
-        let mut delta = ctx.input(|i| {
-            if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) || i.key_down(egui::Key::Z) { (0, -1) }
-            else if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) { (0, 1) }
-            else if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) || i.key_down(egui::Key::Q) { (-1, 0) }
-            else if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) { (1, 0) }
-            else { (0, 0) }
+        let (mx,my)=ctx.input(|i|{
+            let up=i.key_down(egui::Key::ArrowUp)||i.key_down(egui::Key::W)||i.key_down(egui::Key::Z);
+            let down=i.key_down(egui::Key::ArrowDown)||i.key_down(egui::Key::S);
+            let left=i.key_down(egui::Key::ArrowLeft)||i.key_down(egui::Key::A)||i.key_down(egui::Key::Q);
+            let right=i.key_down(egui::Key::ArrowRight)||i.key_down(egui::Key::D);
+            (right as i32-left as i32,down as i32-up as i32)
         });
-        if delta!=(0,0){if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}}
-        if delta==(0,0){
-            let next=self.script_path.as_ref().and_then(|(_,path,_)|path.front().copied());
-            if let Some(next)=next{
-                if self.world.can_walk(next.0,next.1)&&(next.0-self.player.0).abs()+(next.1-self.player.1).abs()==1{delta=(next.0-self.player.0,next.1-self.player.1);}
-                else if let Some((request,_,_))=self.script_path.take(){self.script.reply(request,false);}
+        let manual=mx!=0||my!=0;
+        if manual{if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),true);}}
+        let mut delta=(mx as f32,my as f32);
+        let next=if manual{None}else{self.script_path.as_ref().and_then(|walk|walk.cells.front().copied())};
+        let speed=self.script_path.as_ref().map(|w|w.speed).unwrap_or(180.)*dt;
+        let destination=next.map(|cell|self.script_path.as_ref().filter(|w|w.cells.len()==1).map(|w|w.end).unwrap_or_else(||tile_center(&self.world,cell)));
+        if let Some(next)=next{
+            let d=(next.0-self.player.0).abs()+(next.1-self.player.1).abs();
+            if !self.world.can_walk(next.0,next.1)||d>1{
+                if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),true);}
+            }else{
+                let target=destination.unwrap_or_else(||tile_center(&self.world,next));
+                // Cardinal path segments centre the perpendicular axis before crossing
+                // a tile boundary, so no collision is skipped on diagonal corners.
+                let dx=target.0-self.player_px.0;let dy=target.1-self.player_px.1;
+                delta=if next.0!=self.player.0&&dy.abs()>0.05{(0.,dy.clamp(-speed,speed))}
+                    else if next.1!=self.player.1&&dx.abs()>0.05{(dx.clamp(-speed,speed),0.)}
+                    else if dx.abs()>0.05{(dx.clamp(-speed,speed),0.)}else{(0.,dy.clamp(-speed,speed))};
             }
+        }else if manual{
+            let len=(delta.0*delta.0+delta.1*delta.1).sqrt().max(1.);
+            delta=(delta.0/len*speed,delta.1/len*speed);
         }
-        if delta != (0, 0) {
-            let interval = Duration::from_millis(95);
-            if self.last_step.elapsed() >= interval {
-                let candidate = (self.player.0 + delta.0, self.player.1 + delta.1);
-                if self.world.can_walk(candidate.0, candidate.1) {
-                    self.player = candidate;
-                    let arrived=self.script_path.as_mut().is_some_and(|(_,path,_)|{if path.front()==Some(&candidate){path.pop_front();}path.is_empty()});
-                    if arrived{if let Some((request,_,_))=self.script_path.take(){self.script.move_result(request,self.location(self.direction),false);}}
-                    let direction = match delta { (0, -1) => 0, (1, 0) => 1, (0, 1) => 2, _ => 3 };
-                    self.direction = direction;
-                    self.moving = true;
-                    if let Some(session) = &self.session { session.move_to(self.location(direction)); }
+        let old=self.player_px;
+        let steps=delta.0.abs().max(delta.1.abs()).ceil().max(1.) as usize;
+        let dx=delta.0/steps as f32;let dy=delta.1/steps as f32;
+        for _ in 0..steps{
+            let candidate=(self.player_px.0+dx,self.player_px.1);
+            if pixel_walk(&self.world,candidate){self.player_px=candidate;}
+            let candidate=(self.player_px.0,self.player_px.1+dy);
+            if pixel_walk(&self.world,candidate){self.player_px=candidate;}
+        }
+        self.player=((self.player_px.0/self.world.tile_width as f32).floor() as i32,(self.player_px.1/self.world.tile_height as f32).floor() as i32);
+        self.moving=(self.player_px.0-old.0).abs()>0.001||(self.player_px.1-old.1).abs()>0.001;
+        if self.moving{
+            self.direction=if delta.0.abs()>delta.1.abs(){if delta.0>0.{1}else{3}}else if delta.1>0.{2}else{0};
+        }
+        if let Some(next)=next{
+            let target=destination.unwrap_or_else(||tile_center(&self.world,next));
+            if (self.player_px.0-target.0).abs()<0.1&&(self.player_px.1-target.1).abs()<0.1{
+                self.player_px=target;self.player=next;
+                if self.script_path.as_mut().is_some_and(|w|{w.cells.pop_front();w.cells.is_empty()}){
+                    self.moving=false;
+                    if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),false);}
                 }
-                self.last_step = Instant::now();
+            }else if !self.moving&&speed>0.1{
+                if let Some(walk)=self.script_path.take(){self.script.move_result(walk.request,self.location(self.direction),true);}
             }
-            ctx.request_repaint_after(Duration::from_millis(32));
-        } else if self.moving {
-            self.moving = false;
-            if let Some(session) = &self.session { session.move_to(self.location(self.direction)); }
         }
+        // Render at display speed, but limit position packets to ~20 Hz.
+        if self.moving!=was_moving||(self.player_px!=old&&(!self.moving||now.duration_since(self.last_step)>=Duration::from_millis(50))){
+            if let Some(session)=&self.session{session.move_to(self.location(self.direction));}
+            self.last_step=now;
+        }
+        if manual||self.script_path.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}
     }
 
     fn render_world(&mut self, ui: &mut egui::Ui) {
@@ -545,7 +578,7 @@ impl NativeApp {
         let tile_y=if self.remote{self.world.tile_height as f32*self.zoom}else{tile};
         let extent = Vec2::new(self.world.width as f32 * tile, self.world.height as f32 * tile_y);
         let origin = if self.remote {
-            let ideal=rect.center()-Vec2::new((self.player.0 as f32+0.5)*tile,(self.player.1 as f32+0.5)*tile_y);
+            let ideal=rect.center()-Vec2::new(self.player_px.0*self.zoom,self.player_px.1*self.zoom);
             Pos2::new(if extent.x>rect.width() { ideal.x.clamp(rect.right()-extent.x,rect.left()) } else {rect.center().x-extent.x/2.},
                 if extent.y>rect.height() {ideal.y.clamp(rect.bottom()-extent.y,rect.top())} else {rect.center().y-extent.y/2.})
         } else { rect.center()-extent/2. };
@@ -944,6 +977,13 @@ impl eframe::App for NativeApp {
             self.render_world(ui);
         });
     }
+}
+
+fn tile_center(world:&World,p:(i32,i32))->(f32,f32){
+    ((p.0 as f32+0.5)*world.tile_width as f32,(p.1 as f32+0.5)*world.tile_height as f32)
+}
+fn pixel_walk(world:&World,p:(f32,f32))->bool{
+    p.0.is_finite()&&p.1.is_finite()&&p.0>=0.&&p.1>=0.&&world.can_walk((p.0/world.tile_width as f32).floor() as i32,(p.1/world.tile_height as f32).floor() as i32)
 }
 
 fn tile_color(gid: u32, remote: bool) -> Color32 {

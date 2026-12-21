@@ -359,7 +359,7 @@ impl World {
         }
     }
 
-    /// Shortest cardinal path, with a bounded search allocation and a 14s walk limit.
+    /// Shortest cardinal path, with a bounded search allocation and a bounded path length.
     pub fn path(&self,start:(i32,i32),end:(i32,i32))->Option<std::collections::VecDeque<(i32,i32)>>{
         if !self.can_walk(start.0,start.1)||!self.can_walk(end.0,end.1){return None;}
         let idx=|p:(i32,i32)|p.1 as usize*self.width+p.0 as usize;

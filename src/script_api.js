@@ -18,7 +18,7 @@
         if (requests.size >= 64) return Promise.reject(new Error("Too many pending requests"));
         const id = next++;
         return new Promise((resolve,reject) => {
-            requests.set(id,{resolve,reject,deadline:Date.now()+15000});
+            requests.set(id,{resolve,reject,deadline:Date.now()+(kind==="move"?60000:15000)});
             try {emit(kind,{...fields,request:id});}
             catch (err) {requests.delete(id);reject(err);}
         });
@@ -109,7 +109,7 @@
         onPlayerMove:fn=>observable("move").subscribe(fn),
         state:stateProxy(playerState,true),
         teleport:(x,y)=>request("move",{x:Number(x),y:Number(y),teleport:true}),
-        moveTo:(x,y)=>request("move",{x:Number(x),y:Number(y),teleport:false}).then(value=>value??{...snapshot.position,cancelled:false},()=>({...snapshot.position,cancelled:true})),
+        moveTo:(x,y,speed)=>request("move",{x:Number(x),y:Number(y),teleport:false,speed:typeof speed==="number"?speed:undefined}).then(value=>value??{...snapshot.position,cancelled:false},()=>({...snapshot.position,cancelled:true})),
         setStatus:status=>emit("status",{status:safeText(status,32)}),
         setOutlineColor:async(r,g,b)=>emit("outline",{r:Number(r),g:Number(g),b:Number(b)}),
         removeOutlineColor:async()=>emit("outline",{remove:true})
