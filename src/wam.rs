@@ -42,7 +42,7 @@ pub struct Area {
 impl Area {
     pub fn restricted(&self) -> bool {
         self.properties.iter().any(|p| matches!(p.get("type").and_then(|v|v.as_str()),
-            Some("restrictedRights" | "personalArea" | "lockableArea")))
+            Some("restrictedRightsPropertyData" | "personalAreaPropertyData" | "lockableAreaPropertyData" | "maxUsersInAreaPropertyData")))
     }
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
@@ -129,6 +129,10 @@ fn block_rect(world: &mut World, x: f32, y: f32, w: f32, h: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn access_control_area_is_recognized() {
+        let area: Area = serde_json::from_str(r#"{"x":0,"y":0,"width":32,"height":32,"properties":[{"type":"restrictedRightsPropertyData","readTags":["member"]}]}"#).unwrap();
+        assert!(area.restricted());
+    }
     #[test] fn rectangle_collision_uses_map_tile_dimensions() {
         let mut world = World::demo();
         block_rect(&mut world, 32., 32., 32., 32.);

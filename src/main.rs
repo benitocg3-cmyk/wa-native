@@ -199,6 +199,10 @@ impl NativeApp {
 
     fn join(&mut self, ctx: &egui::Context) {
         if let Some((room, pusher)) = self.loaded.clone() {
+            if !self.world.can_walk(self.player.0,self.player.1) {
+                self.status="Aucun point de départ autorisé trouvé.".into();
+                return;
+            }
             let initial = self.location(2);
             let viewport = View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
                 right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) };
@@ -234,13 +238,17 @@ impl NativeApp {
 
     fn move_player(&mut self, ctx: &egui::Context) {
         if (self.remote && !self.joined) || ctx.wants_keyboard_input() {
+            if self.moving {
+                self.moving=false;
+                if let Some(session)=&self.session { session.move_to(self.location(self.direction)); }
+            }
             return;
         }
         let delta = ctx.input(|i| {
-            if i.key_down(egui::Key::ArrowUp) { (0, -1) }
-            else if i.key_down(egui::Key::ArrowDown) { (0, 1) }
-            else if i.key_down(egui::Key::ArrowLeft) { (-1, 0) }
-            else if i.key_down(egui::Key::ArrowRight) { (1, 0) }
+            if i.key_down(egui::Key::ArrowUp) || i.key_down(egui::Key::W) || i.key_down(egui::Key::Z) { (0, -1) }
+            else if i.key_down(egui::Key::ArrowDown) || i.key_down(egui::Key::S) { (0, 1) }
+            else if i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A) || i.key_down(egui::Key::Q) { (-1, 0) }
+            else if i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D) { (1, 0) }
             else { (0, 0) }
         });
         if delta != (0, 0) {
@@ -267,14 +275,16 @@ impl NativeApp {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (_, painter) = ui.allocate_painter(available, egui::Sense::hover());
         let rect = painter.clip_rect();
-        let tile = (((rect.width() - 24.0) / self.world.width as f32)
-            .min((rect.height() - 24.0) / self.world.height as f32).max(0.1) * self.zoom).max(0.1);
+        let tile = if self.remote { (self.world.tile_width as f32 * self.zoom).max(0.1) }
+            else { ((rect.width()-24.)/self.world.width as f32).min((rect.height()-24.)/self.world.height as f32).max(0.1) };
         let extent = Vec2::new(self.world.width as f32 * tile, self.world.height as f32 * tile);
-        let origin = if self.zoom <= 1.0 { rect.center() - extent / 2.0 } else {
-            rect.center() - Vec2::new((self.player.0 as f32 + 0.5) * tile, (self.player.1 as f32 + 0.5) * tile)
-        };
-        let x1 = ((rect.left() - origin.x) / tile).floor().max(0.0) as usize;
-        let y1 = ((rect.top() - origin.y) / tile).floor().max(0.0) as usize;
+        let origin = if self.remote {
+            let ideal=rect.center()-Vec2::new((self.player.0 as f32+0.5)*tile,(self.player.1 as f32+0.5)*tile);
+            Pos2::new(if extent.x>rect.width() { ideal.x.clamp(rect.right()-extent.x,rect.left()) } else {rect.center().x-extent.x/2.},
+                if extent.y>rect.height() {ideal.y.clamp(rect.bottom()-extent.y,rect.top())} else {rect.center().y-extent.y/2.})
+        } else { rect.center()-extent/2. };
+        let x1 = (((rect.left() - origin.x) / tile).floor().max(0.0) as usize).min(self.world.width);
+        let y1 = (((rect.top() - origin.y) / tile).floor().max(0.0) as usize).min(self.world.height);
         let x2 = (((rect.right() - origin.x) / tile).ceil().max(0.0) as usize).min(self.world.width);
         let y2 = (((rect.bottom() - origin.y) / tile).ceil().max(0.0) as usize).min(self.world.height);
         let shape_stride = (((x2.saturating_sub(x1) * y2.saturating_sub(y1)) as f32 / 40_000.0).sqrt().ceil() as usize).max(1);
@@ -325,6 +335,7 @@ impl NativeApp {
         let point = |x: f32, y: f32| origin + Vec2::new(x*scale.x, y*scale.y);
         // Keep only visible textures in the working set, with depth order shared by people and objects.
         let mut draws: Vec<(f32, egui::Shape)> = Vec::new();
+        let mut labels=Vec::new();
         for object in &self.scene.objects {
             let p = point(object.x, object.y);
             // The margin covers the maximum supported object texture dimensions.
@@ -371,10 +382,11 @@ impl NativeApp {
                 draws.push((position.y as f32+16.,egui::Shape::circle_filled(p,(tile*0.28).max(2.),if local {Color32::from_rgb(93,220,184)} else {Color32::from_rgb(241,174,85)})));
             }
             if position.moving { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
-            if tile >= 12. && !local { painter.text(p+Vec2::new(0.,-tile*0.6),egui::Align2::CENTER_BOTTOM,name,egui::FontId::proportional(11.),Color32::WHITE); }
+            if tile >= 12. && !local { labels.push((p,name)); }
         }
         draws.sort_by(|a,b| a.0.total_cmp(&b.0));
         for (_,shape) in draws { painter.add(shape); }
+        for (p,name) in labels { painter.text(p+Vec2::new(0.,-tile*0.6),egui::Align2::CENTER_BOTTOM,name,egui::FontId::proportional(11.),Color32::WHITE); }
     }
 }
 
@@ -477,7 +489,7 @@ impl eframe::App for NativeApp {
             if self.remote {
                 ui.horizontal(|ui| {
                     ui.label(format!("{} atlas chargés · {} manquants", self.atlases.len(), self.missing_atlases));
-                    ui.add(egui::Slider::new(&mut self.zoom, 1.0..=4.0).text("Zoom"));
+                    ui.add(egui::Slider::new(&mut self.zoom, 0.5..=3.0).text("Zoom"));
                 });
                 if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
                 if self.joined {
