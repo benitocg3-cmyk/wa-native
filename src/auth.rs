@@ -11,6 +11,15 @@ pub struct Identity { pub token: String, pub room: String, pub pusher: String }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Exchange { token: String, target_url: String }
+pub struct MatrixLogin { pub server:Url, pub token:String, pub expected_user:Option<String> }
+pub struct SignIn { pub identity:Identity,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String> }
+#[derive(Deserialize)]
+#[serde(rename_all="camelCase")]
+struct Me {
+    auth_token:Option<String>, matrix_server_url:Option<String>, matrix_user_id:Option<String>,
+}
+struct Callback { code:String,matrix_token:Option<String> }
+
 
 pub fn launch(url: &Url) -> Result<(), String> {
     #[cfg(target_os = "windows")]
@@ -31,7 +40,7 @@ fn equal(a: &str, b: &str) -> bool {
     if a.len() != b.len() { return false; }
     a.bytes().zip(b.bytes()).fold(0u8, |acc, (a,b)| acc | (a^b)) == 0
 }
-fn callback(target: &str, path: &str, state: &str, origin: &Url) -> Result<String, String> {
+fn callback(target: &str, path: &str, state: &str, origin: &Url) -> Result<Callback, String> {
     if !target.starts_with('/') || target.starts_with("//") { return Err("Callback invalide.".into()); }
     let url = Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| "Callback invalide.")?;
     if !equal(url.path(), path) { return Err("Callback invalide.".into()); }
@@ -41,9 +50,10 @@ fn callback(target: &str, path: &str, state: &str, origin: &Url) -> Result<Strin
     let received_origin = params.get("origin").and_then(|s| Url::parse(s).ok()).ok_or("Origine absente.")?;
     if received_origin.origin()!=origin.origin() { return Err("Origine de connexion invalide.".into()); }
     let code = params.get("code").filter(|c| !c.is_empty() && c.len() <= 4096).ok_or("Code absent.")?;
-    Ok(code.to_string())
+    let matrix_token=params.get("matrixLoginToken").filter(|c|!c.is_empty() && c.len()<=4096).map(|c|c.to_string());
+    Ok(Callback{code:code.to_string(),matrix_token})
 }
-pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Result<Identity, String> {
+pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Result<SignIn, String> {
     let room = network::validated_url(room)?;
     if room.query().is_some() || room.fragment().is_some() { return Err("URL de salon sans paramètres requise.".into()); }
     let client = network::http_client()?;
@@ -60,7 +70,7 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
     if cancel.load(Ordering::Relaxed) { return Err("Connexion annulée.".into()); }
     launch(&login)?;
     let deadline = Instant::now()+Duration::from_secs(180);
-    let code = loop {
+    let callback = loop {
         if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline { return Err("Connexion annulée ou expirée.".into()); }
         match listener.accept() {
             Ok((mut stream,peer)) if peer.ip().is_loopback() => {
@@ -87,7 +97,7 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
         }
     };
     let target = network::endpoint(&pusher,"desktop-auth/exchange")?;
-    let body = network::bytes(client.post(target).json(&serde_json::json!({"code":code})).send()
+    let body = network::bytes(client.post(target).json(&serde_json::json!({"code":callback.code})).send()
         .map_err(|_| "Échange de connexion impossible.")?)?;
     let exchange: Exchange = serde_json::from_slice(&body).map_err(|_| "Réponse de connexion incompatible.")?;
     let target_room = network::validated_url(&exchange.target_url)?;
@@ -95,7 +105,26 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
         || exchange.token.is_empty() || exchange.token.len()>16384 {
         return Err("Destination ou jeton de connexion invalide.".into());
     }
-    Ok(Identity { token: exchange.token, room: target_room.to_string(), pusher })
+    let mut identity=Identity{token:exchange.token,room:target_room.to_string(),pusher};
+    let mut matrix=None;
+    let mut matrix_notice=None;
+    // The account lookup resolves the trusted Matrix homeserver and refreshes the WA token.
+    let mut me_url=network::endpoint(&identity.pusher,"me")?;
+    me_url.query_pairs_mut().append_pair("token",&identity.token).append_pair("playUri",&identity.room);
+    let me=client.get(me_url).send().ok().and_then(|r|network::bytes(r).ok()).and_then(|bytes|serde_json::from_slice::<Me>(&bytes).ok());
+    if let Some(me)=me{
+        if let Some(token)=me.auth_token.filter(|s|!s.is_empty() && s.len()<=16384){identity.token=token;}
+        if let Some(token)=callback.matrix_token{
+            let server=me.matrix_server_url.or_else(||network::matrix_server(&client,&target_room));
+            match server.and_then(|s|network::validated_url(&s).ok()){
+                Some(server) if server.query().is_none() && server.fragment().is_none()=>{
+                    matrix=Some(MatrixLogin{server,token,expected_user:me.matrix_user_id});
+                }
+                _=>matrix_notice=Some("Serveur Matrix non déclaré par l'instance.".into()),
+            }
+        }
+    }else if callback.matrix_token.is_some(){matrix_notice=Some("Identité Matrix inaccessible.".into());}
+    Ok(SignIn{identity,matrix,matrix_notice})
 }
 #[cfg(test)]
 mod tests {
@@ -103,8 +132,10 @@ mod tests {
     #[test] fn callback_checks_state_and_origin() {
         let origin=Url::parse("https://pusher.example").unwrap();
         let q="/auth/callback/secret?state=nonce&origin=https%3A%2F%2Fpusher.example&code=ok";
-        assert_eq!(callback(q,"/auth/callback/secret","nonce",&origin).unwrap(),"ok");
+        assert_eq!(callback(q,"/auth/callback/secret","nonce",&origin).unwrap().code,"ok");
         assert!(callback(q,"/auth/callback/secret","wrong",&origin).is_err());
+        let q2=format!("{q}&matrixLoginToken=matrix-once");
+        assert_eq!(callback(&q2,"/auth/callback/secret","nonce",&origin).unwrap().matrix_token.as_deref(),Some("matrix-once"));
         assert!(callback(q,"/auth/callback/secret","nonce",&Url::parse("https://other.example").unwrap()).is_err());
     }
 }

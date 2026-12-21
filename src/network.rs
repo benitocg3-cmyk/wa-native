@@ -85,6 +85,7 @@ pub(crate) fn bytes(response: Response) -> Result<Vec<u8>, String> {
 struct FrontConfig {
     #[serde(rename = "PUSHER_URL")]
     pusher_url: Option<String>,
+    #[serde(rename="MATRIX_PUBLIC_URI")] matrix_public_uri:Option<String>,
 }
 
 fn read_pusher_config(html: &str) -> Option<String> {
@@ -94,6 +95,13 @@ fn read_pusher_config(html: &str) -> Option<String> {
     config.pusher_url
 }
 
+pub(crate) fn matrix_server(client:&Client,room:&Url)->Option<String>{
+    let data=bytes(client.get(room.clone()).send().ok()?).ok()?;
+    let html=String::from_utf8(data).ok()?;
+    let (_,tail)=html.split_once("window.env = ")?;
+    let config=serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<FrontConfig>().next()?.ok()?;
+    config.matrix_public_uri.filter(|s|!s.is_empty()).and_then(|s|room.join(&s).ok()).map(|url|url.to_string())
+}
 pub(crate) fn resolve_pusher(client: &Client, room: &Url, supplied: &str) -> Result<String, String> {
     if !supplied.trim().is_empty() {
         return Ok(validated_url(supplied)?.to_string());

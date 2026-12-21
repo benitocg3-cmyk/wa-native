@@ -23,6 +23,6 @@ valider des prototypes. Aucun de ces critères ne doit être déclaré réussi s
 Le rendu et une partie du transport sont natifs. L'identité desktop, le rendu des objets
 WAM de collections de fichiers et marketplace, la sélection d'avatars dans le catalogue et leurs textures sont en cours de validation. Les zones avec
 contrôle d'accès ne sont pas autorisées localement sans interprétation des droits.
-Le transport des conversations de proximité, leurs messages, réactions/réponses, indicateurs de saisie et bulles d'avatar sont en cours de validation. Matrix, médias, scripts, éditeur et compatibilité complète restent à intégrer.
+Le transport des conversations de proximité, leurs messages, réactions/réponses, indicateurs de saisie et bulles d'avatar sont en cours de validation. Connexion et messagerie Matrix via le SDK Rust avec E2EE, invitations, conversations privées et pagination en cours de validation ; vérification d'appareils, restauration des clés et pièces jointes restent à intégrer. Médias, scripts, éditeur et compatibilité complète restent à intégrer.
 Le navigateur système n'est utilisé que pour les liens et l'authentification.
 Les tests unitaires ne prouvent pas la parité, ni l'objectif de RAM.

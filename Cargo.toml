@@ -19,6 +19,8 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 base64 = "0.22"
 flate2 = "1"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+matrix-sdk = { version = "=0.21.0", default-features = false, features = ["e2e-encryption", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [profile.release]
 opt-level = 2

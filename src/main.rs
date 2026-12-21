@@ -11,6 +11,7 @@ mod sprites;
 mod auth;
 mod space;
 mod social;
+mod matrix;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -20,6 +21,7 @@ use std::collections::BTreeMap;
 use protocol::{Position, View};
 
 fn main() -> eframe::Result<()> {
+    let _=rustls::crypto::ring::default_provider().install_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 660.0])
@@ -42,7 +44,7 @@ struct NativeApp {
     title: String,
     status: String,
     pending: Option<Receiver<Result<network::Preview, String>>>,
-    auth_pending: Option<Receiver<Result<(auth::Identity, network::Preview), String>>>,
+    auth_pending: Option<Receiver<Result<(auth::SignIn, network::Preview), String>>>,
     auth_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     identity: Option<auth::Identity>,
     catalogue_pending: Option<Receiver<Result<live::Catalogue,String>>>,
@@ -66,6 +68,8 @@ struct NativeApp {
     player_name: String,
     peers: BTreeMap<i32, protocol::Peer>,
     social: social::Social,
+    matrix: matrix::MatrixUi,
+    matrix_announced:Option<String>,
     teleport: Option<String>,
 }
 
@@ -79,7 +83,7 @@ impl NativeApp {
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(), atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), teleport: None,
+            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),matrix_announced:None,teleport: None,
         }
     }
 
@@ -116,6 +120,8 @@ impl NativeApp {
     }
     fn sign_in(&mut self, ctx: &egui::Context) {
         self.clear_catalogue();
+        self.matrix.clear();
+        self.matrix_announced=None;
         let room = self.room.clone();
         let pusher = self.pusher.clone();
         let (tx,rx)=mpsc::channel();
@@ -127,9 +133,9 @@ impl NativeApp {
         self.status="Connexion dans le navigateur système…".into();
         let ctx=ctx.clone();
         std::thread::spawn(move || {
-            let result=auth::sign_in(&room,&pusher,cancel).and_then(|identity| {
-                let preview=network::discover_authenticated(&identity)?;
-                Ok((identity,preview))
+            let result=auth::sign_in(&room,&pusher,cancel).and_then(|sign_in| {
+                let preview=network::discover_authenticated(&sign_in.identity)?;
+                Ok((sign_in,preview))
             });
             let _=tx.send(result);
             ctx.request_repaint();
@@ -139,9 +145,11 @@ impl NativeApp {
     fn poll_auth(&mut self, ctx: &egui::Context) {
         let result=self.auth_pending.as_ref().map(Receiver::try_recv);
         match result {
-            Some(Ok(Ok((mut identity,preview)))) => {
-                identity.room=preview.room_url.clone();
-                self.identity=Some(identity);
+            Some(Ok(Ok((mut sign_in,preview)))) => {
+                sign_in.identity.room=preview.room_url.clone();
+                self.identity=Some(sign_in.identity);
+                if let Some(login)=sign_in.matrix{self.matrix.start(login,ctx.clone());}
+                if let Some(notice)=sign_in.matrix_notice{self.matrix.note(notice);}
                 self.room=preview.room_url.clone();
                 self.accept_preview(ctx,preview);
                 self.status="Compte connecté · carte chargée.".into();
@@ -164,6 +172,8 @@ impl NativeApp {
     fn load(&mut self, ctx: &egui::Context) {
         self.clear_catalogue();
         self.identity=None;
+        self.matrix.clear();
+        self.matrix_announced=None;
         let room = self.room.clone();
         let pusher = self.pusher.clone();
         let (tx, rx) = mpsc::channel();
@@ -180,6 +190,8 @@ impl NativeApp {
         self.disconnect();
         self.loaded = None;
         self.clear_catalogue();
+        self.matrix.clear();
+        self.matrix_announced=None;
         self.identity = None;
         self.atlases.clear();
         self.missing_atlases = 0;
@@ -232,6 +244,7 @@ impl NativeApp {
         self.joined = false;
         self.peers.clear();
         self.social.reset();
+        self.matrix_announced=None;
         self.teleport=None;
         self.textures.clear();
         self.moving = false;
@@ -479,7 +492,15 @@ impl eframe::App for NativeApp {
         self.poll_catalogue();
         self.cache.poll(ctx);
         self.poll_live();
-        if let Some(session)=&self.session{if self.joined{self.social.update(ctx,session);}}
+        self.matrix.poll();
+        if let Some(session)=&self.session{
+            if self.joined{
+                self.social.update(ctx,session);
+                if let Some(user)=self.matrix.user.clone(){
+                    if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
+                }
+            }
+        }
         self.move_player(ctx);
         let scenario = if self.pending.is_some() { "loading" } else if self.joined { "native-room-no-media" }
             else if self.remote { "map-preview" } else { "local-demo" };
@@ -615,7 +636,10 @@ impl eframe::App for NativeApp {
             });
         });
 
-        if self.joined{if let Some(session)=&self.session{self.social.panel(ctx,session);}}
+        if self.joined{
+            if self.matrix.visible{self.matrix.panel(ctx);}
+            else if let Some(session)=&self.session{self.social.panel(ctx,session);}
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(&self.title);
             if self.remote {
@@ -626,6 +650,19 @@ impl eframe::App for NativeApp {
                 if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
                 if self.joined {
                     if let Some(session)=&self.session{self.social.toolbar(ui,session);}
+                    if self.matrix.connected(){
+                        if ui.button(if self.matrix.visible{"Chat de proximité"}else{"Messagerie Matrix"}).clicked(){self.matrix.visible=!self.matrix.visible;self.social.visible=true;}
+                        if self.matrix.user.is_some(){
+                            ui.menu_button("Message privé",|ui|{
+                                for peer in self.peers.values().filter(|p|p.chat_id.is_some()).take(100){
+                                    if ui.button(&peer.name).clicked(){
+                                        if let Some(user)=peer.chat_id.clone(){self.matrix.direct(user);}
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    }
                     let pos = self.location(self.direction);
                     for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)) {
                         if !area.name.is_empty() { ui.label(&area.name); }
