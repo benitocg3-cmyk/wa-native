@@ -81,3 +81,5 @@ La bibliothèque Mes enregistrements interroge le serveur pour le compte connect
 La messagerie Matrix native gère aussi les réponses liées à un événement, la modification de ses messages texte, les réactions et leur retrait, la suppression d’événements et les indicateurs de saisie. Les relations sont conservées dans un cache borné ; les modifications reçues ne remplacent un message que si elles proviennent de son auteur.
 
 Les bureaux personnels dynamiques WAM disposent également d'une attribution/libération native avec confirmation serveur et contrôle des tags du compte (les bureaux fixes ne sont pas modifiés automatiquement).
+
+Le menu Salons et la recherche de contacts du monde utilisent l'annuaire serveur à la demande ; accès aux fiches, cartes de visite et messages privés Matrix sans charger d'interface web.

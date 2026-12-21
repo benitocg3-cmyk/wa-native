@@ -36,6 +36,7 @@ mod broadcast;
 mod recordings;
 mod preferences;
 mod personal;
+mod directory;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -78,6 +79,7 @@ struct NativeApp {
     account_connected:bool,
     account_uuid:Option<String>,
     desks:personal::Desks,
+    directory:directory::Directory,
     walk_path:Option<Walk>,
     presence:presence::Presence,
     selected_object:Option<String>,
@@ -141,7 +143,7 @@ impl NativeApp {
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
             shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,desks:personal::Desks::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -364,7 +366,7 @@ impl NativeApp {
         self.media.clear();
         self.matrix_announced=None;
         self.teleport=None;
-        self.desks=personal::Desks::default();self.zones=zones::Zones::default();self.zone_controls=zone_features::Controls::default();self.editor=mapedit::Editor::default();
+        self.desks=personal::Desks::default();self.directory=directory::Directory::default();self.zones=zones::Zones::default();self.zone_controls=zone_features::Controls::default();self.editor=mapedit::Editor::default();
         self.scene.clear_access(&mut self.world);
         self.textures.clear();
         self.moving = false;
@@ -466,6 +468,7 @@ impl NativeApp {
                     Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
                     Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.zones.broadcast.closed(&name);self.media.leave(&name);},
                     Ok(live::Update::Recording(request,result))=>self.recordings.result(ctx,request,result),
+                    Ok(live::Update::Directory(request,result))=>self.directory.result(request,result),
                     Ok(live::Update::MeetingPatch(patch))=>self.meetings.patch(patch),
                     Ok(live::Update::MeetingResult(room,request,ok))=>self.meetings.result(&room,request,ok),
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
@@ -779,6 +782,7 @@ impl NativeApp {
                     }
                 }
                 if self.features.people&&icons::button(ui,icons::Icon::People,format!("Participants · {}",self.peers.len()),self.shell.people,true,"Personnes visibles sur cette carte (F4)"){self.show_people();}
+                if ui.button("Salons").clicked(){self.directory.open_rooms();}
                 if icons::button(ui,icons::Icon::Search,"Rechercher",self.zone_controls.search_visible,true,"Rechercher un lieu ou un objet (F3)"){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
                 if let Some(session)=&self.session{self.social.reaction_ui(ui,session,self.features.say);}
                 if self.editor.allowed&&self.scene.editable&&icons::button(ui,icons::Icon::Edit,if self.editor.visible{"Fermer l’édition"}else{"Éditer"},self.editor.visible,true,"Créer ou modifier la carte"){
@@ -810,6 +814,7 @@ impl NativeApp {
         egui::SidePanel::right("desktop_people").default_width(260.).min_width(220.).resizable(true).show(ctx,|ui|{
             ui.horizontal(|ui|{ui.heading("Participants");if ui.button("Fermer").clicked(){self.shell.people=false;}});
             ui.label(format!("{} personnes visibles",self.peers.len()));
+            if self.account_connected&&ui.button("Chercher dans le monde").clicked(){self.directory.open_people();}
             ui.add(egui::TextEdit::singleline(&mut self.shell.people_query).hint_text("Rechercher un nom").char_limit(96).desired_width(f32::INFINITY));
             let query=self.shell.people_query.trim().to_lowercase();
             let mut selected=None;
@@ -836,15 +841,19 @@ impl NativeApp {
         let Some(id)=self.shell.peer else{return;};
         let Some(peer)=self.peers.get(&id).filter(|_|self.features.people)else{self.shell.peer=None;return;};
         let name=peer.name.chars().take(80).collect::<String>();
-        let availability=peer.availability;let position=peer.position;let chat=peer.chat_id.clone();
-        let mut open=true;let mut go=false;let mut direct=false;
+        let availability=peer.availability;let position=peer.position;let chat=peer.chat_id.clone();let uuid=peer.user_uuid.clone();let card=peer.visit_card_url.clone();
+        let mut open=true;let mut go=false;let mut direct=false;let mut detail=false;let mut visit=false;
         egui::Window::new(name).id(egui::Id::new("participant-card")).open(&mut open).collapsible(false).default_width(240.).show(ctx,|ui|{
             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(availability));ui.label(social::availability(availability));});
             go=ui.add_enabled(position.is_some(),egui::Button::new("Aller vers cette personne")).clicked();
+            if !card.is_empty(){visit=ui.button("Carte de visite").clicked();}
+            if self.account_connected&&!uuid.is_empty(){detail=ui.button("Fiche dans l’annuaire").clicked();}
             if self.features.chat&&self.features.matrix&&self.matrix.user.is_some()&&chat.is_some(){
                 direct=ui.button("Envoyer un message privé").clicked();
             }
         });
+        if visit{if let Ok(url)=network::validated_url(&card){if let Err(e)=auth::launch(&url){self.status=e;}}}
+        if detail{self.directory.open_member(uuid);open=false;}
         if go{if let Some(p)=position{self.click_walk((p.x as f32,p.y as f32),ctx);}open=false;}
         if direct{if let Some(user)=chat{self.matrix.direct(user);self.social.visible=false;self.shell.people=false;}open=false;}
         if !open{self.shell.peer=None;}
@@ -1342,7 +1351,7 @@ impl eframe::App for NativeApp {
                     if let Some(session)=&self.session{
                         self.presence.controls(ui,session,&self.peers,self.social.self_id);
                         self.zone_controls.ui(ui,&self.scene,self.player_px,session);
-                        self.desks.ui(ui,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,&self.peers,session);
+                        if let Some(member)=self.desks.ui(ui,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,&self.peers,self.features.people&&self.account_connected,session){self.directory.open_member(member);}
                     }
                     if let Some(message)=self.presence.announcements.front().cloned(){
                         ui.group(|ui|{
@@ -1414,6 +1423,11 @@ impl eframe::App for NativeApp {
             self.render_world(ui);
         });
         if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,session);}}
+        let directory_action=if self.joined{if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){self.directory.ui(ctx,room,self.account_connected&&self.features.people,self.features.chat&&self.features.matrix&&self.matrix.user.is_some(),session)}else{None}}else{None};
+        if let Some(action)=directory_action{match action{
+            directory::Action::Travel(target)=>{self.teleport=Some(target);},
+            directory::Action::Chat(user)=>{self.matrix.direct(user);self.social.visible=false;self.shell.people=false;}
+        }}
         if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);if self.account_connected{self.recordings.ui(ctx,session);}}}
         self.desktop_settings(ctx,&scenario);
         self.object_panel(ctx);

@@ -16,10 +16,13 @@ pub struct Name {
 #[derive(Clone, PartialEq, Message)]
 pub struct Query {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="QueryKind",tags="6,9,13,14,15,16,17,18,19,23,25")] pub kind:Option<QueryKind>,
+    #[prost(oneof="QueryKind",tags="5,6,7,8,9,13,14,15,16,17,18,19,23,25")] pub kind:Option<QueryKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum QueryKind {
+    #[prost(message,tag="5")] DirectoryRooms(Empty),
+    #[prost(message,tag="7")] DirectorySearch(crate::directory::Text),
+    #[prost(message,tag="8")] DirectoryMember(crate::directory::Text),
     #[prost(message,tag="6")] ScriptEvent(crate::protocol::SendScriptEvent),
     #[prost(message,tag="9")] Ice(Empty),
     #[prost(message,tag="13")] MatrixEnter(Name),
@@ -41,10 +44,13 @@ pub struct Join {
 #[derive(Clone, PartialEq, Message)]
 pub struct Answer {
     #[prost(int32, tag="1")] pub id:i32,
-    #[prost(oneof="AnswerKind",tags="2,8,11,15,16,17,18,19,20,21,24,26")] pub kind:Option<AnswerKind>,
+    #[prost(oneof="AnswerKind",tags="2,7,8,9,10,11,15,16,17,18,19,20,21,24,26")] pub kind:Option<AnswerKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum AnswerKind {
+    #[prost(message,tag="7")] DirectoryRooms(crate::directory::Rooms),
+    #[prost(message,tag="9")] DirectorySearch(crate::directory::Members),
+    #[prost(message,tag="10")] DirectoryMember(crate::directory::MemberAnswer),
     #[prost(message,tag="8")] ScriptEvent(Empty),
     #[prost(message,tag="11")] Ice(IceServers),
     #[prost(message,tag="2")] Error(ErrorText),

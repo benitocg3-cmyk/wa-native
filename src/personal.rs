@@ -58,7 +58,8 @@ impl Desks{
             _=>self.status="Confirmation de bureau inattendue.".into(),
         }
     }
-    pub fn ui(&mut self,ui:&mut egui::Ui,scene:&wam::Scene,pos:(f32,f32),uuid:Option<&str>,name:&str,peers:&BTreeMap<i32,protocol::Peer>,session:&live::Session){
+    pub fn ui(&mut self,ui:&mut egui::Ui,scene:&wam::Scene,pos:(f32,f32),uuid:Option<&str>,name:&str,peers:&BTreeMap<i32,protocol::Peer>,directory_allowed:bool,session:&live::Session)->Option<String>{
+        let mut member=None;
         if self.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(25)){
             self.pending=None;self.status="Attribution non confirmée. Vérifie l’état du bureau avant de réessayer.".into();
         }
@@ -88,7 +89,7 @@ impl Desks{
                         if !peer.visit_card_url.is_empty()&&ui.small_button("Carte de visite").clicked(){
                             if let Ok(url)=crate::network::validated_url(&peer.visit_card_url){if let Err(e)=crate::auth::launch(&url){self.status=e;}}
                         }
-                    }else{ui.small("Propriétaire absent de la zone visible");}
+                    }else{ui.small("Propriétaire absent de la zone visible");if directory_allowed&&ui.small_button("Consulter sa fiche").clicked(){member=Some(o.to_owned());}}
                 }else if dynamic(p)&&p.get("ownerId").is_some_and(Value::is_null){
                     let eligible=uuid.is_some()&&allowed(p,&scene.tags);
                     if ui.add_enabled(eligible&&self.pending.is_none(),egui::Button::new("Attribuer ce bureau")).clicked(){
@@ -121,6 +122,7 @@ impl Desks{
             }}
         }
         if (count>0||self.pending.is_some())&&!self.status.is_empty(){ui.small(&self.status);}
+        member
     }
 }
 #[cfg(test)]

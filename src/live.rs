@@ -19,6 +19,7 @@ pub enum Update {
     Announcement(Announcement), EntitySound(EntityMessage),
     FileToken(u64,Option<String>),
     Recording(u64,Result<crate::recordings::Reply,String>),
+    Directory(u64,Result<crate::directory::Reply,String>),
     MeetingPatch(crate::meeting::Patch),MeetingResult(String,u64,bool),
     End(String),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
@@ -42,6 +43,7 @@ pub enum Command {
     EntitySound{id:String,url:String},
     FileToken(u64),
     Recording{request:u64,query:crate::recordings::Request},
+    Directory{request:u64,query:crate::directory::Request},
     MeetingAction{room:String,request:u64,action:crate::meeting::Action},
     AnnotationDraft{room:String,event:crate::annotation::Event},
     ZoneLock{area_id:String,property_id:String,locked:bool},
@@ -242,6 +244,8 @@ async fn run(
     let mut next_meeting_query=900_000_000i32;
     let mut record_query:Option<(i32,u64,std::time::Instant,crate::recordings::Request)>=None;
     let mut next_record_query=2_100_000_000i32;
+    let mut directory_query:Option<(i32,u64,std::time::Instant,crate::directory::Request)>=None;
+    let mut next_directory_query=2_050_000_000i32;
     let mut meeting_queries=BTreeMap::<i32,(String,u64,std::time::Instant,Duration)>::new();
     let mut next_matrix_query=1_000_000_001i32;
     let mut next_script_query=1_500_000_000i32;
@@ -312,6 +316,15 @@ async fn run(
                     }
                     Command::ZoneLock{area_id,property_id,locked} if !area_id.is_empty()&&area_id.len()<=128&&!property_id.is_empty()&&property_id.len()<=128=>
                         outgoing.push(Out::SetAreaVariable(AreaVariable{area_id,property_id,key:"lock".into(),value:locked.to_string()})),
+                    Command::Directory{request,query}=>{
+                        if directory_query.as_ref().is_some_and(|(_,_,at,_)|at.elapsed()<Duration::from_secs(20)){
+                            notify(tx,ctx,Update::Directory(request,Err("Une recherche est déjà en cours.".into())))?;
+                        }else if let Some(kind)=query.query(){
+                            let id=next_directory_query;next_directory_query=if id>=2_099_999_999{2_050_000_000}else{id+1};
+                            directory_query=Some((id,request,std::time::Instant::now(),query));
+                            outgoing.push(Out::Query(space::Query{id,kind:Some(kind)}));
+                        }else{notify(tx,ctx,Update::Directory(request,Err("Recherche invalide.".into())))?;}
+                    }
                     Command::Recording{request,query}=>{
                         if record_query.as_ref().is_some_and(|(_,_,at,_)|at.elapsed()<Duration::from_secs(20)){
                             notify(tx,ctx,Update::Recording(request,Err("Une demande est déjà en cours.".into())))?;
@@ -477,6 +490,10 @@ async fn run(
                                 notify(tx,ctx,Update::SpaceClosed(space.name))?;
                             }
                             Some(In::Answer(answer)) if joined=>{
+                                if directory_query.as_ref().is_some_and(|(id,_,_,_)|*id==answer.id){
+                                    let (_,request,_,query)=directory_query.take().unwrap();
+                                    notify(tx,ctx,Update::Directory(request,query.answer(answer.kind)))?;continue;
+                                }
                                 if record_query.as_ref().is_some_and(|(id,_,_,_)|*id==answer.id){
                                     let (_,request,_,query)=record_query.take().unwrap();
                                     notify(tx,ctx,Update::Recording(request,query.answer(answer.kind)))?;continue;
