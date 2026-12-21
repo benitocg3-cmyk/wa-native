@@ -182,6 +182,8 @@ pub struct Peer {
     #[prost(string, tag = "3")] pub name: String,
     #[prost(message, repeated, tag = "4")] pub textures: Vec<CharacterTexture>,
     #[prost(message, optional, tag = "5")] pub position: Option<Position>,
+    #[prost(string,tag="7")] pub visit_card_url:String,
+    #[prost(string,tag="8")] pub user_uuid:String,
     #[prost(uint32,tag="9")] pub outline:u32,
     #[prost(bool,tag="10")] pub has_outline:bool,
     #[prost(int32, tag = "11")] pub availability:i32,

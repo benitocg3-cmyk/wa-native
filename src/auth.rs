@@ -12,11 +12,11 @@ pub struct Identity { pub token: String, pub room: String, pub pusher: String }
 #[serde(rename_all = "camelCase")]
 struct Exchange { token: String, target_url: String }
 pub struct MatrixLogin { pub server:Url, pub token:String, pub expected_user:Option<String> }
-pub struct SignIn { pub identity:Identity,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String> }
+pub struct SignIn { pub identity:Identity,pub user_uuid:Option<String>,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String> }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Me {
-    auth_token:Option<String>, matrix_server_url:Option<String>, matrix_user_id:Option<String>,
+    auth_token:Option<String>, user_uuid:Option<String>, matrix_server_url:Option<String>, matrix_user_id:Option<String>,
 }
 struct Callback { code:String,matrix_token:Option<String> }
 
@@ -107,12 +107,14 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
     }
     let mut identity=Identity{token:exchange.token,room:target_room.to_string(),pusher};
     let mut matrix=None;
+    let mut user_uuid=None;
     let mut matrix_notice=None;
     // The account lookup resolves the trusted Matrix homeserver and refreshes the WA token.
     let mut me_url=network::endpoint(&identity.pusher,"me")?;
     me_url.query_pairs_mut().append_pair("token",&identity.token).append_pair("playUri",&identity.room);
     let me=client.get(me_url).send().ok().and_then(|r|network::bytes(r).ok()).and_then(|bytes|serde_json::from_slice::<Me>(&bytes).ok());
     if let Some(me)=me{
+        user_uuid=me.user_uuid.filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control));
         if let Some(token)=me.auth_token.filter(|s|!s.is_empty() && s.len()<=16384){identity.token=token;}
         if let Some(token)=callback.matrix_token{
             let server=me.matrix_server_url.or_else(||network::matrix_server(&client,&target_room));
@@ -124,7 +126,7 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
             }
         }
     }else if callback.matrix_token.is_some(){matrix_notice=Some("Identité Matrix inaccessible.".into());}
-    Ok(SignIn{identity,matrix,matrix_notice})
+    Ok(SignIn{identity,user_uuid,matrix,matrix_notice})
 }
 #[cfg(test)]
 mod tests {

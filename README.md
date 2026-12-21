@@ -79,3 +79,5 @@ Les zones émetteur/auditeur et le mégaphone global WAM déclarent leurs espace
 La bibliothèque Mes enregistrements interroge le serveur pour le compte connecté, affiche les vignettes à la demande et permet la suppression après confirmation. Le téléchargement de MP4 se fait en flux directement vers un fichier non existant (8 Gio maximum, annulation et retrait des fichiers incomplets). La vidéo locale peut être ouverte dans le lecteur système ; le décodage vidéo intégré n’est pas encore porté. Les URLs signées ne sont pas conservées dans les préférences.
 
 La messagerie Matrix native gère aussi les réponses liées à un événement, la modification de ses messages texte, les réactions et leur retrait, la suppression d’événements et les indicateurs de saisie. Les relations sont conservées dans un cache borné ; les modifications reçues ne remplacent un message que si elles proviennent de son auteur.
+
+Les bureaux personnels dynamiques WAM disposent également d'une attribution/libération native avec confirmation serveur et contrôle des tags du compte (les bureaux fixes ne sont pas modifiés automatiquement).

@@ -140,7 +140,7 @@ pub struct ObjectCreate{
     #[prost(uint32,tag="9")] pub height:u32,
     #[prost(bool,optional,tag="10")] pub modify_server_data:Option<bool>,
 }
-fn json(value:Value,depth:usize)->Json{
+pub(crate) fn json(value:Value,depth:usize)->Json{
     if depth>=24{return Json::Null;}
     match value.kind{
         Some(Kind::NumberValue(n))=>Number::from_f64(n).map(Json::Number).unwrap_or(Json::Null),
@@ -205,7 +205,7 @@ fn proto_value(value:&Json,depth:usize)->Option<Value>{
     };
     Some(Value{kind:Some(kind)})
 }
-fn encode_properties(p:&[Json])->Option<Vec<Value>>{
+pub(crate) fn encode_properties(p:&[Json])->Option<Vec<Value>>{
     if p.len()>128||serde_json::to_string(p).ok()?.len()>65536{return None;}
     let mut ids=std::collections::BTreeSet::new();
     if p.iter().any(|v|!v.is_object()||v.get("type").and_then(Json::as_str).is_none()||

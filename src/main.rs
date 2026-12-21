@@ -35,6 +35,7 @@ mod annotation;
 mod broadcast;
 mod recordings;
 mod preferences;
+mod personal;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -75,6 +76,8 @@ struct NativeApp {
     map_url:String,
     raw_map:Option<std::sync::Arc<str>>,
     account_connected:bool,
+    account_uuid:Option<String>,
+    desks:personal::Desks,
     walk_path:Option<Walk>,
     presence:presence::Presence,
     selected_object:Option<String>,
@@ -138,7 +141,7 @@ impl NativeApp {
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
             shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),meetings:meeting::Meetings::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,desks:personal::Desks::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -193,7 +196,7 @@ impl NativeApp {
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.auth_cancel=Some(cancel.clone());
         self.auth_pending=Some(rx);
-        self.identity=None;self.account_connected=false;
+        self.identity=None;self.account_connected=false;self.account_uuid=None;
         self.loaded=None;
         self.status="Connexion dans le navigateur système…".into();
         let ctx=ctx.clone();
@@ -212,7 +215,7 @@ impl NativeApp {
         match result {
             Some(Ok(Ok((mut sign_in,preview)))) => {
                 sign_in.identity.room=preview.room_url.clone();
-                self.identity=Some(sign_in.identity);self.account_connected=true;
+                self.identity=Some(sign_in.identity);self.account_connected=true;self.account_uuid=sign_in.user_uuid;
                 if preview.features.chat&&preview.features.matrix{if let Some(login)=sign_in.matrix{self.matrix.start(login,ctx.clone());}}
                 if let Some(notice)=sign_in.matrix_notice{self.matrix.note(notice);}
                 self.room=preview.room_url.clone();
@@ -238,7 +241,7 @@ impl NativeApp {
         self.reconnect_at=None;self.reconnect_attempt=0;
         self.join_after_load=false;self.travel_area=None;self.travel_selection=None;
         self.clear_catalogue();
-        self.identity=None;self.account_connected=false;
+        self.identity=None;self.account_connected=false;self.account_uuid=None;
         self.matrix.clear();
         self.matrix_announced=None;
         let room = self.room.clone();
@@ -259,7 +262,7 @@ impl NativeApp {
         self.clear_catalogue();
         self.matrix.clear();
         self.matrix_announced=None;
-        self.identity = None;self.account_connected=false;self.features=desktop::Features::default();self.map_url.clear();self.raw_map=None;
+        self.identity = None;self.account_connected=false;self.account_uuid=None;self.features=desktop::Features::default();self.map_url.clear();self.raw_map=None;
         self.atlases.clear();
         self.cache=sprites::Cache::new(ctx.clone());
         self.missing_atlases = 0;
@@ -336,7 +339,7 @@ impl NativeApp {
             self.identity.as_ref().filter(|id|id.room==current&&id.pusher==pusher).map(|id|auth::Identity{room:destination.to_string(),pusher:pusher.clone(),token:id.token.clone()})
         }else{None};
         self.disconnect();self.clear_catalogue();
-        if !same_origin{self.matrix.clear();self.account_connected=false;}
+        if !same_origin{self.matrix.clear();self.account_connected=false;self.account_uuid=None;}
         self.identity=identity.clone();
         self.room=destination.to_string();
         self.pusher=if same_origin{pusher}else{String::new()};
@@ -361,7 +364,7 @@ impl NativeApp {
         self.media.clear();
         self.matrix_announced=None;
         self.teleport=None;
-        self.zones=zones::Zones::default();self.zone_controls=zone_features::Controls::default();self.editor=mapedit::Editor::default();
+        self.desks=personal::Desks::default();self.zones=zones::Zones::default();self.zone_controls=zone_features::Controls::default();self.editor=mapedit::Editor::default();
         self.scene.clear_access(&mut self.world);
         self.textures.clear();
         self.moving = false;
@@ -457,8 +460,8 @@ impl NativeApp {
                     Ok(live::Update::Variable(v))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&v.value){self.script.dispatch("var",serde_json::json!({"name":v.name,"value":value}));}},
                     Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"name":ev.name,"data":script::from_wire(ev.data),"senderId":ev.sender})),
                     Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
-                    Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
-                    Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
+                    Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.desks.observe(&edit);self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
+                    Ok(live::Update::MapEdit(edit))=>{self.desks.observe(&edit);self.editor.incoming(edit,&mut self.scene,&mut self.world);},
                     Ok(live::Update::MatrixAreaGranted(id))=>{if self.features.chat&&self.features.matrix{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=false;self.shell.people=false;}}}},
                     Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
                     Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.zones.broadcast.closed(&name);self.media.leave(&name);},
@@ -1339,6 +1342,7 @@ impl eframe::App for NativeApp {
                     if let Some(session)=&self.session{
                         self.presence.controls(ui,session,&self.peers,self.social.self_id);
                         self.zone_controls.ui(ui,&self.scene,self.player_px,session);
+                        self.desks.ui(ui,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,&self.peers,session);
                     }
                     if let Some(message)=self.presence.announcements.front().cloned(){
                         ui.group(|ui|{

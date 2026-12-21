@@ -49,6 +49,7 @@ pub enum Command {
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
     Edit(crate::mapedit::Edit),
+    PersonalDesk(crate::personal::Change),
     ScriptVariable{request:u64,variable:crate::protocol::Variable,player:Option<crate::protocol::PlayerVariable>},
     ScriptEvent{request:u64,event:crate::protocol::SendScriptEvent},
     Say(String), Emote(String), Availability(i32), ChatId(String), Outline(Option<u32>),
@@ -415,6 +416,7 @@ async fn run(
                         }else{script_ack=Some((request,false));}
                     }
                     Command::Edit(edit) if can_edit&&edit.encoded_len()<=(if edit.uploads_file(){crate::mapedit::UPLOAD_LIMIT+4096}else{128*1024})=>outgoing.push(Out::MapEdit(edit)),
+                    Command::PersonalDesk(change)=>{let edit=change.into_edit();if edit.encoded_len()<=128*1024{outgoing.push(Out::MapEdit(edit));}}
                     Command::EnterArea(request)=>outgoing.extend(spaces.request_with(request,0,"area")),
                     Command::EnterBroadcast{request,filter,global}=>outgoing.extend(spaces.request_with(request,filter,if global{"megaphone"}else{"speaker_zone"})),
                     Command::BroadcastState{room,speaker,attendees}=>{
