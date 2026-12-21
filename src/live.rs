@@ -39,6 +39,7 @@ pub enum Command {
     LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
     EntitySound{id:String,url:String},
     FileToken(u64),
+    ZoneLock{area_id:String,property_id:String,locked:bool},
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
@@ -284,6 +285,8 @@ async fn run(
                 let mut echo=None;
                 let mut script_ack=None;
                 match command {
+                    Command::ZoneLock{area_id,property_id,locked} if !area_id.is_empty()&&area_id.len()<=128&&!property_id.is_empty()&&property_id.len()<=128=>
+                        outgoing.push(Out::SetAreaVariable(AreaVariable{area_id,property_id,key:"lock".into(),value:locked.to_string()})),
                     Command::FileToken(request)=>{
                         if file_query.as_ref().is_some_and(|(_,_,at)|at.elapsed()<Duration::from_secs(15)){
                             notify(tx,ctx,Update::FileToken(request,None))?;

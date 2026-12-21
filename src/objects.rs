@@ -12,19 +12,19 @@ impl Action{
     pub fn label(&self)->&str{match self{Self::Link{label,..}|Self::Audio{label,..}|Self::File{label,..}=>label}}
 }
 #[derive(Clone,Debug)]
-pub struct Info{pub name:String,pub description:String,pub actions:Vec<Action>}
+pub struct Info{pub name:String,pub description:String,pub searchable:bool,pub actions:Vec<Action>}
 fn text(p:&Value,key:&str,max:usize)->String{
     p.get(key).and_then(Value::as_str).unwrap_or("").chars().filter(|c|!c.is_control()||*c=='\n').take(max).collect()
 }
 impl Info{
     pub fn parse(name:Option<String>,properties:Vec<Value>)->Option<Box<Self>>{
-        let mut info=Self{name:name.unwrap_or_default().chars().take(128).collect(),description:String::new(),actions:Vec::new()};
+        let mut info=Self{name:name.unwrap_or_default().chars().take(128).collect(),description:String::new(),searchable:false,actions:Vec::new()};
         // Bound retained strings per interactive entity. Most entities allocate nothing.
         let mut remaining=4096usize;
         for p in properties.iter().take(64){
             let label=text(p,"buttonLabel",100);
             match p.get("type").and_then(Value::as_str){
-                Some("entityDescriptionProperties")=>{info.description=text(p,"description",512);}
+                Some("entityDescriptionProperties")=>{info.description=text(p,"description",512);info.searchable=p.get("searchable").and_then(Value::as_bool)==Some(true);}
                 Some("openWebsite")|Some("openFile")|Some("playAudio") if info.actions.len()<8=>{
                     let audio=p.get("type").and_then(Value::as_str)==Some("playAudio");
                     let Some(link)=p.get(if audio{"audioLink"}else{"link"}).and_then(Value::as_str).filter(|s|!s.is_empty()&&s.len()<=2048) else{continue};
@@ -43,7 +43,7 @@ impl Info{
                 _=>{}
             }
         }
-        (!info.actions.is_empty()||!info.description.is_empty()).then(||Box::new(info))
+        (!info.actions.is_empty()||!info.description.is_empty()||info.searchable).then(||Box::new(info))
     }
 }
 pub fn url(base:&str,link:&str)->Option<Url>{

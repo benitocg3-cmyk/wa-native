@@ -23,6 +23,7 @@ mod presence;
 mod objects;
 mod files;
 mod property_edit;
+mod zone_features;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -106,6 +107,7 @@ struct NativeApp {
     matrix_announced:Option<String>,
     teleport: Option<String>,
     zones:zones::Zones,
+    zone_controls:zone_features::Controls,
     editor:mapedit::Editor,
     travel_area:Option<String>,
     join_after_load:bool,
@@ -122,7 +124,7 @@ impl NativeApp {
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
+            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),zone_controls:zone_features::Controls::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
 
@@ -333,7 +335,7 @@ impl NativeApp {
         self.media.clear();
         self.matrix_announced=None;
         self.teleport=None;
-        self.zones=zones::Zones::default();self.editor=mapedit::Editor::default();
+        self.zones=zones::Zones::default();self.zone_controls=zone_features::Controls::default();self.editor=mapedit::Editor::default();
         self.scene.clear_access(&mut self.world);
         self.textures.clear();
         self.moving = false;
@@ -422,7 +424,7 @@ impl NativeApp {
                         let position=self.world.can_walk(self.player.0,self.player.1).then(||self.location(2));
                         if let Err(e)=session.command(live::Command::ReadyJoin(position)){self.status=e;}
                     }
-                    Ok(live::Update::AreaVariable(v))=>self.scene.apply_area_variables(vec![v],&mut self.world,self.player_px),
+                    Ok(live::Update::AreaVariable(v))=>{self.zone_controls.acknowledge(&v);self.scene.apply_area_variables(vec![v],&mut self.world,self.player_px);},
                     Ok(live::Update::Variable(v))=>{if let Ok(value)=serde_json::from_str::<serde_json::Value>(&v.value){self.script.dispatch("var",serde_json::json!({"name":v.name,"value":value}));}},
                     Ok(live::Update::ScriptEvent(ev))=>self.script.dispatch(&format!("event:{}",ev.name),serde_json::json!({"name":ev.name,"data":script::from_wire(ev.data),"senderId":ev.sender})),
                     Ok(live::Update::ScriptReply(request,ok))=>self.script.reply(request,ok),
@@ -715,14 +717,19 @@ impl NativeApp {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (response, painter) = ui.allocate_painter(available, egui::Sense::click());
         let rect = painter.clip_rect();
-        let tile = if self.remote { (self.world.tile_width as f32 * self.zoom).max(0.1) }
+        let visual=if self.joined&&!self.editor.visible{zone_features::visual(&self.scene,self.player_px)}else{zone_features::Visual::default()};
+        let zoom=visual.focus.map(|f|{
+            (rect.width()/(f.size.0+2.*f.margin).max(1.)).min(rect.height()/(f.size.1+2.*f.margin).max(1.)).clamp(0.1,3.)
+        }).unwrap_or(self.zoom);
+        let camera=visual.focus.map(|f|f.center).unwrap_or(self.player_px);
+        let tile = if self.remote { (self.world.tile_width as f32 * zoom).max(0.1) }
             else { ((rect.width()-24.)/self.world.width as f32).min((rect.height()-24.)/self.world.height as f32).max(0.1) };
-        let tile_y=if self.remote{self.world.tile_height as f32*self.zoom}else{tile};
+        let tile_y=if self.remote{self.world.tile_height as f32*zoom}else{tile};
         let extent = Vec2::new(self.world.width as f32 * tile, self.world.height as f32 * tile_y);
         let origin = if self.remote {
-            let ideal=rect.center()-Vec2::new(self.player_px.0*self.zoom,self.player_px.1*self.zoom);
+            let ideal=rect.center()-Vec2::new(camera.0*zoom,camera.1*zoom);
             Pos2::new(if extent.x>rect.width() { ideal.x.clamp(rect.right()-extent.x,rect.left()) } else {rect.center().x-extent.x/2.},
-                if extent.y>rect.height() {ideal.y.clamp(rect.bottom()-extent.y,rect.top())} else {rect.center().y-extent.y/2.})
+                if extent.y>rect.height() {ideal.y.clamp(rect.bottom()-extent.y,rect.top()) } else {rect.center().y-extent.y/2.})
         } else { rect.center()-extent/2. };
         let x1 = (((rect.left() - origin.x) / tile).floor().max(0.0) as usize).min(self.world.width);
         let y1 = (((rect.top() - origin.y) / tile_y).floor().max(0.0) as usize).min(self.world.height);
@@ -927,6 +934,7 @@ impl NativeApp {
         draws.sort_by(|a,b| a.0.total_cmp(&b.0));
         for (_,shape) in draws { painter.add(shape); }
         for shape in foreground{painter.add(shape);}
+        if let Some(highlight)=visual.highlight{highlight.paint(&painter,rect,origin,scale);}
         if self.editor.visible{
             if self.editor.areas_tab(){
                 for a in self.scene.areas.iter().take(10000){
@@ -1160,6 +1168,7 @@ impl eframe::App for NativeApp {
                         self.social.toolbar(ui,session);
                         self.presence.controls(ui,session,&self.peers,self.social.self_id);
                         self.media.ui(ui,session);
+                        self.zone_controls.ui(ui,&self.scene,self.player_px,session);
                     }
                     if let Some(message)=self.presence.announcements.front().cloned(){
                         ui.group(|ui|{
@@ -1206,6 +1215,9 @@ impl eframe::App for NativeApp {
                     for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)&&self.scene.can_enter(a)).take(128) {
                         if !area.name.is_empty() { ui.label(&area.name); }
                         for prop in &area.properties {
+                            if prop.get("type").and_then(|v|v.as_str())==Some("areaDescriptionProperties"){
+                                if let Some(desc)=prop.get("description").and_then(|v|v.as_str()).filter(|s|!s.is_empty()){ui.label(desc.chars().take(512).collect::<String>());}
+                            }
                             if prop.get("type").and_then(|v| v.as_str())==Some("tooltipPropertyData") {
                                 if let Some(content)=prop.get("content").and_then(|v|v.as_str()) { ui.label(content); }
                             }
@@ -1244,7 +1256,10 @@ impl eframe::App for NativeApp {
             self.render_world(ui);
         });
         self.object_panel(ctx);
-        if self.joined{self.files.ui(ctx);}
+        if self.joined{
+            self.files.ui(ctx);
+            if let Some(target)=self.zone_controls.search(ctx,&self.scene,&self.world,self.player){self.click_walk(target,ctx);}
+        }
     }
 }
 

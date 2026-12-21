@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47, 53")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25, 26, 30, 43, 44, 45, 46, 47, 53")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -62,6 +62,7 @@ pub enum Out {
     #[prost(message, tag = "43")] Public(space::PublicOut),
     #[prost(message,tag="44")] Private(space::PrivateOut),
     #[prost(message,tag="45")] MatrixLeave(space::Name),
+    #[prost(message,tag="46")] SetAreaVariable(AreaVariable),
     #[prost(message,tag="47")] Back(space::BackOut),
     #[prost(message,tag="53")] Entity(EntityMessage),
 }
@@ -315,6 +316,11 @@ mod tests {
         assert_eq!(Client{kind:Some(Out::FollowRequest(FollowRequest{leader:7,forced:false}))}.encode_to_vec(),vec![122,2,8,7]);
         assert_eq!(Client{kind:Some(Out::LockGroup(GroupLock{locked:true}))}.encode_to_vec(),vec![146,1,2,8,1]);
         assert!(matches!(Server::decode(&[178,1,4,8,7,16,9][..]).unwrap().kind,Some(In::FollowConfirm(FollowLink{leader:7,follower:9}))));
+    }
+    #[test]
+    fn lock_zone_wire(){
+        let msg=AreaVariable{area_id:"a".into(),property_id:"p".into(),key:"lock".into(),value:"true".into()};
+        assert_eq!(Client{kind:Some(Out::SetAreaVariable(msg))}.encode_to_vec(),vec![242,2,18,10,1,97,18,1,112,26,4,108,111,99,107,34,4,116,114,117,101]);
     }
     #[test]
     fn entity_sound_wire_bytes(){
