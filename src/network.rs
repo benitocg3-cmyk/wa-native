@@ -138,12 +138,13 @@ fn attribute(tag:&str,name:&str)->Option<String>{
 }
 fn advertised_hash(html:&str)->Option<String>{
     let meta=regex::Regex::new(r"(?i)<meta\b[^>]*>").ok()?;
-    meta.find_iter(html).find_map(|m|{
+    let hash = meta.find_iter(html).find_map(|m|{
         let tag=m.as_str();
         if attribute(tag,"name")?.eq_ignore_ascii_case("wa-api-version"){
             attribute(tag,"content").filter(|v|valid_hash(v))
         }else{None}
-    })
+    });
+    hash
 }
 // Older frontends don't advertise the hash in HTML. Read only the static
 // version assignment in their own scripts, never evaluate JavaScript.
