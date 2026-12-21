@@ -33,7 +33,7 @@ struct Prefab {
     #[serde(default)] collision_grid: Vec<Vec<u8>>,
     #[serde(default)] depth_offset: f32,
 }
-#[derive(Deserialize)]
+#[derive(Clone,Deserialize)]
 pub struct Area {
     #[serde(default)] pub id:String,
     pub x: f32, pub y: f32, pub width: f32, pub height: f32,
@@ -45,13 +45,34 @@ impl Area {
         self.properties.iter().any(|p| matches!(p.get("type").and_then(|v|v.as_str()),
             Some("restrictedRightsPropertyData" | "personalAreaPropertyData" | "lockableAreaPropertyData" | "maxUsersInAreaPropertyData")))
     }
+    pub fn permitted(&self,tags:&[String])->bool{
+        if !self.restricted(){return true;}
+        self.properties.iter().all(|p|match p.get("type").and_then(|v|v.as_str()){
+            Some("personalAreaPropertyData"|"lockableAreaPropertyData"|"maxUsersInAreaPropertyData")=>false,
+            Some("restrictedRightsPropertyData")=>{
+                let read=p.get("readTags").and_then(|v|v.as_array());
+                let write=p.get("writeTags").and_then(|v|v.as_array());
+                if read.is_none()||write.is_none(){return false;}
+                let mut rights=read.into_iter().flatten().chain(write.into_iter().flatten()).filter_map(|v|v.as_str()).peekable();
+                rights.peek().is_none()||rights.any(|right|tags.iter().any(|tag|tag==right))
+            }
+            _=>true,
+        })
+    }
     pub fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.width && y < self.y + self.height
     }
 }
-pub struct Object { pub x: f32, pub y: f32, pub depth_offset: f32, pub url: String }
+pub(crate) struct PreparedPrefab{depth_offset:f32,blocked:Vec<(u8,u8)>}
+pub struct Object { pub id:String,pub x: f32, pub y: f32, pub depth_offset: f32, pub url: String, prefab:(String,String) }
 #[derive(Default)]
-pub struct Scene { pub objects: Vec<Object>, pub areas: Vec<Area>, pub unresolved: usize }
+pub struct Scene {
+    pub objects:Vec<Object>, pub areas:Vec<Area>, pub unresolved:usize,
+    pub(crate) prefabs:BTreeMap<(String,String),(PreparedPrefab,String)>,
+    pub(crate) base_obstacles:Vec<bool>,
+    pub editable:bool,
+    pub(crate) tags:Vec<String>,
+}
 
 fn resource(base: &Url, reference: &str) -> Result<Url, String> {
     let candidate = base.join(reference).map_err(|_| "URL de ressource WAM invalide.")?;
@@ -68,8 +89,9 @@ impl Document {
     pub fn load(client: &Client, url: &Url) -> Result<Self, String> { fetch(client, url) }
     pub fn tiled_url(&self, base: &Url) -> Result<Url, String> { resource(base, &self.map_url) }
     pub fn instantiate(self, client: &Client, base: &Url, additional_collections: &[String], world: &mut World) -> Scene {
-        let mut scene = Scene { areas: self.areas, ..Scene::default() };
+        let mut scene = Scene { areas: self.areas.into_iter().take(10000).collect(), base_obstacles:world.obstacles.clone(),editable:true,..Scene::default() };
         let mut prefabs = BTreeMap::new();
+        let mut collision_budget=0usize;
         let declared = self.entity_collections.into_iter().filter(|s| matches!(s.kind.as_str(), "file" | "marketplace")).map(|s| s.url);
         for reference in declared.chain(additional_collections.iter().cloned()).take(32) {
             let Ok(url) = resource(base, &reference) else { continue };
@@ -77,31 +99,28 @@ impl Document {
             for prefab in collection.collection.into_iter().take(5000) {
                 if prefabs.len() >= 10_000 { break; }
                 let Ok(image) = resource(&url, &prefab.image_path) else { continue };
-                prefabs.insert((collection.collection_name.clone(), prefab.id.clone()), (prefab, image.to_string()));
+                let mut blocked=Vec::new();
+                for (y,row) in prefab.collision_grid.iter().take(128).enumerate(){
+                    for (x,value) in row.iter().take(128).enumerate(){if *value==1{blocked.push((x as u8,y as u8));}}
+                }
+                if collision_budget.saturating_add(blocked.len())>1_000_000{continue;}
+                collision_budget+=blocked.len();
+                prefabs.insert((collection.collection_name.clone(),prefab.id),(PreparedPrefab{depth_offset:prefab.depth_offset,blocked},image.to_string()));
             }
-        }
-        // Fail closed for access-control areas until server-authorized rights are available.
-        for area in &scene.areas {
-            if area.restricted() { block_rect(world,area.x,area.y,area.width,area.height); }
         }
         let entity_count = self.entities.len();
         scene.unresolved += entity_count.saturating_sub(10_000);
-        for (_, entity) in self.entities.into_iter().take(10_000) {
+        for (id, entity) in self.entities.into_iter().take(10_000) {
             let Some(reference) = entity.prefab_ref else { scene.unresolved += 1; continue };
-            let Some((prefab, image)) = prefabs.get(&(reference.collection_name, reference.id)) else {
+            let key=(reference.collection_name,reference.id);
+            let Some((prefab, image)) = prefabs.get(&key) else {
                 scene.unresolved += 1; continue;
             };
             if !entity.x.is_finite() || !entity.y.is_finite() { scene.unresolved += 1; continue; }
-            for (row, line) in prefab.collision_grid.iter().take(128).enumerate() {
-                for (col, value) in line.iter().take(128).enumerate() {
-                    if *value == 1 {
-                        block_rect(world, entity.x + col as f32 * 32., entity.y + row as f32 * 32., 32., 32.);
-                    }
-                }
-            }
-            scene.objects.push(Object { x: entity.x, y: entity.y,
-                depth_offset: prefab.depth_offset, url: image.clone() });
+            scene.objects.push(Object { id,x: entity.x, y: entity.y,
+                depth_offset: prefab.depth_offset, url: image.clone(),prefab:key });
         }
+        scene.prefabs=prefabs;scene.refresh_collisions(world);
         // Prefer a default WAM start area with a walkable tile.
         if let Some(area) = scene.areas.iter().find(|a| a.properties.iter().any(|p|
             p.get("type").and_then(|v| v.as_str()) == Some("start") &&
@@ -117,6 +136,28 @@ impl Document {
         }
         world.ensure_spawn();
         scene
+    }
+}
+impl Scene{
+    pub fn can_enter(&self,area:&Area)->bool{area.permitted(&self.tags)}
+    pub fn set_tags(&mut self,tags:Vec<String>,world:&mut World){self.tags=tags.into_iter().take(512).collect();self.refresh_collisions(world);}
+    pub fn refresh_collisions(&self,world:&mut World){
+        if self.base_obstacles.len()!=world.obstacles.len(){return;}
+        world.obstacles.clone_from(&self.base_obstacles);
+        for area in &self.areas{if !self.can_enter(area){block_rect(world,area.x,area.y,area.width,area.height);}}
+        for entity in &self.objects{
+            if let Some((prefab,_))=self.prefabs.get(&entity.prefab){
+                for &(col,row) in &prefab.blocked{block_rect(world,entity.x+col as f32*32.,entity.y+row as f32*32.,32.,32.);}
+            }
+        }
+    }
+    pub fn upsert_object(&mut self,id:String,x:i32,y:i32,collection:String,prefab_id:String)->bool{
+        if self.objects.len()>=10000&&!self.objects.iter().any(|o|o.id==id){return false;}
+        let key=(collection,prefab_id);
+        let Some((prefab,url))=self.prefabs.get(&key) else{return false};
+        let object=Object{id:id.clone(),x:x as f32,y:y as f32,depth_offset:prefab.depth_offset,url:url.clone(),prefab:key};
+        if let Some(old)=self.objects.iter_mut().find(|o|o.id==id){*old=object;}else{self.objects.push(object);}
+        true
     }
 }
 fn block_rect(world: &mut World, x: f32, y: f32, w: f32, h: f32) {

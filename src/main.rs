@@ -16,6 +16,7 @@ mod media;
 mod p2p;
 mod capture;
 mod zones;
+mod mapedit;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -81,6 +82,7 @@ struct NativeApp {
     matrix_announced:Option<String>,
     teleport: Option<String>,
     zones:zones::Zones,
+    editor:mapedit::Editor,
     travel_area:Option<String>,
     join_after_load:bool,
     travel_selection:Option<BTreeMap<String,String>>,
@@ -96,7 +98,7 @@ impl NativeApp {
             pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
             meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),travel_area:None,join_after_load:false,travel_selection:None,
+            loaded: None, session: None, joined: false, player_name: "Visiteur".into(), peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
 
@@ -297,7 +299,8 @@ impl NativeApp {
         self.media.clear();
         self.matrix_announced=None;
         self.teleport=None;
-        self.zones=zones::Zones::default();
+        self.zones=zones::Zones::default();self.editor=mapedit::Editor::default();
+        self.scene.set_tags(vec![],&mut self.world);
         self.textures.clear();
         self.moving = false;
     }
@@ -331,7 +334,8 @@ impl NativeApp {
                         self.textures = user.textures;
                         self.joined = true;
                         self.social.reset();
-                        self.social.self_id=user.id;
+                        self.social.self_id=user.id;self.editor.allowed=user.can_edit;
+                        if !self.world.can_walk(self.player.0,self.player.1){self.world.ensure_spawn();self.player=self.world.spawn;session.move_to(self.location(self.direction));}
                         let pos=self.location(self.direction);
                         if let Some((room,_))=&self.loaded{self.zones.prime(&self.scene,room,pos.x as f32,pos.y as f32);}
                         self.status = "Connecté au salon".into();
@@ -344,6 +348,9 @@ impl NativeApp {
                         if let Some(old) = self.peers.get_mut(&peer.id) { old.position = peer.position; }
                     }
                     Ok(live::Update::Leave(id)) => { self.peers.remove(&id);self.social.speech.remove(&id);self.social.emotes.remove(&id); }
+                    Ok(live::Update::AccessTags(tags))=>self.scene.set_tags(tags,&mut self.world),
+                    Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
+                    Ok(live::Update::MapEdit(edit))=>self.editor.incoming(edit,&mut self.scene,&mut self.world),
                     Ok(live::Update::MatrixAreaGranted(id))=>{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=true;}}},
                     Ok(live::Update::SpaceOpened(name,id))=>self.social.open(name,id),
                     Ok(live::Update::SpaceClosed(name))=>{self.social.close(&name);self.media.leave(&name);},
@@ -717,6 +724,7 @@ impl eframe::App for NativeApp {
             if self.matrix.visible{self.matrix.panel(ctx);}
             else if let Some(session)=&self.session{self.social.panel(ctx,session);}
         }
+        if let Some(session)=&self.session{if self.joined{let pos=self.location(self.direction);self.editor.ui(ctx,&self.scene,session,pos.x,pos.y);}}
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.heading(&self.title);
             if self.remote {
@@ -727,6 +735,7 @@ impl eframe::App for NativeApp {
                 if self.scene.unresolved > 0 { ui.label(format!("{} objets WAM non résolus", self.scene.unresolved)); }
                 if self.joined {
                     if let Some(session)=&self.session{self.social.toolbar(ui,session);self.media.ui(ui,session);}
+                    if self.editor.allowed&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’éditeur"}else{"Modifier les zones"}).clicked(){self.editor.visible=!self.editor.visible;}
                     if self.matrix.connected(){
                         if ui.button(if self.matrix.visible{"Chat de proximité"}else{"Messagerie Matrix"}).clicked(){self.matrix.visible=!self.matrix.visible;self.social.visible=true;}
                         if self.matrix.user.is_some(){

@@ -15,7 +15,7 @@ pub enum Update {
     Move(PeerPosition),
     Leave(i32),
     End(String),
-    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String),
+    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
     SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
@@ -25,6 +25,7 @@ pub enum Command {
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
+    Edit(crate::mapedit::Edit),
     Say(String), Emote(String), Availability(i32), ChatId(String),
     EnterArea(space::Request), ExitArea(String), MatrixAreaEnter(String), MatrixAreaLeave(String),
     MediaState{room:String,mic:bool,camera:bool,screen:bool},
@@ -189,6 +190,7 @@ async fn run(
     let mut incoming = 0u32;
     let mut local_join_requested = false;
     let mut joined = false;
+    let mut can_edit=false;
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
     let mut ice_requested=false;
@@ -273,6 +275,7 @@ async fn run(
                         matrix_queries.retain(|_,r|r!=&room);
                         outgoing.push(Out::MatrixLeave(space::Name{name:room}));
                     }
+                    Command::Edit(edit) if can_edit&&edit.encoded_len()<=128*1024=>outgoing.push(Out::MapEdit(edit)),
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
                     Command::ExitArea(name)=>{outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
@@ -289,13 +292,16 @@ async fn run(
                         incoming = frame.nonce;
                         deadline = tokio::time::Instant::now() + if joined { Duration::from_secs(65) } else { Duration::from_secs(15) };
                         match frame.payload.and_then(|payload| payload.kind) {
-                            Some(In::Connected(_)) if !local_join_requested => {
+                            Some(In::Connected(connected)) if !local_join_requested => {
+                                can_edit=connected.can_edit;
+                                notify(tx,ctx,Update::AccessTags(connected.tags))?;
+                                if let Some(mut changes)=connected.changes{changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
                                 local_join_requested = true;
                                 sink.send(next_out(Out::Join(Join { position: Some(initial), viewport: Some(view), name: name.clone(), availability: 1 }))).await
                                     .map_err(|_| "Envoi du join impossible.")?;
                             }
                             Some(In::Joined(user)) if local_join_requested => {
-                                joined = true;
+                                joined = true;can_edit=user.can_edit;
                                 local_textures=user.textures.clone();
                                 notify(tx, ctx, Update::Joined(user))?;
                             }
@@ -334,6 +340,7 @@ async fn run(
                                         Event::Position(peer) if joined => notify(tx, ctx, Update::Move(peer))?,
                                         Event::Leave(peer) if joined => notify(tx, ctx, Update::Leave(peer.id))?,
                                         Event::Details(details) if joined=>notify(tx,ctx,Update::Details(details))?,
+                                        Event::MapEdit(edit) if joined=>notify(tx,ctx,Update::MapEdit(edit))?,
                                         Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
                                         Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
                                         Event::SpaceUser(user)|Event::SpaceUpdate(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUser(user))?,
@@ -454,9 +461,9 @@ mod tests {
             async fn send(socket:&mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,nonce:u32,kind:In){
                 socket.send(Message::Binary(Inbound{nonce,payload:Some(Server{kind:Some(kind)})}.encode_to_vec().into())).await.unwrap();
             }
-            send(&mut socket,1,In::Connected(Empty{})).await;
+            send(&mut socket,1,In::Connected(crate::mapedit::Connected::default())).await;
             assert!(matches!(recv(&mut socket).await,Out::Join(_)));
-            send(&mut socket,2,In::Joined(Joined{id:7,textures:vec![]})).await;
+            send(&mut socket,2,In::Joined(Joined{id:7,textures:vec![],can_edit:false})).await;
             send(&mut socket,3,In::JoinSpace(space::Request{name:"bubble".into(),properties:vec!["name".into()]})).await;
             let Out::Query(query)=recv(&mut socket).await else{panic!("missing space query")};
             assert!(matches!(query.kind,Some(space::QueryKind::Join(space::Join{ref name,filter:0,..})) if name=="bubble"));

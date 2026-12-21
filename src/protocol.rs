@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 20, 21, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 6, 13, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -49,6 +49,7 @@ pub enum Out {
     #[prost(message, tag = "13")] Emote(EmotePrompt),
     #[prost(message, tag = "20")] Query(space::Query),
     #[prost(message, tag = "21")] Pong(Empty),
+    #[prost(message,tag="24")] MapEdit(crate::mapedit::Edit),
     #[prost(message, tag = "25")] AddFilter(space::Filter),
     #[prost(message, tag = "26")] RemoveFilter(space::Filter),
     #[prost(message,tag="30")] MediaState(space::UserChange),
@@ -71,7 +72,7 @@ pub struct Server {
 pub enum In {
     #[prost(message, tag = "1")] Batch(Batch),
     #[prost(message, tag = "2")] Error(ErrorText),
-    #[prost(message, tag = "3")] Connected(Empty),
+    #[prost(message, tag = "3")] Connected(crate::mapedit::Connected),
     #[prost(message, tag = "4")] Joined(Joined),
     #[prost(message, tag = "10")] Teleport(Teleport),
     #[prost(message, tag = "20")] Expired(Empty),
@@ -88,6 +89,7 @@ pub enum In {
 pub struct Joined {
     #[prost(int32, tag = "4")] pub id: i32,
     #[prost(message, repeated, tag = "8")] pub textures: Vec<CharacterTexture>,
+    #[prost(bool,tag="16")] pub can_edit:bool,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct CharacterTexture {
@@ -99,7 +101,7 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 10, 11, 16, 17, 18, 23, 25, 29, 30")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 4, 5, 7, 10, 11, 13, 16, 17, 18, 23, 25, 29, 30")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
@@ -108,6 +110,7 @@ pub enum Event {
     #[prost(message, tag = "7")] Emote(EmoteEvent),
     #[prost(message, tag = "10")] Details(PeerDetails),
     #[prost(message, tag = "11")] Ping(Empty),
+    #[prost(message,tag="13")] MapEdit(crate::mapedit::Edit),
     #[prost(message, tag = "16")] SpaceUser(space::UserChange),
     #[prost(message, tag = "17")] SpaceUpdate(space::UserChange),
     #[prost(message, tag = "18")] SpaceUserLeft(space::UserLeft),

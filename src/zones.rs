@@ -38,7 +38,7 @@ fn conference_name(room:&str,name:&str)->String{
 }
 fn properties(scene:&wam::Scene,room:&str,x:f32,y:f32)->Current{
     let mut c=Current::default();
-    for area in scene.areas.iter().filter(|a|a.contains(x,y)&&!a.restricted()).take(128){
+    for area in scene.areas.iter().filter(|a|a.contains(x,y)&&scene.can_enter(a)).take(128){
         for p in area.properties.iter().take(64){
             let text=|key:&str|p.get(key).and_then(|v|v.as_str()).unwrap_or("");
             match text("type"){
@@ -96,7 +96,7 @@ impl Zones{
 }
 pub fn spawn_at(scene:&wam::Scene,world:&World,name:&str)->Option<(i32,i32)>{
     if name.is_empty(){return None;}
-    let zone=scene.areas.iter().find(|a|!a.restricted()&&(a.name==name||a.id==name))?;
+    let zone=scene.areas.iter().find(|a|scene.can_enter(a)&&(a.name==name||a.id==name))?;
     let tw=world.tile_width as f32;let th=world.tile_height as f32;
     let x0=(zone.x/tw).floor().clamp(0.,world.width as f32) as i32;
     let y0=(zone.y/th).floor().clamp(0.,world.height as f32) as i32;
