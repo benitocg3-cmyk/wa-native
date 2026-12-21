@@ -60,7 +60,10 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
         let tx=event_tx.clone();let ctx=event_ctx.clone();
         async move{
             if room.state()!=RoomState::Joined{return;}
-            if let Ok(value)=serde_json::to_value(&event){
+            if let Ok(content)=serde_json::to_value(&event.content){
+                let timestamp:u64=event.origin_server_ts.0.into();
+                let value=serde_json::json!({"type":"m.room.message","content":content,"event_id":event.event_id.as_str(),
+                    "sender":event.sender.as_str(),"origin_server_ts":timestamp});
                 if let Some(line)=parse_line(&value){notify(&tx,&ctx,Update::Message(room.room_id().to_string(),line));}
             }
         }

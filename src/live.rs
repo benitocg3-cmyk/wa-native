@@ -213,7 +213,7 @@ async fn run(
     let mut request = connection.url.as_str().into_client_request().map_err(|_| "Requête WebSocket invalide.")?;
     request.headers_mut().insert(header::SEC_WEBSOCKET_PROTOCOL, HeaderValue::from_str(&connection.token)
         .map_err(|_| "Jeton de session incompatible.")?);
-    let config = WebSocketConfig::default().read_buffer_size(16 * 1024).write_buffer_size(8 * 1024).max_write_buffer_size(256 * 1024).max_message_size(Some(2 * 1024 * 1024)).max_frame_size(Some(2 * 1024 * 1024));
+    let config = WebSocketConfig::default().read_buffer_size(16 * 1024).write_buffer_size(8 * 1024).max_write_buffer_size(2 * 1024 * 1024).max_message_size(Some(2 * 1024 * 1024)).max_frame_size(Some(2 * 1024 * 1024));
     let (socket, _) = tokio::time::timeout(Duration::from_secs(12), tokio_tungstenite::connect_async_with_config(request, Some(config), true))
         .await.map_err(|_| "Délai de connexion WebSocket dépassé.")?
         .map_err(|error|match error{
@@ -394,7 +394,7 @@ async fn run(
                             outgoing.push(Out::Query(space::Query{id,kind:Some(space::QueryKind::ScriptEvent(event))}));
                         }else{script_ack=Some((request,false));}
                     }
-                    Command::Edit(edit) if can_edit&&edit.encoded_len()<=128*1024=>outgoing.push(Out::MapEdit(edit)),
+                    Command::Edit(edit) if can_edit&&edit.encoded_len()<=(if edit.uploads_file(){crate::mapedit::UPLOAD_LIMIT+4096}else{128*1024})=>outgoing.push(Out::MapEdit(edit)),
                     Command::EnterArea(request)=>outgoing.extend(spaces.request(request)),
                     Command::ExitArea(name)=>{meeting_queries.retain(|_,(r,_,_)|r!=&name);outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
@@ -427,13 +427,13 @@ async fn run(
                                 connected_received=true;
                                 can_edit=connected.can_edit;
                                 notify(tx,ctx,Update::AccessTags(connected.tags))?;
-                                if let Some(mut changes)=connected.changes{changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
+                                if let Some(mut changes)=connected.changes{changes.edits.truncate(10000);for edit in &mut changes.edits{edit.strip_upload();}notify(tx,ctx,Update::MapEdits(changes.edits))?;}
                                 notify(tx,ctx,Update::JoinReady(connected.can_edit))?;
                             }
                             Some(In::Joined(mut user)) if local_join_requested||legacy.get() => {
                                 if legacy.get(){
                                     notify(tx,ctx,Update::AccessTags(std::mem::take(&mut user.legacy_tags)))?;
-                                    if let Some(mut changes)=user.legacy_changes.take(){changes.edits.truncate(10000);notify(tx,ctx,Update::MapEdits(changes.edits))?;}
+                                    if let Some(mut changes)=user.legacy_changes.take(){changes.edits.truncate(10000);for edit in &mut changes.edits{edit.strip_upload();}notify(tx,ctx,Update::MapEdits(changes.edits))?;}
                                 }
                                 joined = true;can_edit=user.can_edit;local_id=user.id;
                                 local_textures=user.textures.clone();
@@ -502,7 +502,7 @@ async fn run(
                                         Event::Details(details) if joined=>notify(tx,ctx,Update::Details(details))?,
                                         Event::Variable(value) if joined=>notify(tx,ctx,Update::Variable(value))?,
                                         Event::ScriptEvent(event) if joined=>notify(tx,ctx,Update::ScriptEvent(event))?,
-                                        Event::MapEdit(edit) if joined=>notify(tx,ctx,Update::MapEdit(edit))?,
+                                        Event::MapEdit(mut edit) if joined=>{edit.strip_upload();notify(tx,ctx,Update::MapEdit(edit))?;},
                                         Event::AreaVariable(v) if joined=>notify(tx,ctx,Update::AreaVariable(v))?,
                                         Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
                                         Event::Meeting(mut patch) if spaces.active(&patch.room).is_some()=>{if patch.patch.len()>1024*1024{patch.patch.clear();}notify(tx,ctx,Update::MeetingPatch(patch))?;},

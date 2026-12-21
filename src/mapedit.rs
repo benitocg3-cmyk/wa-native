@@ -24,7 +24,7 @@ pub struct Edit{
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct EditMessage{
-    #[prost(oneof="Action",tags="1,2,3,4,5,6,8")] pub action:Option<Action>,
+    #[prost(oneof="Action",tags="1,2,3,4,5,6,8,13")] pub action:Option<Action>,
 }
 #[derive(Clone,PartialEq,prost::Oneof)]
 pub enum Action{
@@ -35,6 +35,61 @@ pub enum Action{
     #[prost(message,tag="5")] ObjectCreate(ObjectCreate),
     #[prost(message,tag="6")] ObjectDelete(Id),
     #[prost(message,tag="8")] Error(ErrorText),
+    #[prost(message,tag="13")] UploadFile(UploadFile),
+}
+pub const UPLOAD_LIMIT:usize=1024*1024;
+#[derive(Clone,PartialEq,Message)]
+pub struct UploadFile{
+    #[prost(bytes="vec",tag="1")] pub file:Vec<u8>,
+    #[prost(string,tag="2")] pub id:String,
+    #[prost(string,tag="3")] pub name:String,
+    #[prost(string,tag="4")] pub property_id:String,
+    #[prost(string,optional,tag="5")] pub area_id:Option<String>,
+    #[prost(string,optional,tag="6")] pub entity_id:Option<String>,
+    #[prost(int32,tag="7")] pub kind:i32,
+}
+impl Edit{
+    pub fn uploads_file(&self)->bool{matches!(self.message.as_ref().and_then(|m|m.action.as_ref()),Some(Action::UploadFile(_)))}
+    pub fn strip_upload(&mut self){
+        if let Some(Action::UploadFile(file))=self.message.as_mut().and_then(|m|m.action.as_mut()){file.file=Vec::new();}
+    }
+}
+#[derive(Clone)]
+struct UploadTarget{property:String,name:String,link:String,kind:i32,upload_id:String}
+fn upload_target(root:&url::Url,property:&str,name:&str,kind:i32)->Result<UploadTarget,String>{
+    if property.is_empty()||property.len()>128||!property.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')){
+        return Err("Identifiant de propriété incompatible avec un fichier.".into());
+    }
+    if name.len()>180||name.starts_with('.')||name.chars().any(|c|c.is_control()||matches!(c,'/'|'\\'|'%'|'?'|'#'|':'|'*'|'"'|'<'|'>'|'|')){
+        return Err("Nom de fichier incompatible.".into());
+    }
+    let (stem,ext)=name.rsplit_once('.').filter(|(s,e)|!s.is_empty()&&!e.is_empty()).ok_or("Extension de fichier absente.")?;
+    let ext_lower=ext.to_ascii_lowercase();
+    let folder=match kind{
+        0 if matches!(ext_lower.as_str(),"pdf"|"jpg"|"jpeg"|"png"|"gif"|"webp"|"bmp"|"svg")=>"private/files/",
+        1 if matches!(ext_lower.as_str(),"mp3"|"ogg"|"wav"|"m4a"|"flac")=>"assets/sounds/",
+        _=>return Err("Format non pris en charge par map-storage.".into()),
+    };
+    let mut link=root.join(folder).map_err(|_|"Stockage de carte invalide.")?;
+    {let mut seg=link.path_segments_mut().map_err(|_|"Stockage de carte invalide.")?;
+        seg.pop_if_empty().push(&format!("{stem}-{property}.{ext}"));}
+    if link.origin()!=root.origin(){return Err("Stockage de carte invalide.".into());}
+    Ok(UploadTarget{property:property.into(),name:name.into(),link:link.to_string(),kind,upload_id:uuid::Uuid::new_v4().to_string()})
+}
+fn prepare_upload(root:&url::Url,property:&str,path:&str,kind:i32)->Result<(UploadTarget,UploadFile),String>{
+    use std::io::Read;
+    let path=std::path::Path::new(path.trim());
+    let name=path.file_name().and_then(|n|n.to_str()).ok_or("Nom du fichier invalide.")?;
+    let target=upload_target(root,property,name,kind)?;
+    let meta=std::fs::metadata(path).map_err(|_|"Fichier inaccessible.")?;
+    if !meta.is_file()||meta.len()==0||meta.len()>UPLOAD_LIMIT as u64{return Err("Choisis un fichier non vide de 1 Mio maximum.".into());}
+    let file=std::fs::File::open(path).map_err(|_|"Fichier inaccessible.")?;
+    if !file.metadata().map_err(|_|"Fichier inaccessible.")?.is_file(){return Err("Fichier ordinaire requis.".into());}
+    let mut bytes=Vec::new();
+    file.take(UPLOAD_LIMIT as u64+1).read_to_end(&mut bytes).map_err(|_|"Lecture du fichier interrompue.")?;
+    if bytes.is_empty()||bytes.len()>UPLOAD_LIMIT{return Err("Fichier non vide de 1 Mio maximum requis.".into());}
+    let upload=UploadFile{file:bytes,id:target.upload_id.clone(),name:target.name.clone(),property_id:target.property.clone(),area_id:None,entity_id:None,kind};
+    Ok((target,upload))
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct Id{#[prost(string,tag="1")] pub id:String}
@@ -227,7 +282,7 @@ impl Form{
 struct History{before:Action,after:Action}
 #[derive(Clone,Copy)]
 enum HistoryMode{Normal,Undo,Redo}
-struct Pending{id:String,at:Instant,mode:HistoryMode,history:Option<History>}
+struct Pending{id:String,at:Instant,mode:HistoryMode,history:Option<History>,upload:Option<UploadTarget>}
 fn geometry_inverse(action:&Action,scene:&wam::Scene)->Option<Action>{
     match action{
         Action::AreaUpdate(a) if a.modify_properties!=Some(true)&&a.modify_server_data!=Some(true)=>{
@@ -258,6 +313,7 @@ pub struct Editor{
     custom_loaded:bool,custom:Option<std::sync::mpsc::Receiver<Result<Catalogue,String>>>,
     undo:VecDeque<History>,redo:VecDeque<History>,
     seen:VecDeque<String>,
+    upload_property:String,upload_path:String,
 }
 impl Editor{
     pub fn incoming(&mut self,edit:Edit,scene:&mut wam::Scene,world:&mut World){
@@ -267,6 +323,19 @@ impl Editor{
         let pending=if own{self.pending.take()}else{None};
         if let Some(Action::Error(err))=edit.message.as_ref().and_then(|m|m.action.as_ref()){
             if own{self.status=format!("Modification refusée : {}",err.message.chars().take(200).collect::<String>());}return;
+        }
+        if let Some(Action::UploadFile(file))=edit.message.as_ref().and_then(|m|m.action.as_ref()){
+            if let Some(target)=pending.and_then(|p|p.upload){
+                if file.id==target.upload_id&&file.property_id==target.property&&file.name==target.name&&file.kind==target.kind{
+                    let property=self.form.as_mut().and_then(|f|f.properties.iter_mut().find(|p|p.get("id").and_then(Json::as_str)==Some(target.property.as_str())));
+                    if let Some(property)=property{
+                        let (name,link)=if target.kind==0{("name","link")}else{("audioName","audioLink")};
+                        property[name]=Json::String(target.name);property[link]=Json::String(target.link);
+                        self.upload_path.clear();self.status="Fichier stocké par le serveur. Enregistre l’élément pour publier le lien.".into();
+                    }else{self.status="Fichier stocké ; propriété absente du brouillon.".into();}
+                }else{self.status="Confirmation de fichier inattendue.".into();}
+            }
+            return;
         }
         if apply(&edit,scene,world){
             if let Some(p)=pending{
@@ -285,8 +354,32 @@ impl Editor{
         let history=if matches!(mode,HistoryMode::Normal){geometry_inverse(&action,scene).map(|before|History{before,after:action.clone()})}else{None};
         let id=uuid::Uuid::new_v4().to_string();
         let data=Edit{id:id.clone(),message:Some(EditMessage{action:Some(action)})};
-        if session.command(live::Command::Edit(data)).is_ok(){self.pending=Some(Pending{id,at:Instant::now(),mode,history});self.status="En attente du serveur…".into();}
+        if session.command(live::Command::Edit(data)).is_ok(){self.pending=Some(Pending{id,at:Instant::now(),mode,history,upload:None});self.status="En attente du serveur…".into();}
         else{self.status="Commande non envoyée.".into();}
+    }
+    fn upload(&mut self,session:&live::Session,scene:&wam::Scene){
+        if !self.allowed||self.pending.is_some(){return;}
+        let result=(||->Result<(UploadTarget,UploadFile),String>{
+            let root=scene.document_root.as_ref().ok_or("Stockage de carte indisponible.")?;
+            let form=self.form.as_ref().filter(|f|f.properties_complete).ok_or("Sélectionne un élément modifiable.")?;
+            if form.conflicts(scene){return Err("L’élément a changé. Sélectionne-le à nouveau.".into());}
+            let property=form.properties.iter().find(|p|p.get("id").and_then(Json::as_str)==Some(self.upload_property.as_str())).ok_or("Sélectionne une propriété.")?;
+            let kind=match property.get("type").and_then(Json::as_str){Some("openFile")=>0,Some("playAudio")=>1,_=>return Err("Propriété non compatible.".into())};
+            // Replacing an existing stored name could overwrite a live file before
+            // the map edit is confirmed. Require an unassigned property or new name.
+            let (target,mut file)=prepare_upload(root,&self.upload_property,&self.upload_path,kind)?;
+            let existing=property.get(if kind==0{"name"}else{"audioName"}).and_then(Json::as_str);
+            if existing==Some(target.name.as_str()){return Err("Choisis un nouveau nom pour remplacer un fichier existant.".into());}
+            if !form.id.is_empty(){if form.tab==Tab::Areas{file.area_id=Some(form.id.clone());}else{file.entity_id=Some(form.id.clone());}}
+            Ok((target,file))
+        })();
+        let (target,file)=match result{Ok(v)=>v,Err(e)=>{self.status=e;return;}};
+        let id=uuid::Uuid::new_v4().to_string();
+        let edit=Edit{id:id.clone(),message:Some(EditMessage{action:Some(Action::UploadFile(file))})};
+        if session.command(live::Command::Edit(edit)).is_ok(){
+            self.pending=Some(Pending{id,at:Instant::now(),mode:HistoryMode::Normal,history:None,upload:Some(target)});
+            self.status="Envoi du fichier au stockage de carte…".into();
+        }else{self.status="Fichier non envoyé.".into();}
     }
     pub fn select_object(&mut self,scene:&wam::Scene,id:&str){
         if !self.visible||!self.allowed||self.pending.is_some(){return;}
@@ -307,7 +400,7 @@ impl Editor{
     pub fn areas_tab(&self)->bool{self.tab==Tab::Areas}
     pub fn ui(&mut self,ctx:&egui::Context,scene:&mut wam::Scene,world:&World,cache:&mut crate::sprites::Cache,session:&live::Session,x:i32,y:i32){
         if !self.allowed||!self.visible||!scene.editable{return;}
-        if self.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(20)){self.pending=None;self.status="Aucune confirmation du serveur.".into();}
+        if self.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(if p.upload.is_some(){60}else{20})){self.pending=None;self.status="Aucune confirmation du serveur.".into();}
         if self.pending.is_some(){ctx.request_repaint_after(Duration::from_secs(1));}
         if let Some(result)=self.custom.as_ref().map(|r|r.try_recv()){
             match result{
@@ -321,6 +414,11 @@ impl Editor{
             if let Some(root)=scene.document_root.clone(){
                 let (tx,rx)=std::sync::mpsc::sync_channel(1);self.custom=Some(rx);let ctx=ctx.clone();
                 std::thread::spawn(move||{let _=tx.send(wam::custom_catalogue(&root));ctx.request_repaint();});
+            }
+        }
+        if self.pending.is_none(){
+            if let Some(path)=ctx.input(|i|i.raw.dropped_files.iter().find_map(|f|f.path.clone())){
+                if !self.upload_property.is_empty(){self.upload_path=path.to_string_lossy().into_owned();}
             }
         }
         egui::SidePanel::left("map_editor").default_width(310.).resizable(true).show(ctx,|ui|{
@@ -370,7 +468,7 @@ impl Editor{
                         if self.custom.is_some(){ui.small("Chargement des modèles personnalisés…");}
                     });
                 }
-                let mut action=None;let mut error=None;
+                let mut action=None;let mut error=None;let mut upload=false;
                 egui::ScrollArea::vertical().id_salt("editor_form").show(ui,|ui|{
                     if let Some(form)=&mut self.form{
                         ui.separator();ui.label("Nom");ui.text_edit_singleline(&mut form.geo.name);
@@ -392,6 +490,24 @@ impl Editor{
                         if ui.button(if self.placing{"Clique sur la carte…"}else{"Positionner sur la carte"}).clicked(){self.placing=!self.placing;}
                         if form.properties_complete{crate::property_edit::ui(ui,&mut form.properties,form.tab==Tab::Objects);}
                         else{ui.small("Propriétés non modifiables : l’intégralité de leurs données n’est pas disponible.");}
+                        if form.properties_complete&&scene.document_root.is_some(){
+                            let files=form.properties.iter().filter_map(|p|{
+                                let kind=p.get("type")?.as_str()?;
+                                if !matches!(kind,"openFile"|"playAudio"){return None;}
+                                Some((p.get("id")?.as_str()?.to_owned(),if kind=="openFile"{"Document"}else{"Son"}))
+                            }).collect::<Vec<_>>();
+                            if !files.is_empty(){
+                                ui.collapsing("Fichier de carte",|ui|{
+                                    if !files.iter().any(|(id,_)|id==&self.upload_property){self.upload_property=files[0].0.clone();self.upload_path.clear();}
+                                    egui::ComboBox::from_id_salt("map_upload_property").selected_text(files.iter().position(|(id,_)|id==&self.upload_property).map(|i|format!("{} {}",files[i].1,i+1)).unwrap_or_default()).show_ui(ui,|ui|{
+                                        for (i,(id,label)) in files.iter().enumerate(){ui.selectable_value(&mut self.upload_property,id.clone(),format!("{label} {}",i+1));}
+                                    });
+                                    ui.small("Glisse un document ou son, ou indique son chemin (1 Mio maximum).");
+                                    ui.add(egui::TextEdit::singleline(&mut self.upload_path).hint_text("Chemin du fichier").char_limit(4096));
+                                    if ui.add_enabled(!self.upload_path.trim().is_empty(),egui::Button::new("Téléverser")).clicked(){upload=true;}
+                                });
+                            }
+                        }
                         if ui.button("Enregistrer").clicked(){match form.action(scene,world){Ok(a)=>action=Some(a),Err(e)=>error=Some(e),}}
                         if valid(&form.id){
                             ui.menu_button("Supprimer",|ui|{if ui.button("Confirmer la suppression").clicked(){if form.conflicts(scene){error=Some("L’élément a été modifié ; sélectionne-le à nouveau.".into());}else{action=Some(if form.tab==Tab::Areas{Action::AreaDelete(Id{id:form.id.clone()})}else{Action::ObjectDelete(Id{id:form.id.clone()})});}ui.close_menu();}});
@@ -399,13 +515,27 @@ impl Editor{
                     }
                 });
                 if let Some(error)=error{self.status=error;}
-                if let Some(action)=action{self.send(session,scene,action,HistoryMode::Normal);}
+                if upload{self.upload(session,scene);}
+                else if let Some(action)=action{self.send(session,scene,action,HistoryMode::Normal);}
             });
         });
     }
 }
 #[cfg(test)]
 mod tests{
+    #[test]fn file_upload_wire_and_path(){
+        use prost::Message;
+        let root=url::Url::parse("https://storage.example/map-storage/").unwrap();
+        let file=super::upload_target(&root,"prop-id","Mon document.pdf",0).unwrap();
+        assert_eq!(file.link,"https://storage.example/map-storage/private/files/Mon%20document-prop-id.pdf");
+        assert!(super::upload_target(&root,"../bad","a.pdf",0).is_err());
+        assert!(super::upload_target(&root,"good","a.exe",0).is_err());
+        assert!(super::upload_target(&root,"good","a.pdf",1).is_err());
+        let sound=super::upload_target(&root,"id","track.ogg",1).unwrap();
+        assert!(sound.link.contains("/assets/sounds/track-id.ogg"));
+        let message=super::EditMessage{action:Some(super::Action::UploadFile(super::UploadFile{file:vec![1,2],..Default::default()}))};
+        assert_eq!(message.encode_to_vec()[0],0x6a);
+    }
     #[test]fn properties_roundtrip_unknown_fields(){
         let props:Vec<serde_json::Value>=serde_json::from_str(r#"[{"id":"a","type":"matrixRoomPropertyData","displayName":"A","serverData":{"matrixRoomId":"!a:b"},"future":{"data":[1.5,true,null]}}]"#).unwrap();
         let data=super::encode_properties(&props).unwrap();

@@ -69,3 +69,5 @@ Viser **moins de 400 Mo de RAM** en utilisation équivalente à une installation
 Voir [architecture et feuille de route](docs/architecture.md) pour les étapes suivantes et [protocole de mesures](docs/benchmark.md).
 
 Ce dépôt est indépendant et n'est pas affilié à WorkAdventure. Aucun code, sprite, carte, logo ou fichier proto amont n'est distribué ici. L'interopérabilité avec une future version du serveur reste à valider; vérifier les licences amont et des dépendances avant toute redistribution. Aucun choix de licence pour le présent dépôt n'a été arrêté.
+
+Dans l’éditeur WAM, les documents et sons peuvent être téléversés via le protocole de carte (1 Mio au maximum dans cette version). Le brouillon ne reçoit le lien vers le stockage privé ou public qu’après confirmation de la commande ; Enregistrer publie ensuite la propriété. Les modèles et fichiers ne sont pas préchargés.
