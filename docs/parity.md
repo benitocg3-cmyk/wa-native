@@ -35,3 +35,5 @@ Les tests unitaires ne prouvent pas la parité, ni l'objectif de RAM.
 ## Observation en session réelle
 
 L’utilisateur a confirmé le 21 décembre 2026 la connexion à son salon, la présence des objets et une consommation rapportée de 160 Mo pour la version précédente. Cette mesure ne constitue pas un benchmark contrôlé ni une validation des médias ou des nouvelles interactions.
+
+Les descriptions et interactions WAM d’objets (liens web, sons individuels et diffusés, avec atténuation selon la distance) sont intégrées, mais restent à valider en salle réelle. Les mises à jour WAM d’objets appliquent leurs propriétés confirmées par le serveur. Les fichiers authentifiés, conférences d’objets et applications web intégrées ne sont pas encore couverts.

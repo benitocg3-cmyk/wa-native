@@ -115,8 +115,22 @@ pub fn apply(edit:&Edit,scene:&mut wam::Scene,world:&mut World)->bool{
             if a.modify_properties==Some(true)||a.modify_server_data==Some(true){old.properties=area_properties(a.properties);}
         }
         Action::AreaDelete(a)=>scene.areas.retain(|old|old.id!=a.id),
-        Action::ObjectCreate(a) if valid(&a.id)=>{if !scene.upsert_object(a.id,a.x,a.y,a.collection,a.prefab){scene.unresolved=scene.unresolved.saturating_add(1);return false;}}
-        Action::ObjectUpdate(a)=>{let Some(old)=scene.objects.iter_mut().find(|o|o.id==a.id)else{return false};old.x=a.x as f32;old.y=a.y as f32;}
+        Action::ObjectCreate(a) if valid(&a.id)=>{
+            if !scene.upsert_object(a.id.clone(),a.x,a.y,a.collection,a.prefab){scene.unresolved=scene.unresolved.saturating_add(1);return false;}
+            if let Some(o)=scene.objects.iter_mut().find(|o|o.id==a.id){
+                o.interaction=crate::objects::Info::parse(a.name,area_properties(a.properties));
+                if a.width>0&&a.height>0{o.size=(a.width.min(2048) as f32,a.height.min(2048) as f32);}
+            }
+        }
+        Action::ObjectUpdate(a)=>{
+            let Some(old)=scene.objects.iter_mut().find(|o|o.id==a.id)else{return false};
+            old.x=a.x as f32;old.y=a.y as f32;
+            if a.width>0&&a.height>0{old.size=(a.width.min(2048) as f32,a.height.min(2048) as f32);}
+            if a.modify_properties==Some(true){
+                let name=a.name.or_else(||old.interaction.as_ref().map(|i|i.name.clone()));
+                old.interaction=crate::objects::Info::parse(name,area_properties(a.properties));
+            }else if let (Some(name),Some(info))=(a.name,old.interaction.as_mut()){info.name=name.chars().take(128).collect();}
+        }
         Action::ObjectDelete(a)=>scene.objects.retain(|o|o.id!=a.id),
         _=>return false,
     }

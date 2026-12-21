@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25, 26, 30, 43, 44, 45, 47, 53")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -63,6 +63,7 @@ pub enum Out {
     #[prost(message,tag="44")] Private(space::PrivateOut),
     #[prost(message,tag="45")] MatrixLeave(space::Name),
     #[prost(message,tag="47")] Back(space::BackOut),
+    #[prost(message,tag="53")] Entity(EntityMessage),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -134,7 +135,7 @@ pub struct ErrorText { #[prost(string, tag = "1")] pub message: String }
 #[derive(Clone, PartialEq, Message)]
 pub struct Batch { #[prost(message, repeated, tag = "2")] pub events: Vec<Sub> }
 #[derive(Clone, PartialEq, Message)]
-pub struct Sub { #[prost(oneof = "Event", tags = "1, 2, 3, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 24, 25, 26, 29, 30")] pub event: Option<Event> }
+pub struct Sub { #[prost(oneof = "Event", tags = "1, 2, 3, 4, 5, 7, 8, 10, 11, 13, 16, 17, 18, 20, 23, 24, 25, 26, 29, 30, 31")] pub event: Option<Event> }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Event {
     #[prost(message, tag = "1")] Position(PeerPosition),
@@ -157,7 +158,17 @@ pub enum Event {
     #[prost(message, tag = "26")] AreaVariable(AreaVariable),
     #[prost(message, tag = "29")] Public(space::PublicIn),
     #[prost(message, tag = "30")] Private(space::PrivateIn),
+    #[prost(message,tag="31")] Entity(EntityMessage),
 }
+#[derive(Clone,PartialEq,Message)]
+pub struct EntityMessage{
+    #[prost(string,tag="1")] pub id:String,
+    #[prost(message,optional,tag="2")] pub event:Option<EntityEvent>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct EntityEvent{#[prost(message,optional,tag="1")] pub sound:Option<EntitySound>}
+#[derive(Clone,PartialEq,Message)]
+pub struct EntitySound{#[prost(string,tag="1")] pub url:String}
 #[derive(Clone, PartialEq, Message)]
 pub struct PeerPosition {
     #[prost(int32, tag = "1")] pub id: i32,
@@ -304,6 +315,15 @@ mod tests {
         assert_eq!(Client{kind:Some(Out::FollowRequest(FollowRequest{leader:7,forced:false}))}.encode_to_vec(),vec![122,2,8,7]);
         assert_eq!(Client{kind:Some(Out::LockGroup(GroupLock{locked:true}))}.encode_to_vec(),vec![146,1,2,8,1]);
         assert!(matches!(Server::decode(&[178,1,4,8,7,16,9][..]).unwrap().kind,Some(In::FollowConfirm(FollowLink{leader:7,follower:9}))));
+    }
+    #[test]
+    fn entity_sound_wire_bytes(){
+        let payload=vec![10,1,101,18,5,10,3,10,1,115];
+        let entity=EntityMessage{id:"e".into(),event:Some(EntityEvent{sound:Some(EntitySound{url:"s".into()})})};
+        let mut outgoing=vec![170,3,10];outgoing.extend_from_slice(&payload);
+        assert_eq!(Client{kind:Some(Out::Entity(entity.clone()))}.encode_to_vec(),outgoing);
+        let mut incoming=vec![250,1,10];incoming.extend_from_slice(&payload);
+        assert!(matches!(Sub::decode(incoming.as_slice()).unwrap().event,Some(Event::Entity(e)) if e==entity));
     }
     #[test]
     fn unknown_fields_are_ignored() {

@@ -28,6 +28,10 @@ cargo test
 
 Déplacement clavier (flèches, WASD ou ZQSD) ou souris (clic droit/double-clic), interpolation des avatars, synchronisation du champ de vision, indication des groupes de proximité, verrouillage selon le serveur et invitations à suivre un participant. Le suivi peut être interrompu au clavier ou via son bouton ; même les invitations forcées demandent une confirmation locale. Les annonces du serveur s’affichent sans navigateur embarqué. Cette intégration reste à valider en session multijoueur réelle.
 
+## Objets interactifs WAM
+
+Les objets dotés de descriptions, de liens web ou de sons peuvent être activés à proximité avec un clic ou la touche E. Les modifications de ces propriétés reçues du serveur actualisent le menu. Les sons partagés transitent par le protocole de salle et ne sont joués que s’ils correspondent exactement à une propriété autorisée de l’objet ; le rayon sonore est pris en compte sans mixer plusieurs téléchargements simultanés. Les sites s’ouvrent dans le navigateur système, sans moteur embarqué. Les fichiers authentifiés, les réunions d’objet et les applications intégrées restent à couvrir.
+
 ## Scripts et interactions de carte
 
 Le client exécute les scripts classiques ou modules déclarés dans Tiled sur un thread isolé, sans DOM, accès fichiers, API Node ni identifiants de connexion. Il traduit un sous-ensemble de l’API WA en commandes natives : état/variables de salle et joueur, événements de scripts, zones/couches, fenêtres d’interaction, timers, déplacement avec recherche de chemin, contour d’avatar et liens soumis à confirmation. L’API navigateur, les applications intégrées et les autres méthodes de scripting ne sont pas encore couvertes. Le moteur limite son tas à 24 Mio et borne les téléchargements et le temps CPU ; les scripts incompatibles sont signalés. Les modifications de variables sont acquittées après envoi, pas après acceptation serveur.

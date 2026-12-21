@@ -16,7 +16,7 @@ pub enum Update {
     Leave(i32),
     Group(GroupUpdate), GroupMembers(GroupMembers), GroupGone(i32),
     FollowRequest(FollowRequest), FollowConfirm(FollowLink), FollowAbort(FollowLink),
-    Announcement(Announcement),
+    Announcement(Announcement), EntitySound(EntityMessage),
     End(String),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
@@ -36,6 +36,7 @@ pub fn retryable(reason:&str)->bool{
 pub enum Command {
     ReadyJoin(Option<Position>),
     LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
+    EntitySound{id:String,url:String},
     Chat{room:String,text:String,quote:Option<space::Quote>},
     Reaction{room:String,reaction:space::Reaction},
     Typing{room:String,typing:bool},
@@ -279,6 +280,8 @@ async fn run(
                 let mut echo=None;
                 let mut script_ack=None;
                 match command {
+                    Command::EntitySound{id,url} if !id.is_empty()&&id.len()<=512&&!url.is_empty()&&url.len()<=2048=>
+                        outgoing.push(Out::Entity(EntityMessage{id,event:Some(EntityEvent{sound:Some(EntitySound{url})})})),
                     Command::LockGroup(locked)=>outgoing.push(Out::LockGroup(GroupLock{locked})),
                     Command::InviteFollow if local_id>0=>outgoing.push(Out::FollowRequest(FollowRequest{leader:local_id,forced:false})),
                     Command::ConfirmFollow(leader) if leader>0&&leader!=local_id&&local_id>0=>outgoing.push(Out::FollowConfirm(FollowLink{leader,follower:local_id})),
@@ -449,6 +452,7 @@ async fn run(
                                         Event::Ping(_) => {
                                             sink.send(next_out(Out::Pong(Empty {}))).await.map_err(|_| "Envoi pong impossible.")?;
                                         }
+                                        Event::Entity(event) if joined&&event.id.len()<=512&&event.event.as_ref().and_then(|e|e.sound.as_ref()).is_some_and(|s|s.url.len()<=2048)=>notify(tx,ctx,Update::EntitySound(event))?,
                                         Event::GroupUpdate(group) if joined=>notify(tx,ctx,Update::Group(group))?,
                                         Event::GroupMembers(group) if joined=>notify(tx,ctx,Update::GroupMembers(group))?,
                                         Event::GroupDelete(group) if joined=>notify(tx,ctx,Update::GroupGone(group.id))?,

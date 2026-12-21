@@ -16,6 +16,8 @@ pub struct Document {
 #[derive(Deserialize)]
 struct Entity {
     x: f32, y: f32,
+    #[serde(default)] name:Option<String>,
+    #[serde(default)] properties:Option<Vec<serde_json::Value>>,
     #[serde(rename = "prefabRef")] prefab_ref: Option<PrefabRef>,
 }
 #[derive(Deserialize)]
@@ -61,7 +63,7 @@ impl Area {
 }
 #[derive(Clone)]
 pub(crate) struct PreparedPrefab{depth_offset:f32,blocked:Vec<(u8,u8)>}
-pub struct Object { pub id:String,pub x: f32, pub y: f32, pub depth_offset: f32, pub url: String, prefab:(String,String) }
+pub struct Object { pub id:String,pub x: f32, pub y: f32, pub depth_offset: f32, pub url: String, prefab:(String,String), pub size:(f32,f32), pub interaction:Option<Box<crate::objects::Info>> }
 #[derive(Default)]
 pub struct Scene {
     pub objects:Vec<Object>, pub areas:Vec<Area>, pub unresolved:usize,
@@ -158,7 +160,7 @@ impl Document {
             };
             if !entity.x.is_finite() || !entity.y.is_finite() { scene.unresolved += 1; continue; }
             scene.objects.push(Object { id,x: entity.x, y: entity.y,
-                depth_offset: prefab.depth_offset, url: image.clone(),prefab:key });
+                depth_offset: prefab.depth_offset, url: image.clone(),prefab:key,size:(32.,32.),interaction:crate::objects::Info::parse(entity.name,entity.properties.unwrap_or_default()) });
         }
         scene.prefabs=prefabs;scene.prefab_ids=ids;scene.refresh_collisions(world);
         // Prefer a default WAM start area with a walkable tile.
@@ -235,11 +237,15 @@ impl Scene{
             }
         }
     }
+    /// Entity access is evaluated separately from collision and occupancy state.
+    pub fn can_read_object(&self,object:&Object)->bool{
+        self.access_editor||self.areas.iter().filter(|a|a.contains(object.x+object.size.0/2.,object.y+object.size.1/2.)).all(|a|a.permitted(&self.tags))
+    }
     pub fn upsert_object(&mut self,id:String,x:i32,y:i32,collection:String,prefab_id:String)->bool{
         if self.objects.len()>=10000&&!self.objects.iter().any(|o|o.id==id){return false;}
         let key=self.prefab_ids.get(&prefab_id).cloned().unwrap_or((collection,prefab_id));
         let Some((prefab,url))=self.prefabs.get(&key) else{return false};
-        let object=Object{id:id.clone(),x:x as f32,y:y as f32,depth_offset:prefab.depth_offset,url:url.clone(),prefab:key};
+        let object=Object{id:id.clone(),x:x as f32,y:y as f32,depth_offset:prefab.depth_offset,url:url.clone(),prefab:key,size:(32.,32.),interaction:None};
         if let Some(old)=self.objects.iter_mut().find(|o|o.id==id){*old=object;}else{self.objects.push(object);}
         true
     }
@@ -271,6 +277,17 @@ mod tests {
         assert!(!world.can_walk(1,1));
         scene.apply_area_variables(vec![crate::protocol::AreaVariable{area_id:"a".into(),property_id:"p".into(),key:"lock".into(),value:"false".into()}],&mut world,(80.,80.));
         assert!(scene.can_enter(&scene.areas[0]));
+    }
+    #[test] fn broadcast_requires_declared_sound(){
+        let properties=serde_json::from_str(r#"[{"type":"playAudio","audioLink":"s.ogg","playForAllUsers":true,"audibleRadius":100}]"#).unwrap();
+        let info=crate::objects::Info::parse(None,properties);
+        let object=Object{id:"radio".into(),x:32.,y:32.,depth_offset:0.,url:String::new(),prefab:(String::new(),String::new()),size:(32.,32.),interaction:info};
+        let scene=Scene{objects:vec![object],..Default::default()};
+        let msg=|url:&str|crate::protocol::EntityMessage{id:"radio".into(),event:Some(crate::protocol::EntityEvent{sound:Some(crate::protocol::EntitySound{url:url.into()})})};
+        let map="https://example.org/a.wam";
+        assert!(crate::objects::broadcast(&scene,map,msg("s.ogg"),(40.,40.)).is_some());
+        assert!(crate::objects::broadcast(&scene,map,msg("https://other.example/a.ogg"),(40.,40.)).is_none());
+        assert!(crate::objects::broadcast(&scene,map,msg("s.ogg"),(500.,500.)).is_none());
     }
     #[test] fn rectangle_collision_uses_map_tile_dimensions() {
         let mut world = World::demo();

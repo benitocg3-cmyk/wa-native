@@ -20,6 +20,7 @@ mod mapedit;
 mod script;
 mod map_audio;
 mod presence;
+mod objects;
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::mpsc::{self, Receiver};
@@ -56,6 +57,7 @@ struct NativeApp {
     account_connected:bool,
     walk_path:Option<Walk>,
     presence:presence::Presence,
+    selected_object:Option<String>,
     last_view:Option<View>,
     last_follow_plan:Option<Instant>,
     outline:Option<u32>,
@@ -110,7 +112,7 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         Self {
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,walk_path:None,presence:presence::Presence::default(),selected_object:None,last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: String::new(), pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -323,7 +325,7 @@ impl NativeApp {
         self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();
         self.joined = false;
         self.peers.clear();
-        self.presence=presence::Presence::default();self.last_follow_plan=None;
+        self.presence=presence::Presence::default();self.last_follow_plan=None;self.selected_object=None;
         self.social.reset();
         self.media.clear();
         self.matrix_announced=None;
@@ -402,6 +404,11 @@ impl NativeApp {
                         if self.presence.leader.is_none()&&self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
                     }
                     Ok(live::Update::Announcement(message))=>self.presence.announcement(message),
+                    Ok(live::Update::EntitySound(message))=>{
+                        if let Some((spec,spatial))=objects::broadcast(&self.scene,&self.map_url,message,self.player_px){
+                            self.map_audio.trigger(ctx,spec,spatial);
+                        }
+                    }
                     Ok(live::Update::AccessTags(tags))=>{self.script.tags=tags.iter().take(512).cloned().collect();self.scene.set_tags(tags,&mut self.world);},
                     Ok(live::Update::JoinReady(can_edit))=>{
                         self.scene.set_editor_access(can_edit,&mut self.world);
@@ -664,6 +671,37 @@ impl NativeApp {
         if manual||self.walk_path.is_some(){ctx.request_repaint_after(Duration::from_millis(16));}
     }
 
+    fn object_panel(&mut self,ctx:&egui::Context){
+        let Some(id)=self.selected_object.clone() else{return};
+        if !self.joined||self.editor.visible||ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.selected_object=None;return;}
+        let Some(object)=self.scene.objects.iter().find(|o|o.id==id).filter(|o|objects::near(o,self.player_px)&&self.scene.can_read_object(o))else{self.selected_object=None;return;};
+        let Some(info)=object.interaction.as_ref()else{self.selected_object=None;return;};
+        let title=if info.name.is_empty(){"Interaction"}else{info.name.as_str()};
+        let mut open=true;let mut action=None;
+        egui::Window::new(title).id(egui::Id::new("object-actions")).open(&mut open).collapsible(false).default_width(260.).show(ctx,|ui|{
+            if !info.description.is_empty(){ui.label(&info.description);}
+            for a in &info.actions{
+                let b=ui.button(a.label());
+                let b=if let objects::Action::Link{link,..}=a{b.on_hover_text(link)}else{b};
+                if b.clicked(){action=Some(a.clone());}
+            }
+        });
+        if !open{self.selected_object=None;}
+        if let Some(action)=action{
+            match action{
+                objects::Action::Link{link,..}=>{
+                    if let Some(target)=objects::url(&self.map_url,&link){if let Err(e)=auth::launch(&target){self.status=e;}}
+                    else{self.status="Adresse du site de carte non autorisée.".into();}
+                }
+                objects::Action::Audio{link,gain,broadcast,..}=>{
+                    if broadcast{
+                        if let Some(session)=&self.session{if let Err(e)=session.command(live::Command::EntitySound{id,url:link}){self.status=e;}}
+                    }else if let Some(spec)=map_audio::resolve(&self.map_url,&link,f64::from(gain),false){self.map_audio.trigger(ctx,spec,None);}
+                }
+            }
+        }
+    }
+
     fn render_world(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size().max(Vec2::splat(1.0));
         let (response, painter) = ui.allocate_painter(available, egui::Sense::click());
@@ -771,21 +809,47 @@ impl NativeApp {
         // Keep only visible textures in the working set, with depth order shared by people and objects.
         let mut draws: Vec<(f32, egui::Shape)> = Vec::new();
         let mut labels=Vec::new();
-        for object in &self.scene.objects {
+        let mut measured=Vec::new();
+        let mut hovered:Option<(f32,String)>=None;
+        let mut nearest:Option<(f32,String)>=None;
+        let pointer=response.hover_pos();
+        for (index,object) in self.scene.objects.iter().enumerate() {
             let p = point(object.x, object.y);
             // The margin covers the maximum supported object texture dimensions.
             if !rect.expand(2048.0 * scale.x.max(scale.y)).contains(p) { continue; }
             if let Some(texture) = self.cache.get(&object.url) {
                 let [w,h] = texture.size();
+                if object.size!=(w as f32,h as f32){measured.push((index,(w as f32,h as f32)));}
                 let target = Rect::from_min_size(p, Vec2::new(w as f32*scale.x,h as f32*scale.y));
                 if !rect.intersects(target) { continue; }
                 let mut mesh = egui::Mesh::with_texture(texture.id());
                 mesh.add_rect_with_uv(target, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.,1.)), Color32::WHITE);
-                draws.push((object.y+h as f32+object.depth_offset, egui::Shape::mesh(mesh)));
+                let depth=object.y+h as f32+object.depth_offset;
+                draws.push((depth, egui::Shape::mesh(mesh)));
+                if self.joined&&object.interaction.is_some()&&objects::near(object,self.player_px)&&self.scene.can_read_object(object){
+                    let dx=object.x+w as f32/2.-self.player_px.0;let dy=object.y+h as f32/2.-self.player_px.1;
+                    let distance=dx*dx+dy*dy;
+                    if nearest.as_ref().is_none_or(|(d,_)|distance<*d){nearest=Some((distance,object.id.clone()));}
+                    if pointer.is_some_and(|p|target.contains(p))&&hovered.as_ref().is_none_or(|(d,_)|depth>=*d){
+                        hovered=Some((depth,object.id.clone()));
+                    }
+                    if target.width()>5.&&target.height()>5.{
+                        draws.push((depth+0.001,egui::Shape::rect_stroke(target,3.,egui::Stroke::new(1.0,Color32::from_rgb(93,220,184)),egui::StrokeKind::Inside)));
+                    }
+                }
             } else if self.cache.failed(&object.url) && rect.contains(p){
                 let marker=Rect::from_min_size(p,Vec2::new(16.*scale.x,16.*scale.y));
                 draws.push((object.y+16.+object.depth_offset,egui::Shape::rect_stroke(marker,2.,egui::Stroke::new(1.5_f32,Color32::LIGHT_RED),egui::StrokeKind::Inside)));
             }
+        }
+        for (index,size) in measured{self.scene.objects[index].size=size;}
+        if let Some((_,id))=hovered{
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            if response.clicked_by(egui::PointerButton::Primary)&&!response.double_clicked(){self.selected_object=Some(id);}
+        }
+        if let Some((_,id))=nearest{
+            if !ui.ctx().wants_keyboard_input()&&ui.ctx().input(|i|i.key_pressed(egui::Key::E)){self.selected_object=Some(id);}
+            painter.text(rect.left_top()+Vec2::new(10.,10.),egui::Align2::LEFT_TOP,"E ou clic : interagir",egui::FontId::proportional(13.),Color32::WHITE);
         }
         let base = self.loaded.as_ref().and_then(|(room,_)| url::Url::parse(room).ok());
         let tick = (self.animation_start.elapsed().as_millis()/100) as usize;
@@ -886,7 +950,7 @@ impl eframe::App for NativeApp {
             let p=self.location(self.direction);
             map_audio::current(&self.world,&self.scene,&self.map_url,p.x as f32,p.y as f32)
         }else{None};
-        self.map_audio.update(ctx,sound);
+        self.map_audio.update(ctx,sound,self.player_px);
         let mut area_exit=None;
         if self.joined{
             if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){
@@ -1137,6 +1201,7 @@ impl eframe::App for NativeApp {
             ui.add_space(6.0);
             self.render_world(ui);
         });
+        self.object_panel(ctx);
     }
 }
 

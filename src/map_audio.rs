@@ -7,7 +7,7 @@ use url::Url;
 const LIMIT:u64=16*1024*1024;
 #[derive(Clone,PartialEq)]
 pub struct Spec{url:Url,gain:f32,looping:bool}
-fn resolve(base:&str,link:&str,gain:f64,looping:bool)->Option<Spec>{
+pub fn resolve(base:&str,link:&str,gain:f64,looping:bool)->Option<Spec>{
     if link.is_empty()||link.len()>2048{return None;}
     let base=network::validated_url(base).ok()?;
     let url=network::validated_url(base.join(link).ok()?.as_str()).ok()?;
@@ -29,6 +29,16 @@ pub fn current(world:&World,scene:&wam::Scene,map:&str,x:f32,y:f32)->Option<Spec
     let link=p.get("playAudio").and_then(|v|v.as_str()).or(looped)?;
     let looping=p.get("audioLoop").and_then(|v|v.as_bool()).unwrap_or(looped.is_some());
     resolve(map,link,p.get("audioVolume").and_then(|v|v.as_f64()).unwrap_or(1.),looping)
+}
+#[derive(Clone,Copy)]
+pub struct Spatial{pub bounds:(f32,f32,f32,f32),pub radius:f32}
+impl Spatial{
+    pub fn factor(self,pos:(f32,f32))->f32{
+        let (x0,y0,x1,y1)=self.bounds;
+        let dx=(x0-pos.0).max(pos.0-x1).max(0.);let dy=(y0-pos.1).max(pos.1-y1).max(0.);
+        let d=(dx*dx+dy*dy).sqrt();
+        if self.radius<=0.{if d<=0.{1.}else{0.}}else{(1.-d/self.radius).clamp(0.,1.)}
+    }
 }
 struct Worker{
     cancelled:Arc<AtomicBool>,finished:Arc<AtomicBool>,volume:Arc<AtomicU32>,
@@ -70,34 +80,50 @@ fn play(spec:Spec,volume:Arc<AtomicU32>,cancel:Arc<AtomicBool>,tx:mpsc::SyncSend
 pub struct AudioUi{
     desired:Option<Spec>,active:Option<Spec>,worker:Option<Worker>,played:Option<Spec>,
     pub enabled:bool,pub volume:f32,status:String,
+    transient:Option<(Spec,Option<Spatial>)>,restart:bool,transient_started:bool,
 }
 impl Default for AudioUi{
-    fn default()->Self{Self{desired:None,active:None,worker:None,played:None,enabled:true,volume:1.,status:String::new()}}
+    fn default()->Self{Self{desired:None,active:None,worker:None,played:None,enabled:true,volume:1.,status:String::new(),transient:None,restart:false,transient_started:false}}
 }
 impl AudioUi{
     pub fn clear(&mut self){
-        self.desired=None;self.played=None;self.status.clear();
+        self.desired=None;self.played=None;self.status.clear();self.transient=None;self.restart=false;self.transient_started=false;
         if let Some(w)=&self.worker{w.cancelled.store(true,Ordering::Relaxed);}
     }
-    pub fn update(&mut self,ctx:&egui::Context,spec:Option<Spec>){
-        let wanted=if self.enabled{spec}else{None};
+    pub fn trigger(&mut self,ctx:&egui::Context,spec:Spec,spatial:Option<Spatial>){
+        if !self.enabled{return;}
+        self.transient=Some((spec,spatial));self.transient_started=false;self.restart=true;
+        self.played=None;
+        if let Some(w)=&self.worker{w.cancelled.store(true,Ordering::Relaxed);}
+        ctx.request_repaint();
+    }
+    pub fn update(&mut self,ctx:&egui::Context,spec:Option<Spec>,position:(f32,f32)){
+        if !self.enabled{self.transient=None;self.transient_started=false;}
+        if self.transient_started&&self.worker.as_ref().is_some_and(|w|w.finished.load(Ordering::Acquire)){
+            self.transient=None;self.transient_started=false;
+        }
+        let wanted=if self.enabled{self.transient.as_ref().map(|(s,_)|s.clone()).or(spec)}else{None};
+        let factor=self.transient.as_ref().and_then(|(_,s)|*s).map(|s|s.factor(position)).unwrap_or(1.);
+        let volume_value=self.volume.clamp(0.,1.)*factor;
         if self.desired!=wanted{self.desired=wanted;self.played=None;self.status.clear();}
         if let Some(w)=&self.worker{
-            w.volume.store(self.volume.clamp(0.,1.).to_bits(),Ordering::Relaxed);
-            if self.desired!=self.active{w.cancelled.store(true,Ordering::Relaxed);}
-            for message in w.status.try_iter(){if self.desired==self.active{self.status=message;}}
+            w.volume.store(volume_value.to_bits(),Ordering::Relaxed);
+            if self.desired!=self.active||self.restart{w.cancelled.store(true,Ordering::Relaxed);}
+            for message in w.status.try_iter(){if self.desired==self.active&&!self.restart{self.status=message;}}
             if !w.finished.load(Ordering::Acquire){
-                if self.desired!=self.active{ctx.request_repaint_after(Duration::from_millis(100));}
+                if self.desired!=self.active||self.restart{ctx.request_repaint_after(Duration::from_millis(100));}
                 return;
             }
         }
         if self.worker.take().is_some(){self.active=None;}
+        self.restart=false;
         let Some(spec)=self.desired.clone() else{return};
         if self.played.as_ref()==Some(&spec){return;}
         self.played=Some(spec.clone());self.active=Some(spec.clone());self.status="Chargement audio de la carte…".into();
+        self.transient_started=self.transient.is_some();
         let cancelled=Arc::new(AtomicBool::new(false));let c=cancelled.clone();
         let finished=Arc::new(AtomicBool::new(false));let done=finished.clone();
-        let volume=Arc::new(AtomicU32::new(self.volume.clamp(0.,1.).to_bits()));let v=volume.clone();
+        let volume=Arc::new(AtomicU32::new(volume_value.to_bits()));let v=volume.clone();
         let (tx,rx)=mpsc::sync_channel(4);let ui=ctx.clone();
         self.worker=Some(Worker{cancelled,finished,volume,status:rx});
         std::thread::spawn(move||{
@@ -116,6 +142,12 @@ impl AudioUi{
 }
 #[cfg(test)]
 mod tests{
+    #[test]fn spatial_gain(){
+        let s=super::Spatial{bounds:(0.,0.,32.,32.),radius:100.};
+        assert_eq!(s.factor((16.,16.)),1.);
+        assert_eq!(s.factor((82.,16.)),0.5);
+        assert_eq!(s.factor((132.,16.)),0.);
+    }
     #[test]fn safe_audio_urls(){
         assert!(super::resolve("https://maps.example/map.json","sound.mp3",0.5,true).is_some());
         assert!(super::resolve("https://maps.example/map.json","file:///etc/passwd",1.,false).is_none());
