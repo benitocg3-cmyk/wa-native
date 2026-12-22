@@ -66,8 +66,13 @@ fn lookup_account(client:&reqwest::blocking::Client,identity:&Identity,local_ids
     }
     serde_json::from_slice(&network::bytes(client.get(target).send().ok()?).ok()?).ok()
 }
-/// Save only explicit changes after a successful server join, with the same
-/// authenticated pusher endpoint and the original API capability contract.
+pub struct ProfileUpdate{pub name:Option<String>,pub ids:Option<Vec<String>>,pub companion:Option<Option<String>>}
+impl ProfileUpdate{
+    pub fn is_empty(&self)->bool{self.name.is_none()&&self.ids.is_none()&&self.companion.is_none()}
+}
+/// Save explicit, locally validated choices with the authenticated pusher
+/// endpoint and original API capability contract before joining. The server
+/// may return the saved profile rather than the submitted WebSocket query.
 pub fn save_profile(identity:Identity,name:Option<String>,ids:Option<Vec<String>>,companion:Option<Option<String>>)->Result<(),String>{
     let client=network::http_client()?;
     let post=|route:&str,body:serde_json::Value|->Result<(),String>{
@@ -216,6 +221,41 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>, local
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn profile_update_uses_authenticated_pusher_routes_and_null_companion(){
+        use std::io::{BufRead,BufReader};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let base=format!("http://{}/api/",listener.local_addr().unwrap());
+        let room="https://play.example/@/team/world/room";
+        let server=std::thread::spawn(move||{
+            for (route,expected) in [
+                ("save-name",serde_json::json!({"roomUrl":room,"name":"Alice"})),
+                ("save-textures",serde_json::json!({"roomUrl":room,"textures":["body","hair"]})),
+                ("save-companion-texture",serde_json::json!({"roomUrl":room,"texture":null})),
+            ]{
+                let (mut stream,_)=listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader=BufReader::new(&mut stream);
+                let mut line=String::new();reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("POST /api/{route} ")));
+                let mut length=0usize;let mut authorization=false;
+                loop{
+                    line.clear();reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty(){break;}
+                    if let Some((key,value))=line.split_once(':'){
+                        if key.eq_ignore_ascii_case("content-length"){length=value.trim().parse().unwrap();}
+                        if key.eq_ignore_ascii_case("authorization"){authorization=value.trim()=="fixture-token";}
+                    }
+                }
+                assert!(authorization&&length>0&&length<4096);
+                let mut body=vec![0;length];reader.read_exact(&mut body).unwrap();
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(),expected);
+                drop(reader);
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+        save_profile(Identity{token:"fixture-token".into(),room:room.into(),pusher:base},Some("Alice".into()),Some(vec!["body".into(),"hair".into()]),Some(None)).unwrap();
+        server.join().unwrap();
+    }
     #[test] fn account_avatar_keeps_private_layers_and_server_order(){
         let me:Me=serde_json::from_str(r#"{"userUuid":"account","username":"Alice","characterTextures":[{"id":"private-body","url":"https://assets.example/body.png"},{"id":"private-hair"}],"isCharacterTexturesValid":true}"#).unwrap();
         assert_eq!(me.avatar().unwrap(),vec!["private-body","private-hair"]);

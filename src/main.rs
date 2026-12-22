@@ -95,7 +95,6 @@ struct NativeApp {
     account_name:Option<String>,
     profile_caps:network::ProfileCapabilities,
     save_profile_on_join:bool,
-    profile_save_pending:Option<Receiver<(Result<(),String>,Option<String>)>>,
     profile_notice:String,
     desks:personal::Desks,
     directory:directory::Directory,
@@ -162,7 +161,7 @@ impl NativeApp {
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
             shell:desktop::Shell::new(),avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),invitations:invitations::Invitations::default(),moderation:moderation::Moderation::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,account_avatar:None,use_account_avatar:false,account_name:None,profile_caps:network::ProfileCapabilities::default(),save_profile_on_join:false,profile_save_pending:None,profile_notice:String::new(),desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,account_avatar:None,use_account_avatar:false,account_name:None,profile_caps:network::ProfileCapabilities::default(),save_profile_on_join:false,profile_notice:String::new(),desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
@@ -223,7 +222,7 @@ impl NativeApp {
         let cancel=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.auth_cancel=Some(cancel.clone());
         self.auth_pending=Some(rx);
-        self.identity=None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_save_pending=None;self.profile_notice.clear();self.save_profile_on_join=false;
+        self.identity=None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_notice.clear();self.save_profile_on_join=false;
         self.loaded=None;
         self.status="Connexion dans le navigateur système…".into();
         let ctx=ctx.clone();
@@ -248,7 +247,7 @@ impl NativeApp {
                 self.companion_id=sign_in.companion;self.companion_dirty=false;
                 self.account_name=sign_in.username;self.profile_caps=sign_in.profile_caps;
                 if let Some(name)=&self.account_name{self.player_name=name.clone();}
-                self.join_after_load=self.use_account_avatar;
+                self.join_after_load=self.use_account_avatar&&!self.player_name.trim().is_empty();
                 if preview.features.chat&&preview.features.matrix{if let Some(login)=sign_in.matrix{self.matrix.start(login,ctx.clone());}}
                 if let Some(notice)=sign_in.matrix_notice{self.matrix.note(notice);}
                 self.room=preview.room_url.clone();
@@ -274,7 +273,7 @@ impl NativeApp {
         self.reconnect_at=None;self.reconnect_attempt=0;
         self.join_after_load=false;self.travel_area=None;self.travel_selection=None;
         self.clear_catalogue();
-        self.identity=None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_save_pending=None;self.profile_notice.clear();self.save_profile_on_join=false;
+        self.identity=None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_notice.clear();self.save_profile_on_join=false;
         self.matrix.clear();
         self.matrix_announced=None;
         let room = self.room.clone();
@@ -296,7 +295,7 @@ impl NativeApp {
         self.clear_catalogue();
         self.matrix.clear();
         self.matrix_announced=None;
-        self.identity = None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_save_pending=None;self.profile_notice.clear();self.save_profile_on_join=false;self.features=desktop::Features::default();self.map_url.clear();self.raw_map=None;
+        self.identity = None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_notice.clear();self.save_profile_on_join=false;self.features=desktop::Features::default();self.map_url.clear();self.raw_map=None;
         self.atlases.clear();
         self.cache=sprites::Cache::new(ctx.clone());
         self.missing_atlases = 0;
@@ -376,7 +375,7 @@ impl NativeApp {
             self.identity.as_ref().filter(|id|id.room==current&&id.pusher==pusher).map(|id|auth::Identity{room:destination.to_string(),pusher:pusher.clone(),token:id.token.clone()})
         }else{None};
         self.disconnect();self.clear_catalogue();
-        if !same_origin{self.matrix.clear();self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_save_pending=None;self.profile_notice.clear();self.save_profile_on_join=false;}
+        if !same_origin{self.matrix.clear();self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_notice.clear();self.save_profile_on_join=false;}
         self.identity=identity.clone();
         self.room=destination.to_string();
         self.pusher=if same_origin{pusher}else{String::new()};
@@ -440,8 +439,19 @@ impl NativeApp {
             let initial = self.location(2);
             let viewport = self.last_view.unwrap_or(View { left: initial.x.saturating_sub(320), top: initial.y.saturating_sub(240),
                 right: initial.x.saturating_add(320), bottom: initial.y.saturating_add(240) }).for_position(initial);
-            let companion_save=(self.save_profile_on_join&&self.account_connected&&self.profile_caps.textures&&self.companion_dirty).then(||self.companion_id.clone());
-            self.session = Some(live::start(identity,textures,self.companion_id.clone(),companion_save,self.player_name.trim().to_owned(), initial, viewport, ctx.clone()));
+            let name=self.player_name.trim().to_owned();
+            if name.is_empty()||name.chars().count()>24||name.chars().any(char::is_control){
+                self.save_profile_on_join=false;self.status="Choisis un nom public valide (24 caractères maximum).".into();return;
+            }
+            let profile_update=if self.save_profile_on_join&&self.account_connected{
+                let update=auth::ProfileUpdate{
+                    name:(self.profile_caps.name&&!self.features.force_name&&self.account_name.as_ref()!=Some(&name)).then(||name.clone()),
+                    ids:(self.profile_caps.textures&&!self.use_account_avatar&&auth::valid_texture_ids(&textures)).then(||textures.clone()),
+                    companion:(self.profile_caps.textures&&self.companion_dirty).then(||self.companion_id.clone()),
+                };
+                if update.is_empty(){None}else{self.profile_notice="Synchronisation du profil avec le serveur…".into();Some(update)}
+            }else{None};
+            self.session = Some(live::start(identity,textures,self.companion_id.clone(),profile_update,name, initial, viewport, ctx.clone()));
             self.status = "Connexion à la salle…".into();
         }
     }
@@ -477,28 +487,14 @@ impl NativeApp {
                             if self.account_connected{
                                 let ids:Vec<_>=self.textures.iter().map(|t|t.id.clone()).collect();
                                 let valid=auth::valid_texture_ids(&ids);
-                                let name=self.player_name.trim().to_owned();
-                                let changed_name=(explicit&&self.profile_caps.name&&!self.features.force_name&&self.account_name.as_ref()!=Some(&name)).then_some(name);
-                                let changed_avatar=(explicit&&self.profile_caps.textures&&valid&&!self.use_account_avatar).then(||ids.clone());
                                 if valid{
                                     if let Some(uuid)=&self.account_uuid{
                                         if let Err(e)=self.preferences.remember_avatar(pusher,uuid,&ids,self.companion_id.as_deref()){self.shell.preferences_notice=e;}
                                     }
                                     self.account_avatar=Some(ids);self.use_account_avatar=true;
                                 }
-                                if let Some(identity)=self.identity.as_ref().filter(|id|id.room==*room&&id.pusher==*pusher).cloned(){
-                                    if changed_name.is_some()||changed_avatar.is_some(){
-                                        let (tx,rx)=mpsc::channel();self.profile_save_pending=Some(rx);
-                                        self.profile_notice="Synchronisation du profil avec le serveur…".into();
-                                        let ui=ctx.clone();
-                                        std::thread::spawn(move||{
-                                            let saved_name=changed_name.clone();
-                                            let result=auth::save_profile(identity,changed_name,changed_avatar,None);
-                                            let _=tx.send((result,saved_name));ui.request_repaint();
-                                        });
-                                    }else if explicit&&!self.profile_caps.textures&&valid{
-                                        self.profile_notice=if self.preferences.remember{"Avatar mémorisé sur cet appareil.".into()}else{"Le serveur ne permet pas de sauvegarder l’avatar. Active la mémorisation locale dans les réglages.".into()};
-                                    }
+                                if explicit&&!self.profile_caps.textures&&valid{
+                                    self.profile_notice=if self.preferences.remember{"Avatar mémorisé sur cet appareil.".into()}else{"Le serveur ne permet pas de sauvegarder l’avatar. Active la mémorisation locale dans les réglages.".into()};
                                 }
                             }
                         }}
@@ -599,7 +595,12 @@ impl NativeApp {
                     }
                     Ok(live::Update::Teleport(target))=>self.teleport=Some(target),
                     Ok(live::Update::Notice(notice))=>self.status=notice,
-                    Ok(live::Update::CompanionSaved(result))=>self.profile_notice=match result{Ok(())=>"Compagnon sauvegardé sur le serveur.".into(),Err(e)=>e},
+                    Ok(live::Update::ProfileSaved{result,name})=>{
+                        self.profile_notice=match result{
+                            Ok(())=>{if let Some(name)=name{self.account_name=Some(name);}"Profil sauvegardé sur le serveur.".into()},
+                            Err(e)=>e,
+                        };
+                    }
                     Ok(live::Update::End(reason)) => { ended = Some(reason); break; }
                     Err(mpsc::TryRecvError::Disconnected) => { ended = Some("Connexion terminée.".into()); break; }
                     Err(mpsc::TryRecvError::Empty) => break,
@@ -863,12 +864,12 @@ impl NativeApp {
                             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(self.social.zone_status.unwrap_or(self.social.status)));ui.label("Disponibilité");});
                             if let Some(session)=&self.session{self.social.availability_ui(ui,session);}
                             ui.separator();
-                            if !self.features.force_name&&ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier le nom")).clicked(){
+                            if !self.features.force_name&&ui.button("Modifier le nom").clicked(){
                                 self.disconnect();self.join_after_load=false;
                                 self.status="Modifie ton nom, sans changer l’avatar.".into();ui.close_menu();
                             }
-                            if ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier l’avatar")).clicked(){self.disconnect();self.choose_avatar(ctx);self.status="Choisis ton avatar puis rejoins la salle.".into();ui.close_menu();}
-                            if ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier le compagnon (reconnexion)")).clicked(){
+                            if ui.button("Modifier l’avatar").clicked(){self.disconnect();self.choose_avatar(ctx);self.status="Choisis ton avatar puis rejoins la salle.".into();ui.close_menu();}
+                            if ui.button("Modifier le compagnon (reconnexion)").clicked(){
                                 self.disconnect();self.join_after_load=false;
                                 if let Some(identity)=&self.identity{self.companion_picker.open(identity,ctx);}
                                 self.status="Choisis ton compagnon puis rejoins la salle.".into();ui.close_menu();
@@ -1352,14 +1353,6 @@ impl eframe::App for NativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_auth(ctx);
-        match self.profile_save_pending.as_ref().map(Receiver::try_recv){
-            Some(Ok((result,name)))=>{
-                self.profile_notice=match result{Ok(())=>{if let Some(name)=name{self.account_name=Some(name);}"Profil sauvegardé sur le serveur.".into()},Err(e)=>e};
-                self.profile_save_pending=None;
-            }
-            Some(Err(mpsc::TryRecvError::Disconnected))=>{self.profile_save_pending=None;self.profile_notice="Synchronisation du profil interrompue.".into();}
-            _=>{}
-        }
         self.poll_catalogue();
         if self.join_after_load && (self.catalogue.is_some()||self.account_avatar_ready()) && self.loaded.is_some() && self.session.is_none(){self.join_after_load=false;self.join(ctx);}
         self.cache.poll(ctx);

@@ -22,7 +22,7 @@ pub enum Update {
     Directory(u64,Result<crate::directory::Reply,String>),
     MeetingPatch(crate::meeting::Patch),MeetingResult(String,u64,bool),
     End(String),
-    CompanionSaved(Result<(),String>),
+    ProfileSaved{result:Result<(),String>,name:Option<String>},
     MeetingInvite(MeetingRequestReceived),MeetingInviteResponse(MeetingResponseReceived),MeetingInviteLimit,MeetingInviteClosed,
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
@@ -215,20 +215,22 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
     Ok(())
 }
 
-pub fn start(identity:crate::auth::Identity, textures:Vec<String>, companion:Option<String>, companion_save:Option<Option<String>>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
+pub fn start(identity:crate::auth::Identity, textures:Vec<String>, companion:Option<String>, profile_update:Option<crate::auth::ProfileUpdate>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
     let (views,view_rx)=watch::channel(view);
     let (stop, cancel) = watch::channel(false);
     let (commands,cmd_rx)=tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
-        // Removal has no WebSocket query parameter. Persist an explicit
-        // catalogue choice first on account-backed instances, as the web client
-        // does, so the admin cannot restore the previous companion at join.
-        if companion_save.is_some(){
-            let result=crate::auth::save_profile(identity.clone(),None,None,companion_save);
-            let _=notify(&tx,&ctx,Update::CompanionSaved(result));
+        // As in the original client, commit explicitly chosen account
+        // preferences before joining: some admin services prioritize their
+        // saved profile over local IDs (notably when removing a companion).
+        if let Some(update)=profile_update{
+            let name=update.name.clone();
+            let result=crate::auth::save_profile(identity.clone(),update.name,update.ids,update.companion);
+            let _=notify(&tx,&ctx,Update::ProfileSaved{result,name});
         }
+        if *cancel.borrow(){return;}
         let result = prepare(identity, textures, companion, &name, initial, view).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;

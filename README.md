@@ -98,7 +98,7 @@ Compteurs de messages et mentions Matrix, et synchronisation privée du marqueur
 
 La connexion au compte utilise les identifiants de textures renvoyés par `/me` (y compris les avatars privés). Si le serveur fournit un avatar utilisable, le client rejoint directement la salle sans télécharger le catalogue. Le nom public renvoyé par le pusher est également repris. Le sélecteur reste accessible via le profil et ne se déclenche automatiquement que si aucun avatar utilisable n’est déclaré ou si le serveur le refuse. Aucun identifiant de connexion n’est enregistré sur disque.
 
-Lors d’une modification explicite du profil, le client enregistre le nom et les textures après acceptation de la connexion multijoueur, uniquement si les capacités `api/save-name` et `api/save-textures` sont déclarées. Sur les instances sans sauvegarde admin, la mémorisation locale facultative conserve les identifiants de textures par compte et pusher sous une empreinte SHA-256, et les soumet à `/me` pour validation après authentification. La préférence ne contient aucun jeton. L’option d’effacement supprime aussi ces avatars locaux.
+Lors d’une modification explicite du profil, le client enregistre le nom et les textures avant la connexion multijoueur, après validation du choix dans le catalogue et uniquement si les capacités `api/save-name` et `api/save-textures` sont déclarées. Sur les instances sans sauvegarde admin, la mémorisation locale facultative conserve les identifiants de textures par compte et pusher sous une empreinte SHA-256, et les soumet à `/me` pour validation après authentification. La préférence ne contient aucun jeton. L’option d’effacement supprime aussi ces avatars locaux.
 
 ### Compagnons
 
@@ -117,3 +117,5 @@ Les pièces jointes Matrix, les documents de carte, les fichiers de l’éditeur
 ### Modération de participants
 
 La fiche d’un participant expose les actions permises par l’instance : signalement si autorisé par la salle, expulsion pour un administrateur confirmé, et bannissement de compte si l’API dédiée est déclarée. Un motif et une confirmation utilisateur sont requis ; une demande envoyée n’est pas assimilée à une confirmation serveur. Le bannissement d’adresse IP n’est pas proposé par ce portage.
+
+Les choix explicites de profil suivent désormais l’ordre de l’application web : sauvegarde côté serveur avant le join, puis mémorisation locale uniquement des textures effectivement confirmées dans la connexion multijoueur. La récupération automatique du profil ne provoque aucune écriture serveur.
