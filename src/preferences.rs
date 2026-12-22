@@ -41,26 +41,11 @@ impl Resolution{
     pub fn dimensions(self)->(u32,u32){match self{Self::P360=>(640,360),Self::P480=>(640,480),Self::P720=>(1280,720),Self::P1080=>(1920,1080),Self::P1440=>(2560,1440),Self::P2160=>(3840,2160)}}
     pub fn bitrate(self)->u64{match self{Self::P360=>600_000,Self::P480=>900_000,Self::P720=>2_000_000,Self::P1080=>4_000_000,Self::P1440=>7_000_000,Self::P2160=>14_000_000}}
 }
-/// Transfer curve of the desktop capture, before SDR video encoding. This is
-/// independent of camera or received video and defaults to unchanged sRGB.
-#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq,Default)]
-pub enum ScreenColors{#[default]Standard,Lighten,LinearSrgb}
-impl ScreenColors{
-    pub const ALL:[Self;3]=[Self::Standard,Self::Lighten,Self::LinearSrgb];
-    pub fn label(self)->&'static str{match self{Self::Standard=>"Standard (sRGB)",Self::Lighten=>"Tons moyens plus clairs",Self::LinearSrgb=>"Source linéaire → sRGB"}}
-    pub(crate) fn lookup(self)->[u8;256]{
-        std::array::from_fn(|i|{
-            let x=i as f64/255.;
-            let value=match self{Self::Standard=>x,Self::Lighten=>x.powf(1./1.4),Self::LinearSrgb=>if x<=0.0031308{12.92*x}else{1.055*x.powf(1./2.4)-0.055}};
-            (255.*value).round().clamp(0.,255.) as u8
-        })
-    }
-}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(default)]
-pub struct VideoSettings{pub receive_camera:Resolution,pub receive_screen:Resolution,pub send_camera:Resolution,pub send_screen:Resolution,pub screen_colors:ScreenColors}
+pub struct VideoSettings{pub receive_camera:Resolution,pub receive_screen:Resolution,pub send_camera:Resolution,pub send_screen:Resolution}
 impl Default for VideoSettings{
-    fn default()->Self{Self{receive_camera:Resolution::P720,receive_screen:Resolution::P1080,send_camera:Resolution::P480,send_screen:Resolution::P1080,screen_colors:ScreenColors::Standard}}
+    fn default()->Self{Self{receive_camera:Resolution::P720,receive_screen:Resolution::P1080,send_camera:Resolution::P480,send_screen:Resolution::P1080}}
 }
 #[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq,Default)]
 pub enum BubbleSound{#[default]Chime,Soft,Off}
@@ -176,11 +161,16 @@ mod tests{
     #[test]fn older_preferences_migrate_and_settings_roundtrip(){
         let mut p:super::Preferences=serde_json::from_str("{\"remember\":false}").unwrap();
         assert!(!p.remember);assert!(p.remember_session);assert_eq!(p.settings,super::Settings::default());
-        p.settings.mic=Some("USB microphone".into());p.settings.camera=3;p.settings.map_volume=0.25;p.settings.auto_listen=true;p.settings.video.receive_screen=super::Resolution::P2160;p.settings.video.send_camera=super::Resolution::P1080;p.settings.video.screen_colors=super::ScreenColors::LinearSrgb;
+        p.settings.mic=Some("USB microphone".into());p.settings.camera=3;p.settings.map_volume=0.25;p.settings.auto_listen=true;p.settings.video.receive_screen=super::Resolution::P2160;p.settings.video.send_camera=super::Resolution::P1080;
         let parsed:super::Preferences=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(parsed.settings,p.settings);
         assert!(super::Preferences::default().remember);
         let old:super::Settings=serde_json::from_str("{\"auto_listen\":false}").unwrap();assert!(old.auto_bubbles);assert!(!old.auto_listen);
+    }
+    #[test]fn former_screen_color_choice_is_ignored(){
+        let old:super::VideoSettings=serde_json::from_str(r#"{"screen_colors":"Lighten","send_screen":"P1080"}"#).unwrap();
+        assert_eq!(old,super::VideoSettings::default());
+        assert!(!serde_json::to_string(&old).unwrap().contains("screen_colors"));
     }
     #[test]fn no_identity_or_token_urls_in_history(){
         assert_eq!(super::safe_room("https://play.example.org/@/org/world/room").as_deref(),Some("https://play.example.org/@/org/world/room"));

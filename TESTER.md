@@ -26,8 +26,8 @@ Ne pas comparer le RSS intégré du seul processus natif au Working Set d'un seu
 
 Le relevé intégré ne mesure pas la VRAM. Aucune télémétrie n'est envoyée.
 
-## Couleurs du partage d’écran
+## Couleurs du partage et cycle caméra
 
-Le partage et son aperçu utilisent le même profil de capture, sélectionnable dans les réglages vidéo, le menu de partage ou l’aperçu agrandi de son propre écran. Le profil est mémorisé et modifiable pendant le partage. **Standard (sRGB)** préserve les valeurs du bureau capturées. Si les tons moyens sont trop sombres, essayer **Tons moyens plus clairs**. **Source linéaire → sRGB** est réservé à une source dont les valeurs sont effectivement linéaires ; il risque de surexposer une source déjà sRGB.
+Le partage conserve les valeurs sRGB du bureau capturé, sans filtre de luminosité. L’aperçu local utilise directement ces pixels ; la transmission utilise le format SDR I420 compatible WebRTC. Les anciennes préférences de correction sont ignorées.
 
-La transmission reste en SDR I420. Une source HDR écrêtée avant l’entrée dans le client ne peut pas être restaurée par ces profils. Comparer les couleurs de l’aperçu agrandi et celles reçues dans le client web, puis relever l’état HDR de l’écran si le problème persiste.
+Dans une conversation, l’activation de la caméra doit attendre la première image capturée. À l’arrêt, le client retire la piste vidéo WebRTC ou dépublie la piste LiveKit, sans interrompre le microphone, puis libère son aperçu. Une nouvelle activation doit recréer une piste vidéo fonctionnelle, y compris si un participant rejoint pendant que la caméra est coupée.

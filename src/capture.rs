@@ -6,7 +6,7 @@ use livekit::webrtc::{
     video_source::{VideoResolution,native::NativeVideoSource},
 };
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-use crate::preferences::{Resolution as Quality,ScreenColors};
+use crate::preferences::Resolution as Quality;
 use nokhwa::{Camera,pixel_format::RgbFormat,utils::{CameraIndex,CameraFormat,FrameFormat,RequestedFormat,RequestedFormatType,Resolution}};
 
 #[derive(Clone,Debug)]
@@ -67,7 +67,7 @@ fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool
         Err(_)=>{let _=ready.send(Err("Caméra inaccessible.".into()));return;}
     };
     if stop.load(Ordering::Acquire) || camera.open_stream().is_err(){let _=ready.send(Err("Caméra indisponible.".into()));return;}
-    let _=ready.send(Ok(()));
+    let mut ready=Some(ready);
     let mut last=Instant::now()-Duration::from_secs(1);
     while !stop.load(Ordering::Acquire){
         if let Ok(frame)=camera.frame(){
@@ -84,12 +84,15 @@ fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool
                             ctx.request_repaint();
                         }
                     }
+                    if stop.load(Ordering::Acquire){break;}
                     publish(&source,buffer);last=Instant::now();
+                    if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
                 }
             }
         }else{break;}
     }
     let _=camera.stop_stream();
+    if let Some(ready)=ready.take(){let _=ready.send(Err("Aucune image de la caméra n’a pu être capturée.".into()));}
 }
 fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
     let kind=if selection.as_ref().is_some_and(|s|s.window){DesktopCaptureSourceType::Window}else{DesktopCaptureSourceType::Screen};
@@ -107,30 +110,25 @@ fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVide
     let callback_stop=stop.clone();
     let mut ready=Some(ready);
     let mut last_preview=Instant::now()-Duration::from_secs(1);
-    let mut colors=ScreenColors::Standard;
-    let mut lut=colors.lookup();
     capturer.start_capture(selected,move|result|{
         if callback_stop.load(Ordering::Acquire){return;}
         match result{
             Ok(frame)=>{
                 if frame.width()<=0 || frame.height()<=0{return;}
-                // Read the saved profile once per frame (the UI can change it live).
-                // The LUT is rebuilt only when the setting changes, not per pixel.
-                let requested=preview.as_ref().map(|(_,focus,_)|crate::media::quality(focus).screen_colors).unwrap_or_default();
-                if requested!=colors{colors=requested;lut=colors.lookup();}
                 let Some(raw)=RgbFrame::new(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true)else{return;};
-                if let Some(buffer)=raw.to_i420(max_w as usize,max_h as usize,Some(&lut)){
+                if let Some(buffer)=raw.to_i420(max_w as usize,max_h as usize){
                     if last_preview.elapsed()>Duration::from_millis(180){
                         if let Some((frames,focus,ctx))=&preview{
-                            // Preview the same corrected source RGB directly, not the
+                            // Preview the native sRGB source directly, not the
                             // transmitted 4:2:0 buffer (which loses chroma detail).
                             let (pw,ph)=crate::media::preview_resolution(focus,"local-screen",true).dimensions();
-                            if let Some((size,rgb))=raw.preview(pw.min(max_w) as usize,ph.min(max_h) as usize,&lut){
+                            if let Some((size,rgb))=raw.preview(pw.min(max_w) as usize,ph.min(max_h) as usize){
                                 if let Ok(mut map)=frames.lock(){if !callback_stop.load(Ordering::Acquire){map.insert("local-screen".into(),Some(crate::media::Frame{size,rgb,name:"Mon écran".into(),owner:None,screen_target:Some(String::new())}));}}
                                 ctx.request_repaint();last_preview=Instant::now();
                             }
                         }
                     }
+                    if callback_stop.load(Ordering::Acquire){return;}
                     publish(&source,buffer);
                     if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
                 }
@@ -167,23 +165,23 @@ impl<'a> RgbFrame<'a>{
         Some(if even{((w&!1).max(2),(h&!1).max(2))}else{(w.max(1),h.max(1))})
     }
     #[inline]
-    fn pixel(&self,x:usize,y:usize,dw:usize,dh:usize,lut:Option<&[u8;256]>)->[i32;3]{
+    fn pixel(&self,x:usize,y:usize,dw:usize,dh:usize)->[i32;3]{
         let i=(y*self.h/dh)*self.stride+(x*self.w/dw)*self.bpp;
         let p=&self.data[i..i+3];
         let rgb=if self.bgra{[p[2],p[1],p[0]]}else{[p[0],p[1],p[2]]};
-        rgb.map(|c|lut.map_or(c,|t|t[c as usize]) as i32)
+        rgb.map(i32::from)
     }
-    fn preview(&self,max_w:usize,max_h:usize,lut:&[u8;256])->Option<([usize;2],Vec<u8>)>{
+    fn preview(&self,max_w:usize,max_h:usize)->Option<([usize;2],Vec<u8>)>{
         let (dw,dh)=self.dimensions(max_w,max_h,false)?;
         let mut pixels=vec![0;dw*dh*3];
         for y in 0..dh{for x in 0..dw{
             let i=(y*dw+x)*3;
-            let rgb=self.pixel(x,y,dw,dh,Some(lut));
+            let rgb=self.pixel(x,y,dw,dh);
             pixels[i..i+3].copy_from_slice(&rgb.map(|c|c as u8));
         }}
         Some(([dw,dh],pixels))
     }
-    fn to_i420(&self,max_w:usize,max_h:usize,lut:Option<&[u8;256]>)->Option<I420Buffer>{
+    fn to_i420(&self,max_w:usize,max_h:usize)->Option<I420Buffer>{
         let (dw,dh)=self.dimensions(max_w,max_h,true)?;
         let mut output=I420Buffer::new(dw as u32,dh as u32);
         let (ys,us,vs)=output.strides();
@@ -195,7 +193,7 @@ impl<'a> RgbFrame<'a>{
             let mut r=0;let mut g=0;let mut b=0;
             for dy in 0..2{for dx in 0..2{
                 let (px,py)=(x*2+dx,y*2+dy);
-                let [rr,gg,bb]=self.pixel(px,py,dw,dh,lut);
+                let [rr,gg,bb]=self.pixel(px,py,dw,dh);
                 yp[py*ys as usize+px]=(((66*rr+129*gg+25*bb+128)>>8)+16).clamp(16,235) as u8;
                 r+=rr;g+=gg;b+=bb;
             }}
@@ -208,7 +206,7 @@ impl<'a> RgbFrame<'a>{
     }
 }
 pub fn rgb_to_i420(data:&[u8],w:usize,h:usize,stride:usize,bpp:usize,bgra:bool,max_w:usize,max_h:usize)->Option<I420Buffer>{
-    RgbFrame::new(data,w,h,stride,bpp,bgra)?.to_i420(max_w,max_h,None)
+    RgbFrame::new(data,w,h,stride,bpp,bgra)?.to_i420(max_w,max_h)
 }
 #[cfg(test)]
 mod tests{
@@ -217,14 +215,14 @@ mod tests{
     #[test]fn desktop_preview_preserves_srgb_and_ignores_alpha_and_padding(){
         let raw=[0,0,255,0,0,255,0,33,99,99,255,0,0,128,64,64,64,255];
         let frame=RgbFrame::new(&raw,2,2,10,4,true).unwrap();
-        let (size,pixels)=frame.preview(640,360,&ScreenColors::Standard.lookup()).unwrap();
+        let (size,pixels)=frame.preview(640,360).unwrap();
         assert_eq!(size,[2,2]);assert_eq!(pixels,[255,0,0,0,255,0,0,0,255,64,64,64]);
     }
     #[test]fn desktop_limited_range_and_color_roundtrip(){
         for color in [[0,0,0],[255,255,255],[128,128,128],[255,0,0],[0,255,0],[0,0,255],[20,110,220]]{
             let raw=[color[2],color[1],color[0],0].repeat(4);
             let frame=RgbFrame::new(&raw,2,2,8,4,true).unwrap();
-            let buffer=frame.to_i420(640,360,Some(&ScreenColors::Standard.lookup())).unwrap();
+            let buffer=frame.to_i420(640,360).unwrap();
             let (y,u,v)=buffer.data();
             if color==[0,0,0]{assert_eq!((y[0],u[0],v[0]),(16,128,128));}
             if color==[255,255,255]{assert_eq!((y[0],u[0],v[0]),(235,128,128));}
@@ -232,17 +230,11 @@ mod tests{
             for (actual,expected) in output[..3].iter().zip(color){assert!(actual.abs_diff(expected)<=2,"{color:?} -> {output:?}");}
         }
     }
-    #[test]fn screen_transfer_applies_to_sent_and_preview_pixels(){
-        // Own the backing storage for both paths.
+    #[test]fn standard_screen_preview_and_encoded_gray_match(){
         let raw=[64,64,64,0].repeat(4);let frame=RgbFrame::new(&raw,2,2,8,4,true).unwrap();
-        for profile in ScreenColors::ALL{
-            let lut=profile.lookup();assert_eq!(lut[0],0);assert_eq!(lut[255],255);assert!(lut.windows(2).all(|p|p[0]<=p[1]));
-            let (_,preview)=frame.preview(640,360,&lut).unwrap();
-            let sent=frame.to_i420(640,360,Some(&lut)).unwrap();
-            let (_,decoded)=crate::media::render_frame_at(&sent,VideoRotation::VideoRotation0,Quality::P360).unwrap();
-            assert!(preview[0].abs_diff(decoded[0])<=1);
-        }
-        assert!(ScreenColors::Lighten.lookup()[64]>64);
-        assert_eq!(ScreenColors::LinearSrgb.lookup()[64],137);
+        let (_,preview)=frame.preview(640,360).unwrap();
+        let sent=frame.to_i420(640,360).unwrap();
+        let (_,decoded)=crate::media::render_frame_at(&sent,VideoRotation::VideoRotation0,Quality::P360).unwrap();
+        assert_eq!(preview[0],64);assert!(preview[0].abs_diff(decoded[0])<=1);
     }
 }

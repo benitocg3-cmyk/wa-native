@@ -1,6 +1,6 @@
 //! Native LiveKit media engine. No WebView and no device capture by default.
 //! Remote frames are downsampled and overwritten, never queued unboundedly.
-use crate::{capture,live,p2p,space,preferences::{Resolution,VideoSettings,ScreenColors}};
+use crate::{capture,live,p2p,space,preferences::{Resolution,VideoSettings}};
 use eframe::egui;
 use futures_util::StreamExt;
 use livekit::{prelude::*,track::VideoQuality,webrtc::{
@@ -139,12 +139,14 @@ async fn publish_video(room:&Room,kind:capture::Kind,screen:bool,preview:Option<
         .map_err(|_|"Publication vidéo refusée.")?;
     Ok(VideoPublication{track,capture})
 }
-async fn stop_video(room:&Room,publication:&mut Option<VideoPublication>){
-    if let Some(video)=publication.take(){
-        video.track.mute();
-        let sid=video.track.sid();drop(video.capture);
-        let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&sid)).await;
-    }
+async fn stop_video(room:&Room,publication:&mut Option<VideoPublication>,frames:&Frames,ctx:&egui::Context,id:&str){
+    // Immediately release the capture and remove the preview. The server
+    // unpublish can take longer and must not keep the device or last image alive.
+    let sid=publication.take().map(|video|{
+        video.track.mute();let sid=video.track.sid();drop(video.capture);sid
+    });
+    clear_frame(frames,id,ctx);
+    if let Some(sid)=sid{let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&sid)).await;}
 }
 async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc::Receiver<Command>,
     mut cancel:tokio::sync::watch::Receiver<bool>,frames:Frames,focus:Focus,tx:tokio::sync::mpsc::Sender<Update>,ctx:egui::Context)->Result<(),String>{
@@ -194,10 +196,10 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                 }
                 remote.retain(|_,task|!task.is_finished());
                 if camera.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
-                    stop_video(&room,&mut camera).await;state.camera=false;emit(&tx,&ctx,Update::State(state));
+                    state.camera=false;emit(&tx,&ctx,Update::State(state));stop_video(&room,&mut camera,&frames,&ctx,"local-camera").await;
                 }
                 if screen.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
-                    stop_video(&room,&mut screen).await;state.screen=false;emit(&tx,&ctx,Update::State(state));
+                    state.screen=false;emit(&tx,&ctx,Update::State(state));stop_video(&room,&mut screen,&frames,&ctx,"local-screen").await;
                 }
             }
             command=commands.recv()=>{
@@ -227,7 +229,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                             Err(e)=>emit(&tx,&ctx,Update::Error(e)),
                         }
                     }
-                    Command::Camera(None)=>{stop_video(&room,&mut camera).await;state.camera=false;}
+                    Command::Camera(None)=>{state.camera=false;emit(&tx,&ctx,Update::State(state));stop_video(&room,&mut camera,&frames,&ctx,"local-camera").await;}
                     Command::Screen(Some(selection)) if screen.is_none()=>{
                         let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Screen(selection,quality(&focus).send_screen),true,Some((frames.clone(),focus.clone(),ctx.clone())))=>result};
                         match result{
@@ -235,7 +237,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                             Err(e)=>emit(&tx,&ctx,Update::Error(e)),
                         }
                     }
-                    Command::Screen(None)=>{stop_video(&room,&mut screen).await;state.screen=false;}
+                    Command::Screen(None)=>{state.screen=false;emit(&tx,&ctx,Update::State(state));stop_video(&room,&mut screen,&frames,&ctx,"local-screen").await;}
                     Command::Scan(window)=>{let list=tokio::task::spawn_blocking(move||capture::screen_sources(window)).await.unwrap_or_default();emit(&tx,&ctx,Update::Sources(list));}
                     Command::Input(index)=>if audio.switch_recording_device_by_index(index).is_err(){emit(&tx,&ctx,Update::Error("Microphone indisponible.".into()));},
                     Command::Output(index)=>if audio.switch_playout_device_by_index(index).is_err(){emit(&tx,&ctx,Update::Error("Sortie audio indisponible.".into()));},
@@ -293,7 +295,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
         if *cancel.borrow(){break;}
     }
     if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&track.sid())).await;}
-    stop_video(&room,&mut camera).await;stop_video(&room,&mut screen).await;
+    stop_video(&room,&mut camera,&frames,&ctx,"local-camera").await;stop_video(&room,&mut screen,&frames,&ctx,"local-screen").await;
     drop(remote);
     let _=tokio::time::timeout(Duration::from_secs(4),room.close()).await;
     Ok(())
@@ -618,9 +620,12 @@ impl MediaUi{
             // Do not tear down the new peer from an asynchronously delivered roster patch.
             // Only its own data channel or SDP generation can change the transport.
             self.textures.retain(|id,(_,_,target,owner)|{
-                if id.starts_with("local-")||target.is_none(){return true;}
+                if id.starts_with("local-"){return true;}
                 let user=owner.as_deref().and_then(|id|roster.users.get(id).or_else(||roster.users.values().find(|u|!u.uuid.is_empty()&&u.uuid==id)));
-                user.is_none_or(|u|!self.stopped_screens.contains(&u.id))
+                // The roster is an independent camera-off signal; discard the
+                // frozen texture even if no more decoded frames arrive. Do not
+                // stop the transport here (the patch may precede the new SDP).
+                if target.is_none(){user.is_none_or(|u|u.camera)}else{user.is_none_or(|u|!self.stopped_screens.contains(&u.id))}
             });
         }
         if self.focused_screen.as_ref().is_some_and(|id|!self.textures.contains_key(id)){self.focused_screen=None;self.enlarged=false;}
@@ -688,7 +693,6 @@ impl MediaUi{
                 ui.add_enabled_ui(ready&&screen_allowed,|ui|{
                     crate::icons::menu(ui,crate::icons::Icon::ScreenOff,false,"Partager l’écran",|ui|{
                         quality_picker(ui,"share-quality","Qualité de mon partage",&mut self.quality.send_screen);
-                        screen_colors_picker(ui,"share-colors",&mut self.quality.screen_colors);
                         ui.separator();
                         if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
                         if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
@@ -713,8 +717,6 @@ impl MediaUi{
         quality_picker(ui,"receive-screen","Écrans reçus (agrandis)",&mut self.quality.receive_screen);
         quality_picker(ui,"send-camera","Ma caméra (prochaine activation)",&mut self.quality.send_camera);
         quality_picker(ui,"send-screen","Mon partage (prochaine activation)",&mut self.quality.send_screen);
-        screen_colors_picker(ui,"screen-colors-settings",&mut self.quality.screen_colors);
-        ui.small("Si la capture est trop sombre, essaie les tons moyens plus clairs ou la conversion linéaire → sRGB. Le réglage agit sur le partage envoyé et son aperçu, même en cours de partage.");
         ui.small("La qualité reçue dépend aussi de la source et du réseau. Les vignettes restent en 360p. La 4K consomme davantage de ressources.");
     }
     pub fn settings(&mut self,ui:&mut egui::Ui){
@@ -802,14 +804,13 @@ impl MediaUi{
         let Some((name,texture,target,_))=self.textures.get(&id)else{self.focused_screen=None;self.enlarged=false;meetings.reset_canvas();return;};
         let room=self.active_room().map(str::to_owned);
         let target=target.as_deref().map(|t|if t.is_empty(){room.as_deref().and_then(|r|meetings.own(r)).unwrap_or("").to_owned()}else{t.to_owned()});
-        let mut open=true;let mut enlarged=self.enlarged;let mut screen_colors=self.quality.screen_colors;
+        let mut open=true;let mut enlarged=self.enlarged;
         let local=id=="local-camera"||id=="local-screen";let screen=target.is_some();
         let mut quality=if local{if screen{self.quality.send_screen}else{self.quality.send_camera}}else if screen{self.quality.receive_screen}else{self.quality.receive_camera};
         let mut window=egui::Window::new(format!("{} · {name}",if target.is_some(){"Partage d’écran"}else{"Caméra"})).id(egui::Id::new("native-focused-video")).open(&mut open).default_size(egui::vec2(760.,500.)).collapsible(false).resizable(!enlarged);
         if enlarged{window=window.fixed_rect(ctx.screen_rect().shrink(12.));}
         window.show(ctx,|ui|{
             ui.horizontal(|ui|{if ui.button(if enlarged{"Restaurer"}else{"Agrandir"}).clicked(){enlarged=!enlarged;}if !local{quality_picker(ui,"focused-video-quality","Qualité reçue",&mut quality);}else{ui.small(format!("Image affichée : {} × {}",texture.size()[0],texture.size()[1]));}ui.weak("Échap pour fermer");});
-            if local&&screen{screen_colors_picker(ui,"focused-screen-colors",&mut screen_colors);}
             if let (Some(room),Some(target))=(room.as_deref(),target.as_deref().filter(|t|!t.is_empty())){
                 if meetings.has_room(room){meetings.annotation_canvas(ui,texture,room,target,session);return;}
             }
@@ -818,7 +819,6 @@ impl MediaUi{
             ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor));
         });
         self.enlarged=enlarged;
-        if local&&screen{self.quality.screen_colors=screen_colors;}
         if !local{if screen{self.quality.receive_screen=quality;}else{self.quality.receive_camera=quality;}}
         if !open||ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.focused_screen=None;self.enlarged=false;meetings.reset_canvas();}
     }
@@ -828,11 +828,6 @@ impl MediaUi{
 fn quality_picker(ui:&mut egui::Ui,id:&str,label:&str,value:&mut Resolution){
     egui::ComboBox::from_id_salt(id).selected_text(format!("{label} · {}",value.label())).show_ui(ui,|ui|{
         for option in Resolution::ALL{ui.selectable_value(value,option,option.label());}
-    });
-}
-fn screen_colors_picker(ui:&mut egui::Ui,id:&str,value:&mut ScreenColors){
-    egui::ComboBox::from_id_salt(id).selected_text(format!("Couleurs du partage · {}",value.label())).show_ui(ui,|ui|{
-        for option in ScreenColors::ALL{ui.selectable_value(value,option,option.label());}
     });
 }
 fn media_badges(ui:&mut egui::Ui,mic:bool,cam:bool){
