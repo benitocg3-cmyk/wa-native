@@ -21,6 +21,7 @@ use uuid::Uuid;
 const MAX_PEERS:usize=6;
 const MAX_SCREEN_PEERS:usize=4;
 const MAX_CANDIDATES:usize=100;
+const MAX_TRANSCEIVERS:usize=48;
 type Key=(String,bool);
 type Result<T>=std::result::Result<T,String>;
 pub(crate) enum Instruction{
@@ -89,6 +90,7 @@ struct Peer{
     camera_sender:Option<RtpSender>,
     stream_id:String,
     remote_camera:Option<String>,
+    requested_video_track:Option<String>,
     remote_receiving:bool,
     name:String,
     initiator:bool,
@@ -130,8 +132,31 @@ impl Drop for Device{fn drop(&mut self){self.microphone(false);self.screen.set_e
 // takes the currently selected resolution, rather than the join-time one.
 struct CameraPublication{track:MediaStreamTrack,capture:capture::Capture}
 impl Drop for CameraPublication{fn drop(&mut self){self.track.set_enabled(false);}}
-fn add_receive_video(pc:&PeerConnection)->Result<()> {
-    pc.add_transceiver_for_media(MediaType::Video,RtpTransceiverInit{direction:RtpTransceiverDirection::RecvOnly,stream_ids:vec![],send_encodings:vec![]}).map(|_|()).map_err(|_|"Réception caméra indisponible.".into())
+fn add_receive_media(pc:&PeerConnection,kind:MediaType)->Result<()> {
+    if pc.transceivers().len()>=MAX_TRANSCEIVERS{return Err("Trop de pistes négociées dans cette connexion.".into());}
+    pc.add_transceiver_for_media(kind,RtpTransceiverInit{direction:RtpTransceiverDirection::RecvOnly,stream_ids:vec![],send_encodings:vec![]}).map(|_|()).map_err(|_|"Réception média indisponible.".into())
+}
+fn add_receive_video(pc:&PeerConnection)->Result<()>{add_receive_media(pc,MediaType::Video)}
+fn requested_media(value:&Value,screen:bool)->Option<MediaType>{
+    match value.get("transceiverRequest")?.get("kind")?.as_str()?{
+        "video"=>Some(MediaType::Video),"audio" if !screen=>Some(MediaType::Audio),_=>None,
+    }
+}
+// Simple-peer's non-initiator cannot add an m-line to an answer. When a
+// newly added sender has no negotiated MID, request a receive transceiver
+// from the offerer, just as the browser does. One request per video track.
+fn request_missing_video(peer:&mut Peer,key:&Key,tx:&mpsc::Sender<Update>,ctx:&egui::Context)->bool{
+    if peer.initiator||peer.pc.current_remote_description().is_none()||peer.pc.signaling_state()!=SignalingState::Stable{return false;}
+    let sender=if key.1{peer.screen_sender.as_ref()}else{peer.camera_sender.as_ref()};
+    let Some(track)=sender.and_then(|s|s.track())else{peer.requested_video_track=None;return false;};
+    let track_id=track.id();
+    let missing=peer.pc.transceivers().iter().any(|t|t.mid().is_none()&&t.sender().track().is_some_and(|s|s.id()==track_id));
+    if !missing{peer.requested_video_track=None;return false;}
+    if peer.requested_video_track.as_deref()!=Some(track_id.as_str()){
+        send(tx,ctx,key,&peer.connection,json!({"type":"transceiverRequest","transceiverRequest":{"kind":"video","init":{"direction":"recvonly"}}}));
+        peer.requested_video_track=Some(track_id);
+    }
+    true
 }
 fn ice_config(ice:space::IceServers)->RtcConfiguration{
     let ice_servers=ice.servers.into_iter().take(16).filter_map(|s|{
@@ -179,7 +204,7 @@ fn peer(device:&Device,config:&RtcConfiguration,key:&Key,connection:String,name:
     })));
     let mut channels=vec![];
     if initiator{match pc.create_data_channel(&uuid::Uuid::new_v4().to_string(),DataChannelInit::default()){Ok(c)=>{watch_channel(&c,key,epoch,callbacks);channels.push(c);},Err(_)=>{pc.close();return Err("Canal WebRTC indisponible.".into());}}}
-    Ok(Peer{pc,connection,epoch,remote_session:None,screen_sender,camera_sender,stream_id:stream,remote_camera:None,remote_receiving:false,name,initiator,candidates:vec![],channels,dirty:!initiator&&!key.1&&camera.is_some()})
+    Ok(Peer{pc,connection,epoch,remote_session:None,screen_sender,camera_sender,stream_id:stream,remote_camera:None,requested_video_track:None,remote_receiving:false,name,initiator,candidates:vec![],channels,dirty:!initiator&&!key.1&&camera.is_some()})
 }
 async fn offer(p:&mut Peer,key:&Key,tx:&mpsc::Sender<Update>,ctx:&egui::Context)->Result<()>{
     if p.pc.signaling_state()!=SignalingState::Stable{p.dirty=true;return Ok(());}
@@ -206,9 +231,10 @@ async fn signal(p:&mut Peer,key:&Key,message:space::WebRtcSignal,tx:&mpsc::Sende
                 p.pc.set_local_description(desc).await.map_err(|_|"Description WebRTC locale refusée.")?;
                 send(tx,ctx,key,&p.connection,json!({"type":"answer","sdp":sdp}));
             }
+            let requested=request_missing_video(p,key,tx,ctx);
             if p.dirty{
                 if p.initiator{offer(p,key,tx,ctx).await?;}
-                else{p.dirty=false;send(tx,ctx,key,&p.connection,json!({"renegotiate":true}));}
+                else{p.dirty=false;if !requested{send(tx,ctx,key,&p.connection,json!({"type":"renegotiate","renegotiate":true}));}}
             }
         }
         Some("candidate")=>{
@@ -221,9 +247,13 @@ async fn signal(p:&mut Peer,key:&Key,message:space::WebRtcSignal,tx:&mpsc::Sende
             else if p.candidates.len()<MAX_CANDIDATES{p.candidates.push(candidate);}
         }
         _=>{
-            if p.initiator&&value.get("renegotiate").and_then(Value::as_bool)==Some(true){offer(p,key,tx,ctx).await?;}
-            // Browser requests for an extra transceiver are accepted only for an expected media kind.
-            if p.initiator&&value.get("transceiverRequest").is_some(){offer(p,key,tx,ctx).await?;}
+            if p.initiator{
+                // The browser may add a new camera/audio track after an earlier
+                // m-line stopped. Create the requested receive section before
+                // offering, not an identical SDP that can never carry it.
+                if let Some(kind)=requested_media(&value,key.1){add_receive_media(&p.pc,kind)?;offer(p,key,tx,ctx).await?;}
+                else if value.get("renegotiate").and_then(Value::as_bool)==Some(true){offer(p,key,tx,ctx).await?;}
+            }
         }
     }
     Ok(())
@@ -244,7 +274,7 @@ fn remote_stopped(key:&Key,peers:&mut BTreeMap<Key,Peer>,videos:&mut BTreeMap<Ke
 }
 async fn renegotiate(peer:&mut Peer,key:&Key,tx:&mpsc::Sender<Update>,ctx:&egui::Context){
     if peer.initiator{if let Err(e)=offer(peer,key,tx,ctx).await{media::emit(tx,ctx,Update::Error(e));}}
-    else{send(tx,ctx,key,&peer.connection,json!({"renegotiate":true}));}
+    else if !request_missing_video(peer,key,tx,ctx){send(tx,ctx,key,&peer.connection,json!({"type":"renegotiate","renegotiate":true}));}
 }
 // The sender must be removed (not merely disabled): the remote WebRTC
 // MediaStream then loses its video track and the browser unmounts the tile.
@@ -264,7 +294,7 @@ fn change_camera_sender(peer:&mut Peer,track:Option<&MediaStreamTrack>)->Result<
         }
         (Some(sender),None)=>{
             peer.pc.remove_track(sender.clone()).map_err(|_|"Retrait de la caméra refusé.")?;
-            peer.camera_sender=None;Ok(true)
+            peer.camera_sender=None;peer.requested_video_track=None;Ok(true)
         }
         _=>Ok(false)
     }
@@ -307,6 +337,7 @@ async fn stop_screens(device:&Device,peers:&mut BTreeMap<Key,Peer>,videos:&mut B
         let mut close=false;
         if let Some(p)=peers.get_mut(&key){
             if let Some(sender)=p.screen_sender.take(){
+                p.requested_video_track=None;
                 for channel in &p.channels{if channel.state()==DataChannelState::Open{let _=channel.send(b"{\"type\":\"stream_stopped\"}",false);}}
                 let _=p.pc.remove_track(sender);
                 if p.remote_receiving{renegotiate(p,&key,tx,ctx).await;}else{close=true;}
@@ -383,6 +414,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                 videos.retain(|_,task|!task.is_finished());pending.prune();
                 for (key,peer) in &mut peers{
                     sync_remote_camera(key,peer,&mut videos,&frames,&focus,&ctx);
+                    request_missing_video(peer,key,&tx,&ctx);
                     report(peer,media::receive_resolution(&focus,&frame_key(key),key.1));
                 }
             }
@@ -508,6 +540,13 @@ mod tests{
         assert_eq!(super::sdp_session("v=0\r\no=- 100 3 IN IP4 127.0.0.1\r\n"),Some("100"));
         assert_eq!(super::sdp_session("v=0\r\no=- 200 1 IN IP4 127.0.0.1\r\n"),Some("200"));
     }
+    #[test]fn transceiver_requests_are_limited_to_expected_media(){
+        use super::*;
+        assert!(matches!(requested_media(&json!({"transceiverRequest":{"kind":"video"}}),true),Some(MediaType::Video)));
+        assert!(matches!(requested_media(&json!({"transceiverRequest":{"kind":"audio"}}),false),Some(MediaType::Audio)));
+        assert!(requested_media(&json!({"transceiverRequest":{"kind":"audio"}}),true).is_none());
+        assert!(requested_media(&json!({"transceiverRequest":{"kind":"application"}}),false).is_none());
+    }
     #[test]fn receive_direction_only_includes_inbound_media(){
         use super::{receives_video,RtpTransceiverDirection::*};
         assert!(receives_video(Some(RecvOnly)));assert!(receives_video(Some(SendRecv)));
@@ -524,23 +563,39 @@ mod tests{
         }
         fn receives(pc:&PeerConnection)->bool{pc.transceivers().iter().any(|t|receives_video(t.current_direction())&&matches!(t.receiver().track(),Some(MediaStreamTrack::Video(_))))}
         let factory=PeerConnectionFactory::default();
-        let pc=factory.create_peer_connection(RtcConfiguration::default()).unwrap();
-        let other=factory.create_peer_connection(RtcConfiguration::default()).unwrap();
-        add_receive_video(&pc).unwrap();
-        let mut p=Peer{pc,connection:"test".into(),epoch:Uuid::new_v4(),remote_session:None,screen_sender:None,camera_sender:None,stream_id:"test-stream".into(),remote_camera:None,remote_receiving:false,name:"test".into(),initiator:true,candidates:vec![],channels:vec![],dirty:false};
-        exchange(&p.pc,&other).await;assert!(!receives(&other));
-        for i in 0..2{
-            let source=NativeVideoSource::new(VideoResolution{width:320,height:240},false);
-            let track=MediaStreamTrack::Video(factory.create_video_track(&format!("test-camera-{i}"),source));
-            assert!(change_camera_sender(&mut p,Some(&track)).unwrap());
-            assert!(!change_camera_sender(&mut p,Some(&track)).unwrap());
-            exchange(&p.pc,&other).await;assert!(receives(&other));
-            assert!(change_camera_sender(&mut p,None).unwrap());
-            assert!(p.camera_sender.is_none());assert!(!change_camera_sender(&mut p,None).unwrap());
-            exchange(&p.pc,&other).await;assert!(!receives(&other));
-            assert_eq!(p.pc.signaling_state(),SignalingState::Stable);
+        let (tx,mut rx)=mpsc::channel(8);let ctx=egui::Context::default();let key=("other".into(),false);
+        for initiator in [true,false]{
+            let pc=factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+            let other=factory.create_peer_connection(RtcConfiguration::default()).unwrap();
+            add_receive_video(if initiator{&pc}else{&other}).unwrap();
+            let mut p=Peer{pc,connection:"test".into(),epoch:Uuid::new_v4(),remote_session:None,screen_sender:None,camera_sender:None,stream_id:"test-stream".into(),remote_camera:None,requested_video_track:None,remote_receiving:false,name:"test".into(),initiator,candidates:vec![],channels:vec![],dirty:false};
+            if initiator{exchange(&p.pc,&other).await;}else{exchange(&other,&p.pc).await;}
+            assert!(!receives(&other));
+            for i in 0..2{
+                let source=NativeVideoSource::new(VideoResolution{width:320,height:240},false);
+                let track=MediaStreamTrack::Video(factory.create_video_track(&format!("test-camera-{initiator}-{i}"),source));
+                assert!(change_camera_sender(&mut p,Some(&track)).unwrap());
+                assert!(!change_camera_sender(&mut p,Some(&track)).unwrap());
+                if initiator{exchange(&p.pc,&other).await;}else{
+                    // The actual non-initiator signaling request is consumed by
+                    // the offerer to supply a new m-line if one is needed.
+                    if request_missing_video(&mut p,&key,&tx,&ctx){
+                        let Update::Signal{signal,..}=rx.try_recv().unwrap()else{panic!("missing transceiver request")};
+                        assert!(request_missing_video(&mut p,&key,&tx,&ctx));assert!(rx.try_recv().is_err());
+                        let request:Value=serde_json::from_str(&signal.signal).unwrap();
+                        add_receive_media(&other,requested_media(&request,false).unwrap()).unwrap();
+                    }
+                    exchange(&other,&p.pc).await;
+                }
+                assert!(receives(&other),"camera not negotiated; initiator={initiator} cycle={i}");
+                assert!(change_camera_sender(&mut p,None).unwrap());
+                assert!(p.camera_sender.is_none());assert!(!change_camera_sender(&mut p,None).unwrap());
+                if initiator{exchange(&p.pc,&other).await;}else{exchange(&other,&p.pc).await;}
+                assert!(!receives(&other),"camera remained negotiated; initiator={initiator} cycle={i}");
+                assert_eq!(p.pc.signaling_state(),SignalingState::Stable);
+            }
+            other.close();
         }
-        other.close();
     }
     #[test]fn ice_does_not_accept_http(){let config=super::ice_config(crate::space::IceServers{servers:vec![crate::space::IceServer{urls:vec!["http://example.org".into()],..Default::default()}]});assert!(config.ice_servers.is_empty());}
 }
