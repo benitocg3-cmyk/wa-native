@@ -6,10 +6,10 @@ const MAX_FILE:u64=48*1024;
 const MAX_ROOMS:usize=8;
 const MAX_PROFILES:usize=8;
 #[derive(Clone,Debug,Serialize,Deserialize)]
-pub struct AvatarPreference{key:String,ids:Vec<String>}
+pub struct AvatarPreference{key:String,ids:Vec<String>,#[serde(default)] companion:Option<String>}
 impl AvatarPreference{
     fn valid(&self)->bool{
-        self.key.len()==64&&self.key.bytes().all(|b|b.is_ascii_hexdigit())&&crate::auth::valid_texture_ids(&self.ids)
+        self.key.len()==64&&self.key.bytes().all(|b|b.is_ascii_hexdigit())&&crate::auth::valid_texture_ids(&self.ids)&&self.companion.as_deref().is_none_or(crate::auth::valid_texture_id)
     }
 }
 /// Scope the preference to one account and one pusher endpoint (including its
@@ -26,6 +26,10 @@ fn avatar_key(pusher:&str,uuid:&str)->Option<String>{
 pub fn cached_avatar(profiles:&[AvatarPreference],pusher:&str,uuid:&str)->Option<Vec<String>>{
     let key=avatar_key(pusher,uuid)?;
     profiles.iter().find(|p|p.key==key&&p.valid()).map(|p|p.ids.clone())
+}
+pub fn cached_companion(profiles:&[AvatarPreference],pusher:&str,uuid:&str)->Option<String>{
+    let key=avatar_key(pusher,uuid)?;
+    profiles.iter().find(|p|p.key==key&&p.valid()).and_then(|p|p.companion.clone())
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Recent{pub url:String,pub name:String}
@@ -57,11 +61,12 @@ impl Preferences{
         self.name=name.chars().take(24).collect();
         self.save()
     }
-    pub fn remember_avatar(&mut self,pusher:&str,uuid:&str,ids:&[String])->Result<(),String>{
+    pub fn remember_avatar(&mut self,pusher:&str,uuid:&str,ids:&[String],companion:Option<&str>)->Result<(),String>{
         if !self.remember||!crate::auth::valid_texture_ids(ids){return Ok(());}
         let Some(key)=avatar_key(pusher,uuid)else{return Ok(());};
-        if self.avatars.iter().any(|p|p.key==key&&p.ids.as_slice()==ids){return Ok(());}
-        self.avatars.retain(|p|p.key!=key);self.avatars.insert(0,AvatarPreference{key,ids:ids.to_vec()});self.avatars.truncate(MAX_PROFILES);
+        let companion=companion.filter(|id|crate::auth::valid_texture_id(id)).map(str::to_owned);
+        if self.avatars.iter().any(|p|p.key==key&&p.ids.as_slice()==ids&&p.companion==companion){return Ok(());}
+        self.avatars.retain(|p|p.key!=key);self.avatars.insert(0,AvatarPreference{key,ids:ids.to_vec(),companion});self.avatars.truncate(MAX_PROFILES);
         self.save()
     }
     pub fn toggle(&mut self,remember:bool)->Result<(),String>{
@@ -107,7 +112,7 @@ fn safe_room(value:&str)->Option<String>{
 mod tests{
     #[test]fn avatar_preference_is_scoped_and_contains_no_raw_account_id(){
         let ids=vec!["private-avatar".to_owned()];
-        let p=super::AvatarPreference{key:super::avatar_key("https://a.example/pusher","alice@example.org").unwrap(),ids:ids.clone()};
+        let p=super::AvatarPreference{key:super::avatar_key("https://a.example/pusher","alice@example.org").unwrap(),ids:ids.clone(),companion:Some("cat1".into())};
         assert!(p.valid());
         assert!(!serde_json::to_string(&p).unwrap().contains("alice@example.org"));
         assert_eq!(super::cached_avatar(std::slice::from_ref(&p),"https://a.example/pusher/","alice@example.org"),Some(ids));

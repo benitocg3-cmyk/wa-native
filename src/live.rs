@@ -22,6 +22,7 @@ pub enum Update {
     Directory(u64,Result<crate::directory::Reply,String>),
     MeetingPatch(crate::meeting::Patch),MeetingResult(String,u64,bool),
     End(String),
+    CompanionSaved(Result<(),String>),
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
@@ -177,7 +178,7 @@ struct Connection {
     token: String,
 }
 
-fn prepare(identity:crate::auth::Identity, textures:Vec<String>, name:&str, initial:Position,view:View) -> Result<Connection, String> {
+fn prepare(identity:crate::auth::Identity, textures:Vec<String>, companion:Option<String>, name:&str, initial:Position,view:View) -> Result<Connection, String> {
     let room = network::validated_url(&identity.room)?;
     let base = identity.pusher;
     let client=network::http_client()?;
@@ -198,6 +199,7 @@ fn prepare(identity:crate::auth::Identity, textures:Vec<String>, name:&str, init
         .append_pair("tabId", &Uuid::new_v4().to_string())
         .append_pair("connectionId", &Uuid::new_v4().to_string());
     for id in textures { query.append_pair("characterTextureIds", &id); }
+    if let Some(id)=companion.filter(|id|crate::auth::valid_texture_id(id)){query.append_pair("companionTextureId",&id);}
     drop(query);
     Ok(Connection { url: socket, token: identity.token })
 }
@@ -210,14 +212,21 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
     Ok(())
 }
 
-pub fn start(identity:crate::auth::Identity, textures:Vec<String>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
+pub fn start(identity:crate::auth::Identity, textures:Vec<String>, companion:Option<String>, companion_save:Option<Option<String>>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
     let (views,view_rx)=watch::channel(view);
     let (stop, cancel) = watch::channel(false);
     let (commands,cmd_rx)=tokio::sync::mpsc::channel(64);
     std::thread::spawn(move || {
-        let result = prepare(identity, textures, &name, initial, view).and_then(|connection| {
+        // Removal has no WebSocket query parameter. Persist an explicit
+        // catalogue choice first on account-backed instances, as the web client
+        // does, so the admin cannot restore the previous companion at join.
+        if companion_save.is_some(){
+            let result=crate::auth::save_profile(identity.clone(),None,None,companion_save);
+            let _=notify(&tx,&ctx,Update::CompanionSaved(result));
+        }
+        let result = prepare(identity, textures, companion, &name, initial, view).and_then(|connection| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()
                 .map_err(|_| "Impossible d'initialiser le transport.")?;
             rt.block_on(run(connection, name, initial, view, positions, view_rx, cancel, cmd_rx, &tx, &ctx))
@@ -593,6 +602,7 @@ async fn run(
                             }
                             Some(In::Expired(_)) => return Err("Identité expirée.".into()),
                             Some(In::InvalidAvatar(_)) => return Err("Avatar refusé.".into()),
+                            Some(In::InvalidCompanion(_)) => return Err("Compagnon refusé.".into()),
                             Some(In::Rejected(screen))=>{
                                 let code=screen.code.map(|v|v.value).filter(|v|!v.is_empty()&&v.len()<=64&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'));
                                 return Err(code.map(|v|format!("Salon refusé par le serveur ({v}).")).unwrap_or_else(||"Salon refusé par le serveur.".into()));

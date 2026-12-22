@@ -74,7 +74,7 @@ pub struct Inbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Server {
-    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 12, 13, 15, 20, 21, 22, 23, 24, 26, 28, 31, 33, 34, 41, 42")] pub kind: Option<In>,
+    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 12, 13, 15, 20, 21, 22, 23, 24, 26, 28, 31, 32, 33, 34, 41, 42")] pub kind: Option<In>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum In {
@@ -91,6 +91,7 @@ pub enum In {
     #[prost(message, tag = "23")] FollowAbort(FollowLink),
     #[prost(message, tag = "20")] Expired(Empty),
     #[prost(message, tag = "24")] InvalidAvatar(Empty),
+    #[prost(message, tag = "32")] InvalidCompanion(Empty),
     #[prost(message, tag = "26")] Rejected(ErrorScreen),
     #[prost(message, tag = "28")] Answer(space::Answer),
     #[prost(message, tag = "31")] MoveTo(MoveTo),
@@ -108,6 +109,7 @@ pub struct Joined {
     #[prost(message,repeated,tag="10")] pub player_variables:Vec<Variable>,
     #[prost(message, repeated, tag = "8")] pub textures: Vec<CharacterTexture>,
     #[prost(bool,tag="16")] pub can_edit:bool,
+    #[prost(message,optional,tag="18")] pub companion:Option<CharacterTexture>,
     #[prost(message,repeated,tag="19")] pub area_variables:Vec<AreaVariable>,
 }
 #[derive(Clone, PartialEq, Message)]
@@ -182,6 +184,7 @@ pub struct Peer {
     #[prost(string, tag = "3")] pub name: String,
     #[prost(message, repeated, tag = "4")] pub textures: Vec<CharacterTexture>,
     #[prost(message, optional, tag = "5")] pub position: Option<Position>,
+    #[prost(message,optional,tag="6")] pub companion:Option<CharacterTexture>,
     #[prost(string,tag="7")] pub visit_card_url:String,
     #[prost(string,tag="8")] pub user_uuid:String,
     #[prost(uint32,tag="9")] pub outline:u32,

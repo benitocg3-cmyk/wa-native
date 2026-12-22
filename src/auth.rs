@@ -13,7 +13,7 @@ pub struct Identity { pub token: String, pub room: String, pub pusher: String }
 struct Exchange { token: String, target_url: String }
 pub struct MatrixLogin { pub server:Url, pub token:String, pub expected_user:Option<String> }
 pub struct SignIn { pub identity:Identity,pub user_uuid:Option<String>,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String>,
-    pub avatar:Option<Vec<String>>,pub username:Option<String>,pub profile_caps:network::ProfileCapabilities }
+    pub avatar:Option<Vec<String>>,pub companion:Option<String>,pub username:Option<String>,pub profile_caps:network::ProfileCapabilities }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Me {
@@ -22,6 +22,8 @@ struct Me {
     // custom admin backend returns a different schema.
     character_textures:Option<serde_json::Value>,
     is_character_textures_valid:Option<serde_json::Value>,
+    companion_texture:Option<serde_json::Value>,
+    is_companion_texture_valid:Option<serde_json::Value>,
     username:Option<serde_json::Value>,
 }
 impl Me {
@@ -38,6 +40,10 @@ impl Me {
         }
         Some(ids)
     }
+    fn companion(&self)->Option<String>{
+        if self.is_companion_texture_valid.as_ref().is_some_and(|v|v.as_bool()!=Some(true)){return None;}
+        self.companion_texture.as_ref()?.get("id")?.as_str().filter(|id|valid_texture_id(id)).map(str::to_owned)
+    }
     fn name(&self)->Option<String>{
         let name=self.username.as_ref()?.as_str()?.trim();
         if name.is_empty()||name.chars().any(char::is_control){return None;}
@@ -50,18 +56,19 @@ pub(crate) fn valid_texture_id(id:&str)->bool{
 pub(crate) fn valid_texture_ids(ids:&[String])->bool{
     !ids.is_empty()&&ids.len()<=6&&ids.iter().enumerate().all(|(i,id)|valid_texture_id(id)&&!ids[..i].contains(id))
 }
-fn lookup_account(client:&reqwest::blocking::Client,identity:&Identity,local_ids:&[String])->Option<Me>{
+fn lookup_account(client:&reqwest::blocking::Client,identity:&Identity,local_ids:&[String],companion:Option<&str>)->Option<Me>{
     let mut target=network::endpoint(&identity.pusher,"me").ok()?;
     {
         let mut query=target.query_pairs_mut();
         query.append_pair("token",&identity.token).append_pair("playUri",&identity.room);
         for id in local_ids {query.append_pair("localStorageCharacterTextureIds[]",id);}
+        if let Some(id)=companion.filter(|id|valid_texture_id(id)){query.append_pair("localStorageCompanionTextureId",id);}
     }
     serde_json::from_slice(&network::bytes(client.get(target).send().ok()?).ok()?).ok()
 }
 /// Save only explicit changes after a successful server join, with the same
 /// authenticated pusher endpoint and the original API capability contract.
-pub fn save_profile(identity:Identity,name:Option<String>,ids:Option<Vec<String>>)->Result<(),String>{
+pub fn save_profile(identity:Identity,name:Option<String>,ids:Option<Vec<String>>,companion:Option<Option<String>>)->Result<(),String>{
     let client=network::http_client()?;
     let post=|route:&str,body:serde_json::Value|->Result<(),String>{
         let target=network::endpoint(&identity.pusher,route)?;
@@ -76,6 +83,9 @@ pub fn save_profile(identity:Identity,name:Option<String>,ids:Option<Vec<String>
     }
     if let Some(ids)=ids.filter(|ids|valid_texture_ids(ids)){
         if let Err(e)=post("save-textures",serde_json::json!({"roomUrl":identity.room,"textures":ids})){errors.push(e);}
+    }
+    if let Some(companion)=companion.filter(|id|id.as_deref().is_none_or(valid_texture_id)){
+        if let Err(e)=post("save-companion-texture",serde_json::json!({"roomUrl":identity.room,"texture":companion})){errors.push(e);}
     }
     if errors.is_empty(){Ok(())}else{Err(errors.join(" "))}
 }
@@ -170,9 +180,9 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>, local
     let mut matrix=None;
     let mut user_uuid=None;
     let mut matrix_notice=None;
-    let mut avatar=None;let mut username=None;
+    let mut avatar=None;let mut companion=None;let mut username=None;
     // The account lookup resolves the trusted Matrix homeserver and refreshes the WA token.
-    let me=lookup_account(&client,&identity,&[]);
+    let me=lookup_account(&client,&identity,&[],None);
     if let Some(mut me)=me{
         // For standalone/self-hosted instances where /me validates local
         // rather than server-stored textures, only submit the locally remembered
@@ -181,12 +191,13 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>, local
             if let Some(ids)=me.user_uuid.as_deref().and_then(|uuid|crate::preferences::cached_avatar(&local_profiles,&identity.pusher,uuid)){
                 let mut refreshed=identity.clone();
                 if let Some(token)=me.auth_token.as_ref().filter(|s|!s.is_empty()&&s.len()<=16384){refreshed.token=token.clone();}
-                if let Some(checked)=lookup_account(&client,&refreshed,&ids){
+                let local_companion=me.user_uuid.as_deref().and_then(|uuid|crate::preferences::cached_companion(&local_profiles,&identity.pusher,uuid));
+                if let Some(checked)=lookup_account(&client,&refreshed,&ids,local_companion.as_deref()){
                     if checked.user_uuid==me.user_uuid&&checked.avatar().is_some(){me=checked;}
                 }
             }
         }
-        avatar=me.avatar();username=me.name();
+        avatar=me.avatar();companion=me.companion();username=me.name();
         user_uuid=me.user_uuid.filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control));
         if let Some(token)=me.auth_token.filter(|s|!s.is_empty() && s.len()<=16384){identity.token=token;}
         if let Some(token)=callback.matrix_token{
@@ -200,7 +211,7 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>, local
         }
     }else if callback.matrix_token.is_some(){matrix_notice=Some("Identité Matrix inaccessible.".into());}
     let profile_caps=network::profile_capabilities(&client,&target_room);
-    Ok(SignIn{identity,user_uuid,matrix,matrix_notice,avatar,username,profile_caps})
+    Ok(SignIn{identity,user_uuid,matrix,matrix_notice,avatar,companion,username,profile_caps})
 }
 #[cfg(test)]
 mod tests {
@@ -209,6 +220,12 @@ mod tests {
         let me:Me=serde_json::from_str(r#"{"userUuid":"account","username":"Alice","characterTextures":[{"id":"private-body","url":"https://assets.example/body.png"},{"id":"private-hair"}],"isCharacterTexturesValid":true}"#).unwrap();
         assert_eq!(me.avatar().unwrap(),vec!["private-body","private-hair"]);
         assert_eq!(me.name().as_deref(),Some("Alice"));
+    }
+    #[test] fn account_companion_is_optional_and_validated(){
+        let me:Me=serde_json::from_str(r#"{"companionTexture":{"id":"private-cat"},"isCompanionTextureValid":true}"#).unwrap();
+        assert_eq!(me.companion().as_deref(),Some("private-cat"));
+        let me:Me=serde_json::from_str(r#"{"companionTexture":{"id":"private-cat"},"isCompanionTextureValid":false}"#).unwrap();
+        assert!(me.companion().is_none());
     }
     #[test] fn missing_invalid_or_malformed_avatar_does_not_break_account_login(){
         for value in [

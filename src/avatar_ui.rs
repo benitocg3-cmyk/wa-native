@@ -41,7 +41,7 @@ impl Picker{
         let total=items.len()+(if !req&&query.is_empty(){1}else{0});
         let pages=total.div_ceil(PAGE).max(1);self.page=self.page.min(pages-1);
         let offset=self.page*PAGE;
-        let base=url::Url::parse(&catalogue.identity.pusher).ok();
+        let base=url::Url::parse(&catalogue.identity.room).ok();
         let current=selection.entry(part.into()).or_default();
         let size=((ui.available_width()-2.*ui.spacing().item_spacing.x)/3.).clamp(42.,82.);
         ui.horizontal_wrapped(|ui|{
@@ -92,7 +92,7 @@ fn required(c:&live::Catalogue,part:&str)->bool{part=="woka"||c.parts.get(part).
 fn part_label(p:&str)->&'static str{match p{"body"=>"Corps","eyes"=>"Yeux","hair"=>"Cheveux","clothes"=>"Tenue","hat"=>"Chapeau","accessory"=>"Accessoire",_=>"Avatar"}}
 fn safe_reference(base:&url::Url,r:&str)->Option<url::Url>{
     if r.is_empty(){return None;}
-    let u=base.join(r).ok()?;
+    let u=base.join("/").ok()?.join(r).ok()?;
     if base.scheme()=="https"&&u.scheme()!="https"{return None;}
     crate::network::validated_url(u.as_str()).ok()
 }
@@ -100,5 +100,6 @@ fn front_uv(w:usize,h:usize)->Rect{Rect::from_min_max(Pos2::new(32./w as f32,0.)
 #[cfg(test)]
 mod tests{
     #[test]fn thumbnail_page_is_bounded(){assert_eq!(super::PAGE,9);}
+    #[test]fn relative_avatar_resource_uses_front_root(){let b=url::Url::parse("https://play.example/@/team/world/room").unwrap();assert_eq!(super::safe_reference(&b,"resources/avatar.png").unwrap().as_str(),"https://play.example/resources/avatar.png");}
     #[test]fn refuses_insecure_avatar_resource(){let b=url::Url::parse("https://example.org/").unwrap();assert!(super::safe_reference(&b,"http://example.org/avatar.png").is_none());}
 }
