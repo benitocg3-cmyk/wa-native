@@ -1,5 +1,5 @@
 //! System-browser desktop sign-in: loopback callback, one-time code exchange.
-//! No web engine, password collection, or token persistence.
+//! No web engine or password collection. Optional token persistence uses the OS vault.
 use crate::network;
 use serde::Deserialize;
 use std::{io::{Read, Write}, net::{TcpListener, TcpStream}, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
@@ -17,7 +17,7 @@ pub struct SignIn { pub identity:Identity,pub user_uuid:Option<String>,pub matri
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Me {
-    auth_token:Option<String>, user_uuid:Option<String>, matrix_server_url:Option<String>, matrix_user_id:Option<String>,
+    status:Option<String>, auth_token:Option<String>, user_uuid:Option<String>, matrix_server_url:Option<String>, matrix_user_id:Option<String>,
     // Optional account metadata must not make an otherwise valid login fail if a
     // custom admin backend returns a different schema.
     character_textures:Option<serde_json::Value>,
@@ -218,6 +218,33 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>, local
     let profile_caps=network::profile_capabilities(&client,&target_room);
     Ok(SignIn{identity,user_uuid,matrix,matrix_notice,avatar,companion,username,profile_caps})
 }
+/// Refresh an explicitly selected remembered account using the same pusher.
+/// Never fall back to anonymous authentication if the token is expired.
+pub fn resume(hint:&crate::vault::SessionHint,local_profiles:Vec<crate::preferences::AvatarPreference>)->Result<SignIn,String>{
+    let mut identity=hint.read()?;
+    let client=network::http_client()?;
+    let mut me=lookup_account(&client,&identity,&[],None).ok_or("Session expirée ou serveur inaccessible. Reconnecte-toi à ton compte.")?;
+    if me.status.as_deref()==Some("error"){return Err("Session expirée. Reconnecte-toi à ton compte.".into());}
+    let uuid=me.user_uuid.clone().filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control)).ok_or("Compte mémorisé non reconnu. Reconnecte-toi à ton compte.")?;
+    identity.token=me.auth_token.clone().filter(|t|!t.is_empty()&&t.len()<=16384&&!t.chars().any(char::is_control)).ok_or("Session non renouvelée. Reconnecte-toi à ton compte.")?;
+    if me.avatar().is_none(){
+        if let Some(ids)=crate::preferences::cached_avatar(&local_profiles,&identity.pusher,&uuid){
+            let companion=crate::preferences::cached_companion(&local_profiles,&identity.pusher,&uuid);
+            if let Some(checked)=lookup_account(&client,&identity,&ids,companion.as_deref()){
+                if checked.status.as_deref()!=Some("error")&&checked.user_uuid.as_deref()==Some(uuid.as_str())&&checked.avatar().is_some(){
+                    if let Some(token)=checked.auth_token.as_ref().filter(|t|!t.is_empty()&&t.len()<=16384&&!t.chars().any(char::is_control)){identity.token=token.clone();}
+                    me=checked;
+                }
+            }
+        }
+    }
+    let avatar=me.avatar();let companion=me.companion();let username=me.name();
+    let matrix_notice=me.matrix_user_id.as_ref().filter(|s|!s.is_empty()).map(|_|"Reconnexion rapide : une authentification complète peut être nécessaire pour la messagerie Matrix.".into());
+    let room=network::validated_url(&identity.room)?;
+    let profile_caps=network::profile_capabilities(&client,&room);
+    Ok(SignIn{identity,user_uuid:Some(uuid),matrix:None,matrix_notice,avatar,companion,username,profile_caps})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

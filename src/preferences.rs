@@ -1,5 +1,4 @@
-//! Optional local room history and pseudonymous avatar preferences. Never serializes authentication, Matrix data,
-//! presence, query strings, media settings, or other session secrets.
+//! Local non-secret preferences. Authentication secrets are stored only in the native credential vault.
 use serde::{Deserialize,Serialize};
 use std::{io::{Read,Write},path::PathBuf};
 const MAX_FILE:u64=48*1024;
@@ -33,9 +32,25 @@ pub fn cached_companion(profiles:&[AvatarPreference],pusher:&str,uuid:&str)->Opt
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Recent{pub url:String,pub name:String}
-#[derive(Default,Serialize,Deserialize)]
+#[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default)]
-pub struct Preferences{pub remember:bool,pub rooms:Vec<Recent>,pub name:String,pub avatars:Vec<AvatarPreference>}
+pub struct Settings{
+    pub mic:Option<String>,pub speaker:Option<String>,pub camera:u32,pub auto_listen:bool,
+    pub map_audio:bool,pub map_volume:f32,pub zoom:f32,pub attention:bool,pub invite_sound:bool,
+}
+impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true}}}
+impl Settings{
+    fn sanitize(&mut self){
+        for name in [&mut self.mic,&mut self.speaker]{if name.as_ref().is_some_and(|s|s.is_empty()||s.len()>512||s.chars().any(char::is_control)){*name=None;}}
+        self.camera=self.camera.min(15);
+        self.map_volume=if self.map_volume.is_finite(){self.map_volume.clamp(0.,1.)}else{1.};
+        self.zoom=if self.zoom.is_finite(){self.zoom.clamp(0.5,3.)}else{1.};
+    }
+}
+#[derive(Serialize,Deserialize)]
+#[serde(default)]
+pub struct Preferences{pub remember:bool,pub rooms:Vec<Recent>,pub name:String,pub avatars:Vec<AvatarPreference>,pub settings:Settings,pub remember_session:bool,pub session:Option<crate::vault::SessionHint>}
+impl Default for Preferences{fn default()->Self{Self{remember:true,rooms:vec![],name:String::new(),avatars:vec![],settings:Settings::default(),remember_session:true,session:None}}}
 impl Preferences{
     pub fn load()->Self{
         let Some(path)=path()else{return Self::default();};
@@ -49,6 +64,8 @@ impl Preferences{
         this.name=this.name.chars().take(24).collect();
         this.avatars.retain(AvatarPreference::valid);this.avatars.truncate(MAX_PROFILES);
         if !this.remember{this.rooms.clear();this.name.clear();this.avatars.clear();}
+        this.settings.sanitize();
+        if this.session.as_ref().is_some_and(|hint|!hint.valid()){this.session=None;}
         this
     }
     pub fn joined(&mut self,room:&str,title:&str,name:&str)->Result<(),String>{
@@ -76,7 +93,7 @@ impl Preferences{
     pub fn forget(&mut self)->Result<(),String>{
         self.rooms.clear();self.name.clear();self.avatars.clear();self.save()
     }
-    fn save(&self)->Result<(),String>{
+    pub fn save(&self)->Result<(),String>{
         let path=path().ok_or("Dossier de préférences indisponible.")?;
         let parent=path.parent().ok_or("Dossier de préférences invalide.")?;
         std::fs::create_dir_all(parent).map_err(|_|"Impossible de créer les préférences locales.")?;
@@ -101,7 +118,7 @@ fn path()->Option<PathBuf>{
     let root=std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p|p.is_absolute()).or_else(||std::env::var_os("HOME").map(PathBuf::from).map(|p|p.join(".config")));
     Some(root?.join("wa-native").join("preferences.json"))
 }
-fn safe_room(value:&str)->Option<String>{
+pub(crate) fn safe_room(value:&str)->Option<String>{
     if value.len()>2048{return None;}
     let u=crate::network::validated_url(value).ok()?;
     // Only canonical WA room routes; skip arbitrary or token-bearing links.
@@ -118,6 +135,14 @@ mod tests{
         assert_eq!(super::cached_avatar(std::slice::from_ref(&p),"https://a.example/pusher/","alice@example.org"),Some(ids));
         assert!(super::cached_avatar(std::slice::from_ref(&p),"https://a.example/pusher","bob@example.org").is_none());
         assert!(super::cached_avatar(&[p],"https://b.example/pusher","alice@example.org").is_none());
+    }
+    #[test]fn older_preferences_migrate_and_settings_roundtrip(){
+        let mut p:super::Preferences=serde_json::from_str("{\"remember\":false}").unwrap();
+        assert!(!p.remember);assert!(p.remember_session);assert_eq!(p.settings,super::Settings::default());
+        p.settings.mic=Some("USB microphone".into());p.settings.camera=3;p.settings.map_volume=0.25;p.settings.auto_listen=true;
+        let parsed:super::Preferences=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(parsed.settings,p.settings);
+        assert!(super::Preferences::default().remember);
     }
     #[test]fn no_identity_or_token_urls_in_history(){
         assert_eq!(super::safe_room("https://play.example.org/@/org/world/room").as_deref(),Some("https://play.example.org/@/org/world/room"));

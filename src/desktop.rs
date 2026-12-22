@@ -22,7 +22,7 @@ pub fn button(ui:&mut egui::Ui,label:impl Into<egui::WidgetText>,active:bool,tip
     ui.add(b).on_hover_text(tip).clicked()
 }
 pub fn status_color(code:i32)->Color32{
-    match code{1=>ACCENT,8|9=>Color32::from_rgb(241,114,105),3|10|14=>Color32::from_rgb(244,181,99),_=>Color32::from_rgb(150,166,183)}
+    match code{1=>ACCENT,2|8|9|13=>Color32::from_rgb(241,114,105),3|10|14=>Color32::from_rgb(244,181,99),4|5|11|12=>Color32::from_rgb(111,177,242),7=>Color32::from_rgb(182,140,242),_=>Color32::from_rgb(150,166,183)}
 }
 pub fn dot(ui:&mut egui::Ui,color:Color32){
     let (r,p)=ui.allocate_painter(egui::vec2(10.,10.),egui::Sense::hover());p.circle_filled(r.rect.center(),4.,color);

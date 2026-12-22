@@ -268,6 +268,7 @@ pub struct MediaUi{
     ready:bool,
     status:String,
     inputs:Vec<String>,outputs:Vec<String>,input:usize,output:usize,camera_index:u32,
+    preferred_input:Option<String>,preferred_output:Option<String>,
     sources:Vec<capture::SourceInfo>,
     textures:BTreeMap<String,(String,egui::TextureHandle,Option<String>,Option<String>)>,
     focused_screen:Option<String>,
@@ -408,7 +409,16 @@ impl MediaUi{
         if self.consent.as_deref()==Some(room){self.consent=None;self.restore=None;}
         if self.active.as_deref()==Some(room){self.begin_close(false);}
     }
-    pub fn clear(&mut self){*self=Self::default();}
+    pub fn clear(&mut self){
+        let input=self.preferred_input.clone();let output=self.preferred_output.clone();let camera=self.camera_index;let auto=self.auto_listen;
+        *self=Self::default();self.preferred_input=input;self.preferred_output=output;self.camera_index=camera;self.auto_listen=auto;
+    }
+    pub fn restore_preferences(&mut self,p:&crate::preferences::Settings){
+        self.preferred_input=p.mic.clone();self.preferred_output=p.speaker.clone();self.camera_index=p.camera;self.auto_listen=p.auto_listen;
+    }
+    pub fn preferences(&self,p:&mut crate::preferences::Settings){
+        p.mic=self.preferred_input.clone();p.speaker=self.preferred_output.clone();p.camera=self.camera_index;p.auto_listen=self.auto_listen;
+    }
     pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
     fn finish_stop(&mut self){
         self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
@@ -444,9 +454,11 @@ impl MediaUi{
                 Update::Ready(inputs,outputs)=>{
                     if self.closing{continue;}
                     self.inputs=inputs;self.outputs=outputs;self.ready=true;self.status="Média connecté · micro et caméra coupés".into();
+                    self.input=self.preferred_input.as_ref().and_then(|name|self.inputs.iter().position(|v|v==name)).unwrap_or(0);
+                    self.output=self.preferred_output.as_ref().and_then(|name|self.outputs.iter().position(|v|v==name)).unwrap_or(0);
+                    if self.preferred_input.as_ref().is_some_and(|name|self.inputs.get(self.input)==Some(name)){self.command(Command::Input(self.input));}
+                    if self.preferred_output.as_ref().is_some_and(|name|self.outputs.get(self.output)==Some(name)){self.command(Command::Output(self.output));}
                     if let Some(restore)=self.restore.take(){
-                        if self.input<self.inputs.len(){self.command(Command::Input(self.input));}
-                        if self.output<self.outputs.len(){self.command(Command::Output(self.output));}
                         let (mic,cam,_)=self.publish_permissions.unwrap_or((true,true,true));
                         if restore.mic&&mic{self.command(Command::Mic(true));}if restore.camera&&cam{self.command(Command::Camera(Some(self.camera_index)));}
                         if restore.screen{self.status="Transport changé · relancer le partage d’écran".into();}
@@ -555,9 +567,14 @@ impl MediaUi{
     }
     pub fn settings(&mut self,ui:&mut egui::Ui){
         if ui.checkbox(&mut self.auto_listen,"Écouter automatiquement les conversations").changed()&&self.auto_listen{self.declined.clear();}
-        ui.small("Pour cette session : écoute seulement, micro et caméra restent coupés lors d’un nouvel appel.");
+        ui.small("Ce réglage est mémorisé. Le micro et la caméra restent coupés lors d’un nouvel appel.");
         if !self.status.is_empty(){ui.small(&self.status);}
-        if !self.ready||self.closing{ui.weak("Périphériques disponibles après activation d’une conversation.");return;}
+        if !self.ready||self.closing{
+            ui.label(format!("Micro : {}",self.preferred_input.as_deref().unwrap_or("Par défaut")));
+            ui.label(format!("Sortie : {}",self.preferred_output.as_deref().unwrap_or("Par défaut")));
+            ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #"));
+            ui.weak("Les listes de périphériques sont disponibles après activation d’une conversation.");return;
+        }
         let mut input=None;let mut output=None;
         egui::ComboBox::from_id_salt("micro-device").selected_text(self.inputs.get(self.input).map(String::as_str).unwrap_or("Micro")).show_ui(ui,|ui|{
             for (i,name) in self.inputs.iter().enumerate(){if ui.selectable_label(i==self.input,name).clicked(){input=Some(i);}}
@@ -565,9 +582,10 @@ impl MediaUi{
         egui::ComboBox::from_id_salt("speaker-device").selected_text(self.outputs.get(self.output).map(String::as_str).unwrap_or("Sortie audio")).show_ui(ui,|ui|{
             for (i,name) in self.outputs.iter().enumerate(){if ui.selectable_label(i==self.output,name).clicked(){output=Some(i);}}
         });
-        if let Some(i)=input{self.input=i;self.command(Command::Input(i));}
-        if let Some(i)=output{self.output=i;self.command(Command::Output(i));}
+        if let Some(i)=input{self.input=i;self.preferred_input=self.inputs.get(i).cloned();self.command(Command::Input(i));}
+        if let Some(i)=output{self.output=i;self.preferred_output=self.outputs.get(i).cloned();self.command(Command::Output(i));}
         if ui.add(egui::DragValue::new(&mut self.camera_index).range(0..=15).prefix("Caméra #")).changed()&&self.state.camera&&self.publish_permissions.is_none_or(|(_,cam,_)|cam){
+            self.command(Command::Camera(None));
             self.command(Command::Camera(Some(self.camera_index)));
         }
     }
@@ -576,13 +594,13 @@ impl MediaUi{
         let room=self.active_room().map(str::to_owned);
         let roster=room.as_deref().and_then(|r|rooms.get(r));
         if self.textures.is_empty()&&roster.is_none(){return;}
-        let mut focus=None;let mut displayed=BTreeSet::new();
+        let mut focus=None;let mut displayed=BTreeSet::new();let mut close_focus=false;
         egui::ScrollArea::horizontal().id_salt("call-videos").max_height(155.).show(ui,|ui|{
             ui.horizontal(|ui|{
                 for (id,(name,texture,target,owner)) in &self.textures{
                     let local=id=="local-camera"||id=="local-screen";
                     let user=roster.and_then(|r|if local{r.users.get(&r.self_id)}else{owner.as_ref().and_then(|o|r.users.get(o).or_else(||r.users.values().find(|u|&u.uuid==o&&!u.uuid.is_empty())))});
-                    if !local&&target.is_none()&&user.is_some_and(|u|!u.camera){continue;}
+                    if !local&&target.is_none()&&user.is_some_and(|u|!u.camera){close_focus|=self.focused_screen.as_ref()==Some(id);continue;}
                     if let Some(user)=user{if target.is_none(){displayed.insert(user.id.clone());}}
                     ui.vertical(|ui|{
                         let size=texture.size_vec2();let factor=(180./size.x).min(106./size.y);
@@ -616,6 +634,7 @@ impl MediaUi{
                 }
             });
         });
+        if close_focus{self.focused_screen=None;self.enlarged=false;}
         if let Some(id)=focus{self.focused_screen=Some(id);self.enlarged=false;}
     }
     pub fn screen_window(&mut self,ctx:&egui::Context,meetings:&mut crate::meeting::Meetings,session:&live::Session){

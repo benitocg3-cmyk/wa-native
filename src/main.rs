@@ -9,6 +9,7 @@ mod benchmark;
 mod wam;
 mod sprites;
 mod auth;
+mod vault;
 mod space;
 mod social;
 mod matrix;
@@ -82,6 +83,7 @@ struct NativeApp {
     moderation:moderation::Moderation,
     recordings:recordings::Library,
     preferences:preferences::Preferences,
+    settings_dirty:Option<Instant>,
     features:desktop::Features,
     world: World,
     script:script::Host,
@@ -114,7 +116,8 @@ struct NativeApp {
     title: String,
     status: String,
     pending: Option<Receiver<Result<network::Preview, String>>>,
-    auth_pending: Option<Receiver<Result<(auth::SignIn, network::Preview), String>>>,
+    auth_pending: Option<Receiver<Result<(auth::SignIn, network::Preview, Option<Result<vault::SessionHint,String>>), String>>>,
+    vault_pending:Option<Receiver<Result<(),String>>>,
     auth_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     identity: Option<auth::Identity>,
     catalogue_pending: Option<Receiver<Result<live::Catalogue,String>>>,
@@ -157,21 +160,40 @@ struct NativeApp {
 impl NativeApp {
     fn new(ctx: egui::Context) -> Self {
         let preferences=preferences::Preferences::load();
-        let initial_room=preferences.rooms.first().map(|r|r.url.clone()).unwrap_or_default();
+        let initial_room=preferences.rooms.first().map(|r|r.url.clone()).or_else(||preferences.session.as_ref().map(|s|s.room.clone())).unwrap_or_default();
+        let initial_settings=preferences.settings.clone();
+        let mut shell=desktop::Shell::new();shell.attention=initial_settings.attention;shell.invite_sound=initial_settings.invite_sound;
+        let mut media=media::MediaUi::default();media.restore_preferences(&initial_settings);
+        let mut map_audio=map_audio::AudioUi::default();map_audio.enabled=initial_settings.map_audio;map_audio.volume=initial_settings.map_volume;
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
-            shell:desktop::Shell::new(),avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),invitations:invitations::Invitations::default(),moderation:moderation::Moderation::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
-            world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,account_avatar:None,use_account_avatar:false,account_name:None,profile_caps:network::ProfileCapabilities::default(),save_profile_on_join:false,profile_notice:String::new(),desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
+            shell,avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),invitations:invitations::Invitations::default(),moderation:moderation::Moderation::default(),recordings:recordings::Library::default(),preferences,settings_dirty:None,features:desktop::Features::default(),
+            world: World::demo(),script:script::Host::default(),map_audio,map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,account_avatar:None,use_account_avatar:false,account_name:None,profile_caps:network::ProfileCapabilities::default(),save_profile_on_join:false,profile_notice:String::new(),desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
             status: "Hors ligne · aucun serveur contacté".into(),
-            pending: None, auth_pending: None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
+            pending: None, auth_pending: None, vault_pending:None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
-            meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: 1.0,
-            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: initial_name, peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media:media::MediaUi::default(),matrix_announced:None,teleport: None,zones:zones::Zones::default(),zone_controls:zone_features::Controls::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
+            meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: initial_settings.zoom,
+            loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: initial_name, peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media,matrix_announced:None,teleport: None,zones:zones::Zones::default(),zone_controls:zone_features::Controls::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
 
+    fn current_settings(&self)->preferences::Settings{
+        let mut settings=self.preferences.settings.clone();self.media.preferences(&mut settings);
+        settings.map_audio=self.map_audio.enabled;settings.map_volume=self.map_audio.volume;settings.zoom=self.zoom;
+        settings.attention=self.shell.attention;settings.invite_sound=self.shell.invite_sound;settings
+    }
+    fn autosave_settings(&mut self,ctx:&egui::Context){
+        if self.automated_benchmark{return;}
+        let current=self.current_settings();
+        if self.preferences.settings==current{self.settings_dirty=None;return;}
+        let since=*self.settings_dirty.get_or_insert_with(Instant::now);
+        if since.elapsed()<Duration::from_millis(650){ctx.request_repaint_after(Duration::from_millis(650)-since.elapsed().min(Duration::from_millis(650)));return;}
+        let old=std::mem::replace(&mut self.preferences.settings,current);
+        if let Err(e)=self.preferences.save(){self.preferences.settings=old;self.shell.preferences_notice=e;}
+        self.settings_dirty=None;
+    }
     fn clear_catalogue(&mut self) {
         self.catalogue_pending=None;
         self.avatar_picker.reset();self.companion_picker.reset();
@@ -210,7 +232,13 @@ impl NativeApp {
             _=>{}
         }
     }
-    fn sign_in(&mut self, ctx: &egui::Context) {
+    fn sign_in(&mut self,ctx:&egui::Context){self.start_auth(ctx,None);}
+    fn resume_session(&mut self,ctx:&egui::Context){
+        let Some(hint)=self.preferences.session.clone().filter(|h|h.valid())else{return;};
+        self.room=hint.room.clone();self.pusher=hint.pusher.clone();
+        self.start_auth(ctx,Some(hint));
+    }
+    fn start_auth(&mut self, ctx: &egui::Context, resume:Option<vault::SessionHint>) {
         self.reconnect_at=None;self.reconnect_attempt=0;
         self.clear_catalogue();
         self.join_after_load=false;self.travel_selection=None;
@@ -224,23 +252,64 @@ impl NativeApp {
         self.auth_pending=Some(rx);
         self.identity=None;self.account_connected=false;self.account_uuid=None;self.account_avatar=None;self.use_account_avatar=false;self.companion_id=None;self.companion_dirty=false;self.account_name=None;self.profile_caps=network::ProfileCapabilities::default();self.profile_notice.clear();self.save_profile_on_join=false;
         self.loaded=None;
-        self.status="Connexion dans le navigateur système…".into();
+        self.status=if resume.is_some(){"Reconnexion au compte mémorisé…".into()}else{"Connexion dans le navigateur système…".into()};
         let ctx=ctx.clone();
         let profiles=if self.preferences.remember{self.preferences.avatars.clone()}else{Vec::new()};
+        let remember=self.preferences.remember_session&&!self.automated_benchmark;
         std::thread::spawn(move || {
-            let result=auth::sign_in(&room,&pusher,cancel,profiles).and_then(|sign_in| {
+            let auth=if let Some(hint)=resume{auth::resume(&hint,profiles)}else{auth::sign_in(&room,&pusher,cancel.clone(),profiles)};
+            let result=auth.and_then(|sign_in| {
                 let preview=network::discover_authenticated(&sign_in.identity)?;
-                Ok((sign_in,preview))
+                if cancel.load(std::sync::atomic::Ordering::Acquire){return Err("Connexion annulée.".into());}
+                let saved=(remember&&sign_in.user_uuid.is_some()).then(||vault::remember(&sign_in.identity,&preview.room_url,&preview.pusher_url));
+                if cancel.load(std::sync::atomic::Ordering::Acquire){if let Some(Ok(hint))=saved{let _=hint.delete();}return Err("Connexion annulée.".into());}
+                Ok((sign_in,preview,saved))
             });
-            let _=tx.send(result);
+            if let Err(mpsc::SendError(Ok((_,_,Some(Ok(hint))))))=tx.send(result){let _=hint.delete();}
             ctx.request_repaint();
         });
     }
 
+    fn forget_session(&mut self,ctx:&egui::Context){
+        if self.vault_pending.is_some()||self.auth_pending.is_some(){return;}
+        let Some(hint)=self.preferences.session.clone()else{return;};
+        let (tx,rx)=mpsc::channel();self.vault_pending=Some(rx);
+        let ctx=ctx.clone();std::thread::spawn(move||{let _=tx.send(hint.delete());ctx.request_repaint();});
+    }
+    fn poll_vault(&mut self){
+        match self.vault_pending.as_ref().map(Receiver::try_recv){
+            Some(Ok(Ok(())))=>{self.preferences.session=None;self.vault_pending=None;self.shell.preferences_notice=match self.preferences.save(){Ok(())=>"Connexion mémorisée effacée.".into(),Err(e)=>e};}
+            Some(Ok(Err(e)))=>{self.vault_pending=None;self.shell.preferences_notice=e;}
+            Some(Err(mpsc::TryRecvError::Disconnected))=>{self.vault_pending=None;self.shell.preferences_notice="Effacement de la connexion interrompu.".into();}
+            _=>{}
+        }
+    }
+    fn session_settings(&mut self,ui:&mut egui::Ui,enabled:bool){
+        let enabled=enabled&&self.vault_pending.is_none()&&self.auth_pending.is_none();
+        let mut remember=self.preferences.remember_session;
+        if ui.add_enabled(enabled,egui::Checkbox::new(&mut remember,"Mémoriser la connexion sur cet appareil")).changed(){
+            self.preferences.remember_session=remember;
+            if let Err(e)=self.preferences.save(){self.shell.preferences_notice=e;}
+            if !remember{self.forget_session(ui.ctx());}
+        }
+        if self.preferences.session.is_some()&&ui.add_enabled(enabled,egui::Button::new("Oublier la connexion mémorisée")).clicked(){self.forget_session(ui.ctx());}
+        if self.vault_pending.is_some(){ui.spinner();}
+    }
     fn poll_auth(&mut self, ctx: &egui::Context) {
         let result=self.auth_pending.as_ref().map(Receiver::try_recv);
         match result {
-            Some(Ok(Ok((mut sign_in,preview)))) => {
+            Some(Ok(Ok((mut sign_in,preview,saved)))) => {
+                match saved{
+                    Some(Ok(hint))=>{
+                        let previous=self.preferences.session.replace(hint.clone());
+                        match self.preferences.save(){
+                            Ok(())=>{self.shell.preferences_notice="Connexion mémorisée dans le coffre système.".into();if let Some(old)=previous{std::thread::spawn(move||{let _=old.delete();});}},
+                            Err(e)=>{self.preferences.session=previous;self.shell.preferences_notice=e;std::thread::spawn(move||{let _=hint.delete();});}
+                        }
+                    }
+                    Some(Err(e))=>self.shell.preferences_notice=e,
+                    None=>{}
+                }
                 sign_in.identity.room=preview.room_url.clone();
                 self.identity=Some(sign_in.identity);self.account_connected=true;self.account_uuid=sign_in.user_uuid;
                 self.account_avatar=sign_in.avatar;self.use_account_avatar=self.account_avatar.is_some();
@@ -300,7 +369,6 @@ impl NativeApp {
         self.cache=sprites::Cache::new(ctx.clone());
         self.missing_atlases = 0;
         self.scene = wam::Scene::default();
-        self.zoom = 1.0;
         self.world = World::demo();
         self.remote = false;
         self.player = (2, 2);self.player_px=tile_center(&self.world,self.player);
@@ -322,7 +390,6 @@ impl NativeApp {
                 if let Some(area)=self.travel_area.take(){if let Some(spawn)=zones::spawn_at(&self.scene,&self.world,&area){self.world.spawn=spawn;}}
                 if let Some(identity)=&mut self.identity{if identity.pusher==preview.pusher_url{identity.room=preview.room_url.clone();}}
                 self.cache = sprites::Cache::new(ctx.clone());
-                self.zoom = 1.0;
                 self.last_view=None;
                 self.player = self.world.spawn;self.player_px=tile_center(&self.world,self.player);
                 self.loaded = Some((preview.room_url, preview.pusher_url));
@@ -891,6 +958,13 @@ impl NativeApp {
     fn desktop_dock(&mut self,ctx:&egui::Context){
         self.editor.update_access(&self.scene,self.account_uuid.as_deref());
         egui::TopBottomPanel::bottom("desktop_dock").show(ctx,|ui|{
+            if let Some(session)=&self.session{
+                egui::Frame::new().fill(egui::Color32::from_rgb(32,43,56)).corner_radius(10).inner_margin(6.).show(ui,|ui|{
+                    self.media.controls(ui,session);
+                    self.media.control_notice(ui);
+                });
+                ui.add_space(3.);
+            }
             ui.horizontal_wrapped(|ui|{
                 if self.features.chat{
                     let unread=self.social.unread().saturating_add(if self.features.matrix{self.matrix.unread()}else{0});
@@ -916,8 +990,6 @@ impl NativeApp {
                 self.meetings.tick(ctx);
                 self.zones.broadcast.ui(ui);
                 if self.account_connected&&ui.button("Enregistrements").clicked(){self.recordings.visible=!self.recordings.visible;}
-                self.media.controls(ui,session);
-                self.media.control_notice(ui);
                 ui.horizontal_wrapped(|ui|{
                     let active=self.media.active_room();
                     let allowed=self.loaded.as_ref().zip(active).is_some_and(|((room,_),space)|zones::hand_allowed(&self.scene,room,space,self.player_px))&&self.social.zone_status!=Some(2);
@@ -1022,7 +1094,8 @@ impl NativeApp {
                 }
                 if self.preferences.remember&&ui.button("Effacer les préférences mémorisées").clicked(){self.shell.preferences_notice=match self.preferences.forget(){Ok(())=>"Historique local effacé.".into(),Err(e)=>e};}
                 if !self.shell.preferences_notice.is_empty(){ui.small(&self.shell.preferences_notice);}
-                ui.small("Aucun jeton ni identifiant de compte en clair n’est enregistré. La connexion au compte n’est jamais automatique.");
+                self.session_settings(ui,true);
+                ui.small("Les réglages sont enregistrés automatiquement. Le jeton du compte reste dans le coffre système, jamais dans le fichier de préférences.");
                 ui.separator();
                 egui::CollapsingHeader::new("Raccourcis").show(ui,|ui|{
                     ui.label("Flèches, WASD ou ZQSD : déplacement");
@@ -1361,10 +1434,18 @@ impl NativeApp {
     }
 }
 
+impl Drop for NativeApp{
+    fn drop(&mut self){
+        if self.automated_benchmark{return;}
+        let current=self.current_settings();
+        if current!=self.preferences.settings{self.preferences.settings=current;let _=self.preferences.save();}
+    }
+}
 impl eframe::App for NativeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.poll_auth(ctx);
+        self.poll_vault();
         self.poll_catalogue();
         if self.join_after_load && (self.catalogue.is_some()||self.account_avatar_ready()) && self.loaded.is_some() && self.session.is_none(){self.join_after_load=false;self.join(ctx);}
         self.cache.poll(ctx);
@@ -1429,7 +1510,7 @@ impl eframe::App for NativeApp {
         }
         self.meter.tick();
         if self.automated_benchmark && self.meter.finished(){
-            self.automated_benchmark=false;print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
+            print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
         }
         if self.meter.running() { ctx.request_repaint_after(Duration::from_millis(200)); }
 
@@ -1458,7 +1539,14 @@ impl eframe::App for NativeApp {
                 self.loaded = None;
                 self.load(ctx);
             }
-            if ui.add_enabled(enabled, egui::Button::new("Se connecter à son compte")).clicked() { self.sign_in(ctx); }
+            let sessions_enabled=enabled&&self.vault_pending.is_none();
+            if self.preferences.remember_session&&self.preferences.session.is_some(){
+                if ui.add_enabled(self.pending.is_none()&&self.auth_pending.is_none()&&self.session.is_none()&&self.reconnect_at.is_none()&&self.vault_pending.is_none(),egui::Button::new("Se reconnecter au dernier compte").fill(desktop::ACTIVE)).clicked(){self.resume_session(ctx);}
+                ui.small("Reconnexion rapide au dernier salon · Matrix peut nécessiter la connexion complète.");
+            }
+            if ui.add_enabled(sessions_enabled, egui::Button::new("Se connecter à son compte")).clicked() { self.sign_in(ctx); }
+            self.session_settings(ui,self.session.is_none());
+            if !self.shell.preferences_notice.is_empty(){ui.small(&self.shell.preferences_notice);}
             if self.auth_pending.is_some() {
                 ui.spinner();
                 if ui.button("Annuler la connexion").clicked() {
@@ -1607,6 +1695,7 @@ impl eframe::App for NativeApp {
         }}
         if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);if self.account_connected{self.recordings.ui(ctx,session);}}}
         self.desktop_settings(ctx,&scenario);
+        self.autosave_settings(ctx);
         self.object_panel(ctx);
         if self.joined{
             self.peer_window(ctx);
