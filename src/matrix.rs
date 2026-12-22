@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 use crate::matrix_verify::{self,View as VerifyView};
 
 #[derive(Clone,PartialEq,Eq)]
-pub struct RoomInfo{pub id:String,pub name:String,pub invited:bool}
+pub struct RoomInfo{pub id:String,pub name:String,pub invited:bool,pub unread:u32,pub mentions:u32}
 #[derive(Clone)]
 pub struct Line{pub id:String,pub sender:String,pub text:String,pub timestamp:u64,pub attachment:Option<Attachment>,pub reply:Option<String>,pub editable:bool,pub encrypted:bool,pub redacted:bool,pub session:Option<String>}
 const ROOM_HISTORY_BYTES:usize=384*1024;
@@ -33,9 +33,9 @@ enum Update{
     History(String,Vec<Event>,Option<String>),Select(String),Error(String),
     Transfer(Result<Option<Download>,String>),
     Recovered(Result<(),String>),Keys(Result<(usize,usize),String>),
-    Verify(VerifyView),
+    Verify(VerifyView),Read(String,String,bool),
 }
-enum Command{Verify(matrix_verify::Action),Recover(Zeroizing<String>),RestoreKeys(String,Vec<String>),Post(String,serde_json::Value),React(String,String,String),Redact(String,String),Typing(String,bool),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool),Upload(String,String),Download(String,Attachment)}
+enum Command{Read(String,String),Verify(matrix_verify::Action),Recover(Zeroizing<String>),RestoreKeys(String,Vec<String>),Post(String,serde_json::Value),React(String,String,String),Redact(String,String),Typing(String,bool),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool),Upload(String,String),Download(String,Attachment)}
 struct Worker{
     send:tokio::sync::mpsc::Sender<Command>,
     recv:tokio::sync::mpsc::Receiver<Update>,
@@ -99,12 +99,16 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
         }
     });
     let sync_client=client.clone();let sync_tx=tx.clone();let sync_ctx=ctx.clone();
+    // Reduce initial sync payload for large worlds while retaining state,
+    // encryption to-device events, invitations, and explicit history access.
+    let filter=sync_filter();
     let sync=tokio::spawn(async move{
         let mut token:Option<String>=None;
         let mut old_rooms=Vec::new();
         let mut errors=0u32;
         loop{
             let settings=SyncSettings::new().timeout(Duration::from_secs(20));
+            let settings=if let Some(filter)=filter.clone(){settings.filter(filter)}else{settings};
             let settings=if let Some(token)=token.clone(){settings.token(token)}else{settings};
             match sync_client.sync_once(settings).await{
                 Ok(response)=>{
@@ -167,12 +171,15 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
     let _=tokio::time::timeout(Duration::from_secs(5),client.logout()).await;
     Ok(())
 }
+fn sync_filter()->Option<matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter>{
+    serde_json::from_value(serde_json::json!({"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true,"include_redundant_members":false}}})).ok()
+}
 fn room_list(client:&Client)->Vec<RoomInfo>{
     let mut rooms:Vec<_>=client.rooms().into_iter().filter(|room|matches!(room.state(),RoomState::Joined|RoomState::Invited)&&!room.is_space())
         .take(500).map(|room|{
             let id=room.room_id().to_string();
             let name=room.name().or_else(||room.canonical_alias().map(|a|a.to_string())).unwrap_or_else(||id.clone());
-            RoomInfo{id,name:name.chars().take(100).collect(),invited:room.state()==RoomState::Invited}
+            RoomInfo{id,name:name.chars().take(100).collect(),invited:room.state()==RoomState::Invited,unread:room.num_unread_messages().min(999) as u32,mentions:room.num_unread_mentions().min(999) as u32}
         }).collect();
     rooms.sort_by(|a,b|a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));rooms
 }
@@ -183,6 +190,17 @@ fn find(client:&Client,id:&str)->Result<Room,String>{
 async fn handle(client:&Client,command:Command,tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context)->Result<(),String>{
     match command{
         Command::Verify(_)=>{},
+        Command::Read(id,event)=>{
+            use matrix_sdk::ruma::{api::client::receipt::create_receipt::v3::ReceiptType,events::receipt::ReceiptThread};
+            let result=async{
+                let room=find(client,&id)?;
+                if room.state()!=RoomState::Joined{return Err("Salon non rejoint.".to_owned());}
+                let event_id=EventId::parse(&event).map_err(|_|"Événement Matrix invalide.".to_owned())?;
+                room.send_single_receipt(ReceiptType::ReadPrivate,ReceiptThread::Unthreaded,event_id).await.map_err(|_|"Reçu de lecture non envoyé.".to_owned())
+            };
+            let ok=matches!(tokio::time::timeout(Duration::from_secs(10),result).await,Ok(Ok(())));
+            notify(tx,ctx,Update::Read(id,event,ok));
+        }
         Command::Recover(key)=>{
             let result=if key.trim().is_empty()||key.len()>1024{Err("Clé de récupération invalide.".into())}else{
                 let encryption=client.encryption();
@@ -301,6 +319,7 @@ pub struct MatrixUi{
     selected:Option<String>,
     messages:BTreeMap<String,VecDeque<Line>>,
     pagination:BTreeMap<String,Option<String>>,
+    old_history:BTreeSet<String>,read_sent:BTreeMap<String,String>,read_pending:Option<(String,String,Instant)>,last_read:Option<Instant>,
     relations:BTreeMap<String,Relations>,typing:BTreeMap<String,(Vec<String>,Instant)>,
     compose:Option<Compose>,typing_room:Option<String>,last_typed:Option<Instant>,last_typing:Option<Instant>,
     draft:String,
@@ -319,11 +338,13 @@ impl MatrixUi{
     }
     pub fn clear(&mut self){*self=Self::default();}
     pub fn connected(&self)->bool{self.worker.is_some()}
+    pub fn unread(&self)->u32{self.rooms.iter().map(|r|if r.invited{1}else{r.unread}).sum::<u32>().min(999)}
     pub fn note(&mut self,note:String){self.status=note;}
     pub fn poll(&mut self,ctx:&egui::Context){
         if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.recovery_open=false;self.recovery_key=Zeroizing::default();self.stop_typing();}
         if self.last_typed.is_some_and(|t|t.elapsed()>Duration::from_secs(4)){self.stop_typing();}
         self.typing.retain(|_,(_,at)|at.elapsed()<Duration::from_secs(10));
+        if self.read_pending.as_ref().is_some_and(|(_,_,at)|at.elapsed()>Duration::from_secs(15)){self.read_pending=None;}
         if self.last_typed.is_some()||!self.typing.is_empty(){ctx.request_repaint_after(Duration::from_millis(250));}
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{for _ in 0..256{match worker.recv.try_recv(){Ok(update)=>updates.push(update),Err(_)=>break}}}
@@ -335,6 +356,8 @@ impl MatrixUi{
                     self.messages.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.relations.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.pagination.retain(|id,_|rooms.iter().any(|r|&r.id==id));
+                    self.old_history.retain(|id|rooms.iter().any(|r|&r.id==id));
+                    self.read_sent.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.typing.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.rooms=rooms;
                     if self.selected.as_ref().is_none_or(|id|!self.rooms.iter().any(|r|&r.id==id)){
@@ -358,6 +381,17 @@ impl MatrixUi{
                 Update::Select(id)=>{self.stop_typing();self.compose=None;self.draft.clear();self.selected=Some(id);self.visible=true;}
                 Update::Error(error)=>{self.status=error;self.pending_history=false;}
                 Update::Verify(view)=>self.verification=Some(view),
+                Update::Read(id,event,ok)=>{
+                    if self.read_pending.as_ref().is_some_and(|(r,e,_)|r==&id&&e==&event){
+                        self.read_pending=None;
+                        if ok{
+                            self.read_sent.insert(id.clone(),event.clone());
+                            if self.messages.get(&id).and_then(|r|r.back()).is_some_and(|l|l.id==event){
+                                if let Some(room)=self.rooms.iter_mut().find(|r|r.id==id){room.unread=0;room.mentions=0;}
+                            }
+                        }
+                    }
+                }
                 Update::Recovered(result)=>{
                     self.recovery_pending=false;
                     match result{
@@ -391,7 +425,7 @@ impl MatrixUi{
         if received{self.trim_memory();}
     }
     fn evict_room(&mut self,id:&str){
-        self.messages.remove(id);self.pagination.remove(id);self.relations.remove(id);self.typing.remove(id);
+        self.messages.remove(id);self.pagination.remove(id);self.relations.remove(id);self.typing.remove(id);self.old_history.remove(id);self.read_sent.remove(id);
     }
     fn stale_room(&self)->Option<String>{
         self.messages.iter().filter(|(id,_)|self.selected.as_ref()!=Some(*id))
@@ -514,7 +548,11 @@ impl MatrixUi{
             egui::ComboBox::from_id_salt("matrix_rooms").selected_text(self.selected.as_ref().and_then(|id|self.rooms.iter().find(|r|&r.id==id)).map(|r|r.name.as_str()).unwrap_or("Mes salons"))
                 .width(ui.available_width()).show_ui(ui,|ui|{
                     for room in &self.rooms{
-                        ui.selectable_value(&mut self.selected,Some(room.id.clone()),if room.invited{format!("Invitation : {}",room.name)}else{room.name.clone()});
+                        let label=if room.invited{format!("Invitation : {}",room.name)}
+                            else if room.mentions>0{format!("{} · {} (@{})",room.name,room.unread,room.mentions)}
+                            else if room.unread>0{format!("{} · {}",room.name,room.unread)}
+                            else{room.name.clone()};
+                        ui.selectable_value(&mut self.selected,Some(room.id.clone()),label);
                     }
                 });
             if old!=self.selected{self.stop_typing();self.compose=None;self.draft.clear();self.upload_open=false;self.upload_path.clear();}
@@ -528,12 +566,13 @@ impl MatrixUi{
                 return;
             }
             if (ui.button("Messages récents").clicked() || (!self.pagination.contains_key(&id)&&!self.messages.contains_key(&id))) && !self.pending_history{
-                self.messages.remove(&id);self.pagination.insert(id.clone(),None);
+                self.messages.remove(&id);self.pagination.insert(id.clone(),None);self.old_history.remove(&id);
                 self.pending_history=self.send(Command::History(id.clone(),None));
             }
             if ui.add_enabled(!self.pending_history && self.pagination.get(&id).is_none_or(|token|token.is_some()),egui::Button::new("Messages précédents")).clicked(){
                 let from=self.pagination.get(&id).cloned().flatten();
                 self.pending_history=self.send(Command::History(id.clone(),from));
+                if self.pending_history{self.old_history.insert(id.clone());}
             }
             let sessions=self.messages.get(&id).into_iter().flatten().filter_map(|line|line.session.clone()).collect::<BTreeSet<_>>();
             if !sessions.is_empty()&&ui.add_enabled(!self.recovery_pending,egui::Button::new("Récupérer les clés manquantes")).clicked(){
@@ -543,7 +582,7 @@ impl MatrixUi{
             }
             let mut download=None;let mut compose=None;let mut command=None;
             let height=(ui.available_height()-if self.upload_open{190.}else{130.}).max(60.);
-            egui::ScrollArea::vertical().stick_to_bottom(true).max_height(height).show(ui,|ui|{
+            let scroll=egui::ScrollArea::vertical().stick_to_bottom(true).max_height(height).show(ui,|ui|{
                 if let Some(messages)=self.messages.get(&id){
                     let empty=Relations::default();let relations=self.relations.get(&id).unwrap_or(&empty);
                     let own=self.user.as_deref().unwrap_or("");
@@ -592,6 +631,17 @@ impl MatrixUi{
                     }
                 }
             });
+            // Only acknowledge the latest visible, readable event in a focused
+            // window. Browsing an older page must not move the read marker.
+            let at_bottom=scroll.state.offset.y+scroll.inner_rect.height()+4.>=scroll.content_size.y;
+            if self.visible&&at_bottom&&!self.pending_history&&!self.old_history.contains(&id)&&ctx.input(|i|i.raw.focused)
+                &&self.read_pending.is_none()&&self.last_read.is_none_or(|t|t.elapsed()>Duration::from_secs(4)){
+                if let Some(event)=self.messages.get(&id).and_then(|r|r.back()).filter(|l|!l.encrypted&&!l.redacted).map(|l|l.id.clone()){
+                    if self.read_sent.get(&id)!=Some(&event)&&self.rooms.iter().find(|r|r.id==id).is_some_and(|r|r.unread>0||r.mentions>0){
+                        if self.send(Command::Read(id.clone(),event.clone())){let at=Instant::now();self.last_read=Some(at);self.read_pending=Some((id.clone(),event,at));}
+                    }
+                }
+            }
             if let Some(command)=command{self.send(command);}
             if let Some((new,text))=compose{self.compose=Some(new);if let Some(text)=text{self.draft=text;}}
             if let Some(a)=download{
@@ -663,6 +713,7 @@ mod tests{
 mod budget_tests{
     use super::*;
     fn line(id:usize)->Line{Line{id:id.to_string(),sender:"user".into(),text:"🧪".repeat(4000),timestamp:id as u64,attachment:None,reply:None,editable:true,encrypted:false,redacted:false,session:None}}
+    #[test]fn valid_sync_filter(){assert!(sync_filter().is_some());}
     #[test]fn history_keeps_selected_and_caps_payload(){
         let mut ui=MatrixUi::default();ui.selected=Some("chosen".into());
         for i in 0..40{let id=if i==0{"chosen".into()}else{i.to_string()};for n in 0..100{ui.insert_event(id.clone(),Event::Line(line(n)),false);}}

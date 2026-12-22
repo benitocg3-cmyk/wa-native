@@ -772,13 +772,13 @@ impl NativeApp {
         egui::TopBottomPanel::bottom("desktop_dock").show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
                 if self.features.chat{
-                    let unread=self.social.unread();
+                    let unread=self.social.unread().saturating_add(if self.features.matrix{self.matrix.unread()}else{0});
                     let chat_label=if unread>0{format!("Chat · {unread}")}else{"Chat".into()};
                     if icons::button(ui,icons::Icon::Chat,chat_label,self.social.visible||self.matrix.visible,true,"Conversations (F2)"){self.show_chat();}
                     if self.features.matrix&&self.matrix.connected(){
                         ui.menu_button("Messages",|ui|{
-                            if ui.button("À proximité").clicked(){self.social.visible=true;self.matrix.visible=false;self.shell.people=false;ui.close_menu();}
-                            if ui.button("Messagerie Matrix").clicked(){self.matrix.visible=true;self.social.visible=false;self.shell.people=false;ui.close_menu();}
+                            if ui.button(format!("À proximité · {}",self.social.unread())).clicked(){self.social.visible=true;self.matrix.visible=false;self.shell.people=false;ui.close_menu();}
+                            if ui.button(format!("Messagerie Matrix · {}",self.matrix.unread())).clicked(){self.matrix.visible=true;self.social.visible=false;self.shell.people=false;ui.close_menu();}
                         });
                     }
                 }

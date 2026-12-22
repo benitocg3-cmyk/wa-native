@@ -89,3 +89,5 @@ Les caches de discussion sont bornés par taille (8 Mio pour les lignes Matrix, 
 Récupération Matrix native par clé/phrase de récupération existante et récupération ciblée des clés Megolm manquantes, sans stockage de la phrase ni réinitialisation de la sauvegarde.
 
 Vérification de la session Matrix depuis un autre appareil du même compte par comparaison SAS (chiffres ou emojis), sans validation automatique.
+
+Compteurs de messages et mentions Matrix, et synchronisation privée du marqueur de lecture lorsque les messages récents sont affichés.
