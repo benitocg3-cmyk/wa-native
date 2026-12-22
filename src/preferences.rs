@@ -32,13 +32,28 @@ pub fn cached_companion(profiles:&[AvatarPreference],pusher:&str,uuid:&str)->Opt
 }
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Recent{pub url:String,pub name:String}
+/// Independent bounded image resolutions. These are maximums, never upscales.
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq,Default)]
+pub enum Resolution{P360,P480,P720,#[default]P1080,P1440,P2160}
+impl Resolution{
+    pub const ALL:[Self;6]=[Self::P360,Self::P480,Self::P720,Self::P1080,Self::P1440,Self::P2160];
+    pub fn label(self)->&'static str{match self{Self::P360=>"360p",Self::P480=>"480p",Self::P720=>"720p",Self::P1080=>"1080p",Self::P1440=>"1440p (2K)",Self::P2160=>"2160p (4K)"}}
+    pub fn dimensions(self)->(u32,u32){match self{Self::P360=>(640,360),Self::P480=>(640,480),Self::P720=>(1280,720),Self::P1080=>(1920,1080),Self::P1440=>(2560,1440),Self::P2160=>(3840,2160)}}
+    pub fn bitrate(self)->u64{match self{Self::P360=>600_000,Self::P480=>900_000,Self::P720=>2_000_000,Self::P1080=>4_000_000,Self::P1440=>7_000_000,Self::P2160=>14_000_000}}
+}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(default)]
+pub struct VideoSettings{pub receive_camera:Resolution,pub receive_screen:Resolution,pub send_camera:Resolution,pub send_screen:Resolution}
+impl Default for VideoSettings{
+    fn default()->Self{Self{receive_camera:Resolution::P720,receive_screen:Resolution::P1080,send_camera:Resolution::P480,send_screen:Resolution::P1080}}
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default)]
 pub struct Settings{
     pub mic:Option<String>,pub speaker:Option<String>,pub camera:u32,pub auto_listen:bool,
-    pub map_audio:bool,pub map_volume:f32,pub zoom:f32,pub attention:bool,pub invite_sound:bool,
+    pub map_audio:bool,pub map_volume:f32,pub zoom:f32,pub attention:bool,pub invite_sound:bool,pub video:VideoSettings,
 }
-impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true}}}
+impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true,video:VideoSettings::default()}}}
 impl Settings{
     fn sanitize(&mut self){
         for name in [&mut self.mic,&mut self.speaker]{if name.as_ref().is_some_and(|s|s.is_empty()||s.len()>512||s.chars().any(char::is_control)){*name=None;}}
@@ -139,7 +154,7 @@ mod tests{
     #[test]fn older_preferences_migrate_and_settings_roundtrip(){
         let mut p:super::Preferences=serde_json::from_str("{\"remember\":false}").unwrap();
         assert!(!p.remember);assert!(p.remember_session);assert_eq!(p.settings,super::Settings::default());
-        p.settings.mic=Some("USB microphone".into());p.settings.camera=3;p.settings.map_volume=0.25;p.settings.auto_listen=true;
+        p.settings.mic=Some("USB microphone".into());p.settings.camera=3;p.settings.map_volume=0.25;p.settings.auto_listen=true;p.settings.video.receive_screen=super::Resolution::P2160;p.settings.video.send_camera=super::Resolution::P1080;
         let parsed:super::Preferences=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(parsed.settings,p.settings);
         assert!(super::Preferences::default().remember);

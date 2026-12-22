@@ -1,6 +1,6 @@
 //! Direct WorkAdventure WebRTC signaling, with explicit capture consent.
 //! The existing simple-peer JSON envelope is carried by the space protocol.
-use crate::{capture,media::{self,Command,Update,Frames,Focus,VideoTask,VideoMeta,State},space};
+use crate::{capture,preferences::{Resolution,VideoSettings},media::{self,Command,Update,Frames,Focus,VideoTask,VideoMeta,State},space};
 use eframe::egui;
 use livekit::webrtc::{
     data_channel::{DataChannel,DataChannelInit,DataChannelState},
@@ -69,13 +69,14 @@ struct Device{
     screen_source:NativeVideoSource,
 }
 impl Device{
-    fn new()->Result<Self>{
+    fn new(quality:VideoSettings)->Result<Self>{
         let factory=PeerConnectionFactory::default();
         if !factory.acquire_platform_adm(){return Err("Audio système inaccessible.".into());}
         factory.set_adm_recording_enabled(false);let _=factory.stop_recording();
         factory.set_adm_playout_enabled(true);
-        let camera_source=NativeVideoSource::new(VideoResolution{width:640,height:480},false);
-        let screen_source=NativeVideoSource::new(VideoResolution{width:960,height:540},true);
+        let (cw,ch)=quality.send_camera.dimensions();let (sw,sh)=quality.send_screen.dimensions();
+        let camera_source=NativeVideoSource::new(VideoResolution{width:cw,height:ch},false);
+        let screen_source=NativeVideoSource::new(VideoResolution{width:sw,height:sh},true);
         let audio=MediaStreamTrack::Audio(factory.create_device_audio_track("microphone"));
         let camera=MediaStreamTrack::Video(factory.create_video_track("camera",camera_source.clone()));
         let screen=MediaStreamTrack::Video(factory.create_video_track("screen",screen_source.clone()));
@@ -210,8 +211,8 @@ async fn stop_screens(device:&Device,peers:&mut BTreeMap<Key,Peer>,videos:&mut B
     }
     media::clear_frame(frames,"local-screen",ctx);
 }
-fn report(peer:&Peer,screen:bool,focused:bool){
-    let (width,height,max_bitrate)=if focused{if screen{(1280,720,1800000)}else{(640,480,1000000)}}else if screen{(640,360,700000)}else{(320,240,350000)};
+fn report(peer:&Peer,quality:Resolution){
+    let (width,height)=quality.dimensions();let max_bitrate=quality.bitrate();
     let value=json!({"type":"resolution","width":width,"height":height,"maxBitrate":max_bitrate}).to_string();
     for channel in &peer.channels{if channel.state()==DataChannelState::Open&&channel.buffered_amount()<8192{let _=channel.send(value.as_bytes(),false);}}
 }
@@ -230,7 +231,7 @@ async fn add_screen(device:&Device,config:&RtcConfiguration,key:Key,connection:S
     }
 }
 pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Command>,mut cancel:watch::Receiver<bool>,frames:Frames,focus:Focus,tx:mpsc::Sender<Update>,ctx:egui::Context)->Result<()>{
-    let device=Device::new()?;let config=ice_config(ice);
+    let device=Device::new(media::quality(&focus))?;let config=ice_config(ice);
     let inputs=(0..device.factory.recording_devices().max(0) as u16).map(|i|device.factory.recording_device_name(i)).collect();
     let outputs=(0..device.factory.playout_devices().max(0) as u16).map(|i|device.factory.playout_device_name(i)).collect();
     media::emit(&tx,&ctx,Update::Ready(inputs,outputs));
@@ -247,7 +248,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                 if camera.as_ref().is_some_and(|c|!c.alive.load(Ordering::Acquire)){camera=None;device.camera.set_enabled(false);state.camera=false;media::emit(&tx,&ctx,Update::State(state));}
                 if screen.as_ref().is_some_and(|c|!c.alive.load(Ordering::Acquire)){screen=None;stop_screens(&device,&mut peers,&mut videos,&frames,&tx,&ctx).await;state.screen=false;media::emit(&tx,&ctx,Update::State(state));}
                 videos.retain(|_,task|!task.is_finished());
-                for (key,peer) in &peers{report(peer,key.1,media::is_focused(&focus,&frame_key(key)));}
+                for (key,peer) in &peers{report(peer,media::receive_resolution(&focus,&frame_key(key),key.1));}
             }
             command=commands.recv()=>{
                 let Some(command)=command else{break;};
@@ -291,12 +292,12 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                     }
                     Command::Mic(on)=>{state.mic=device.microphone(on);if on&&!state.mic{media::emit(&tx,&ctx,Update::Error("Microphone indisponible.".into()));}}
                     Command::Camera(Some(index)) if camera.is_none()=>{
-                        let result=tokio::select!{_=cancel.changed()=>break,r=capture::Capture::start_with_source_preview(capture::Kind::Camera(index),device.camera_source.clone(),Some((frames.clone(),ctx.clone())))=>r};
+                        let result=tokio::select!{_=cancel.changed()=>break,r=capture::Capture::start_with_source_preview(capture::Kind::Camera(index,media::quality(&focus).send_camera),device.camera_source.clone(),Some((frames.clone(),focus.clone(),ctx.clone())))=>r};
                         match result{Ok(c)=>{device.camera.set_enabled(true);camera=Some(c);state.camera=true;},Err(e)=>media::emit(&tx,&ctx,Update::Error(e))}
                     }
                     Command::Camera(None)=>{device.camera.set_enabled(false);camera=None;state.camera=false;}
                     Command::Screen(Some(selection)) if screen.is_none()=>{
-                        let result=tokio::select!{_=cancel.changed()=>break,r=capture::Capture::start_with_source_preview(capture::Kind::Screen(selection),device.screen_source.clone(),Some((frames.clone(),ctx.clone())))=>r};
+                        let result=tokio::select!{_=cancel.changed()=>break,r=capture::Capture::start_with_source_preview(capture::Kind::Screen(selection,media::quality(&focus).send_screen),device.screen_source.clone(),Some((frames.clone(),focus.clone(),ctx.clone())))=>r};
                         match result{
                             Ok(c)=>{
                                 device.screen.set_enabled(true);screen=Some(c);state.screen=true;

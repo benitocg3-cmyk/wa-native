@@ -6,6 +6,7 @@ use livekit::webrtc::{
     video_source::{VideoResolution,native::NativeVideoSource},
 };
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use crate::preferences::Resolution as Quality;
 use nokhwa::{Camera,pixel_format::RgbFormat,utils::{CameraIndex,CameraFormat,FrameFormat,RequestedFormat,RequestedFormatType,Resolution}};
 
 #[derive(Clone,Debug)]
@@ -16,7 +17,8 @@ pub fn screen_sources(window:bool)->Vec<SourceInfo>{
     capturer.get_source_list().into_iter().take(100).enumerate().map(|(i,s)|SourceInfo{id:s.id(),name:if s.title().is_empty(){format!("Écran {}",i+1)}else{s.title()},window}).collect()
 }
 #[derive(Clone)]
-pub enum Kind{Camera(u32),Screen(Option<SourceInfo>)}
+pub enum Kind{Camera(u32,Quality),Screen(Option<SourceInfo>,Quality)}
+impl Kind{pub fn resolution(&self)->Quality{match self{Self::Camera(_,q)|Self::Screen(_,q)=>*q}}}
 pub struct Capture{
     pub source:NativeVideoSource,
     stop:Arc<AtomicBool>,
@@ -24,22 +26,22 @@ pub struct Capture{
 }
 impl Drop for Capture{fn drop(&mut self){self.stop.store(true,Ordering::Release);}}
 impl Capture{
-    pub async fn start_preview(kind:Kind,preview:Option<(crate::media::Frames,eframe::egui::Context)>)->Result<Self,String>{
-        let screen=matches!(kind,Kind::Screen(_));
-        let (width,height)=if screen{(960,540)}else{(640,480)};
+    pub async fn start_preview(kind:Kind,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>)->Result<Self,String>{
+        let screen=matches!(kind,Kind::Screen(..));
+        let (width,height)=kind.resolution().dimensions();
         let source=NativeVideoSource::new(VideoResolution{width,height},screen);
         Self::start_with_source_preview(kind,source,preview).await
     }
     pub async fn start_with_source(kind:Kind,source:NativeVideoSource)->Result<Self,String>{Self::start_with_source_preview(kind,source,None).await}
-    pub async fn start_with_source_preview(kind:Kind,source:NativeVideoSource,preview:Option<(crate::media::Frames,eframe::egui::Context)>)->Result<Self,String>{
+    pub async fn start_with_source_preview(kind:Kind,source:NativeVideoSource,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>)->Result<Self,String>{
         let source_worker=source.clone();
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
         let alive=Arc::new(AtomicBool::new(true));let running=alive.clone();
         let (ready,rx)=tokio::sync::oneshot::channel();
         std::thread::spawn(move||{
             match kind{
-                Kind::Camera(index)=>camera(index,source_worker,cancelled.clone(),ready,preview),
-                Kind::Screen(selection)=>screen_capture(selection,source_worker,cancelled.clone(),ready,preview),
+                Kind::Camera(index,quality)=>camera(index,quality,source_worker,cancelled.clone(),ready,preview),
+                Kind::Screen(selection,quality)=>screen_capture(selection,quality,source_worker,cancelled.clone(),ready,preview),
             }
             running.store(false,Ordering::Release);
         });
@@ -51,15 +53,16 @@ impl Capture{
         }
     }
 }
-fn camera(index:u32,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,eframe::egui::Context)>){
+fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
     #[cfg(target_os="macos")]
     {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         nokhwa::nokhwa_initialize(move|ok|{let _=tx.try_send(ok);});
         if rx.recv_timeout(Duration::from_secs(25)).ok()!=Some(true){let _=ready.send(Err("Autorisation caméra refusée.".into()));return;}
     }
-    let format=RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(640,480),FrameFormat::MJPEG,15)));
-    let mut camera=match Camera::new(CameraIndex::Index(index),format).or_else(|_|Camera::new(CameraIndex::Index(index),RequestedFormat::new::<RgbFormat>(RequestedFormatType::HighestResolution(Resolution::new(640,480))))){
+    let (max_w,max_h)=quality.dimensions();
+    let format=RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(CameraFormat::new(Resolution::new(max_w,max_h),FrameFormat::MJPEG,15)));
+    let mut camera=match Camera::new(CameraIndex::Index(index),format).or_else(|_|Camera::new(CameraIndex::Index(index),RequestedFormat::new::<RgbFormat>(RequestedFormatType::HighestResolution(Resolution::new(max_w,max_h))))){
         Ok(camera)=>camera,
         Err(_)=>{let _=ready.send(Err("Caméra inaccessible.".into()));return;}
     };
@@ -71,10 +74,10 @@ fn camera(index:u32,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::s
             if last.elapsed()<Duration::from_millis(66){continue;}
             if let Ok(rgb)=frame.decode_image::<RgbFormat>(){
                 let (w,h)=(rgb.width() as usize,rgb.height() as usize);
-                if let Some(buffer)=rgb_to_i420(rgb.as_raw(),w,h,w*3,3,false,640,480){
+                if let Some(buffer)=rgb_to_i420(rgb.as_raw(),w,h,w*3,3,false,max_w as usize,max_h as usize){
                     if stop.load(Ordering::Acquire){break;}
-                    if let Some((frames,ctx))=&preview{
-                        if let Some((size,mut rgb))=crate::media::render_frame(&buffer,VideoRotation::VideoRotation0){
+                    if let Some((frames,focus,ctx))=&preview{
+                        if let Some((size,mut rgb))=crate::media::render_frame_at(&buffer,VideoRotation::VideoRotation0,crate::media::preview_resolution(focus,"local-camera",false)){
                             // Mirror only the local preview, never the published camera.
                             for row in rgb.chunks_exact_mut(size[0]*3){for x in 0..size[0]/2{for channel in 0..3{row.swap(x*3+channel,(size[0]-1-x)*3+channel);}}}
                             if let Ok(mut map)=frames.lock(){if !stop.load(Ordering::Acquire){map.insert("local-camera".into(),Some(crate::media::Frame{size,rgb,name:"Moi".into(),owner:None,screen_target:None}));}}
@@ -88,7 +91,7 @@ fn camera(index:u32,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::s
     }
     let _=camera.stop_stream();
 }
-fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,eframe::egui::Context)>){
+fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
     let kind=if selection.as_ref().is_some_and(|s|s.window){DesktopCaptureSourceType::Window}else{DesktopCaptureSourceType::Screen};
     #[cfg(target_os="linux")]
     let kind=if selection.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some(){DesktopCaptureSourceType::Generic}else{kind};
@@ -100,6 +103,7 @@ fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc
     if selection.is_some() && selected.is_none(){let _=ready.send(Err("Source d'écran disparue.".into()));return;}
     #[cfg(target_os="windows")]
     if selected.is_none(){let _=ready.send(Err("Sélectionne un écran ou une fenêtre.".into()));return;}
+    let (max_w,max_h)=quality.dimensions();
     let callback_stop=stop.clone();
     let mut ready=Some(ready);
     let mut last_preview=Instant::now()-Duration::from_secs(1);
@@ -108,10 +112,10 @@ fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc
         match result{
             Ok(frame)=>{
                 if frame.width()<=0 || frame.height()<=0{return;}
-                if let Some(buffer)=rgb_to_i420(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true,960,540){
+                if let Some(buffer)=rgb_to_i420(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true,max_w as usize,max_h as usize){
                     if last_preview.elapsed()>Duration::from_millis(180){
-                        if let Some((frames,ctx))=&preview{
-                            if let Some((size,rgb))=crate::media::render_frame(&buffer,VideoRotation::VideoRotation0){
+                        if let Some((frames,focus,ctx))=&preview{
+                            if let Some((size,rgb))=crate::media::render_frame_at(&buffer,VideoRotation::VideoRotation0,crate::media::preview_resolution(focus,"local-screen",true)){
                                 if let Ok(mut map)=frames.lock(){if !callback_stop.load(Ordering::Acquire){map.insert("local-screen".into(),Some(crate::media::Frame{size,rgb,name:"Mon écran".into(),owner:None,screen_target:Some(String::new())}));}}
                                 ctx.request_repaint();last_preview=Instant::now();
                             }
