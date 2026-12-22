@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 24, 25, 26, 30, 43, 44, 45, 46, 47, 53")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 23, 24, 25, 26, 30, 43, 44, 45, 46, 47, 48, 49, 53")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -55,6 +55,7 @@ pub enum Out {
     #[prost(message,tag="14")] Variable(Variable),
     #[prost(message, tag = "20")] Query(space::Query),
     #[prost(message, tag = "21")] Pong(Empty),
+    #[prost(message,tag="23")] AskPosition(AskPosition),
     #[prost(message,tag="24")] MapEdit(crate::mapedit::Edit),
     #[prost(message, tag = "25")] AddFilter(space::Filter),
     #[prost(message, tag = "26")] RemoveFilter(space::Filter),
@@ -64,6 +65,8 @@ pub enum Out {
     #[prost(message,tag="45")] MatrixLeave(space::Name),
     #[prost(message,tag="46")] SetAreaVariable(AreaVariable),
     #[prost(message,tag="47")] Back(space::BackOut),
+    #[prost(message,tag="48")] MeetingRequest(MeetingRequest),
+    #[prost(message,tag="49")] MeetingResponse(MeetingResponse),
     #[prost(message,tag="53")] Entity(EntityMessage),
 }
 
@@ -74,7 +77,7 @@ pub struct Inbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Server {
-    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 12, 13, 15, 20, 21, 22, 23, 24, 26, 28, 31, 32, 33, 34, 41, 42")] pub kind: Option<In>,
+    #[prost(oneof = "In", tags = "1, 2, 3, 4, 10, 12, 13, 15, 20, 21, 22, 23, 24, 26, 28, 31, 32, 33, 34, 37, 38, 39, 40, 41, 42")] pub kind: Option<In>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum In {
@@ -97,8 +100,41 @@ pub enum In {
     #[prost(message, tag = "31")] MoveTo(MoveTo),
     #[prost(message, tag = "33")] JoinSpace(space::Request),
     #[prost(message, tag = "34")] LeaveSpace(space::Name),
+    #[prost(message,tag="37")] MeetingRequestReceived(MeetingRequestReceived),
+    #[prost(message,tag="38")] MeetingResponseReceived(MeetingResponseReceived),
+    #[prost(message,tag="39")] MeetingLimit(Empty),
+    #[prost(message,tag="40")] MeetingClosed(Empty),
     #[prost(message, tag = "41")] Duplicate(Empty),
     #[prost(message, tag = "42")] Closed(Empty),
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct AskPosition{
+    #[prost(string,tag="1")] pub user_identifier:String,
+    #[prost(string,tag="2")] pub play_uri:String,
+    #[prost(int32,tag="3")] pub ask_type:i32,
+    #[prost(int32,optional,tag="4")] pub user_id:Option<i32>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct MeetingRequest{
+    #[prost(string,tag="1")] pub receiver_user_uuid:String,
+    #[prost(int32,optional,tag="2")] pub receiver_user_id:Option<i32>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct MeetingRequestReceived{
+    #[prost(string,tag="1")] pub sender_user_uuid:String,
+    #[prost(string,tag="2")] pub sender_play_uri:String,
+    #[prost(string,tag="3")] pub sender_name:String,
+    #[prost(int32,optional,tag="4")] pub sender_user_id:Option<i32>,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct MeetingResponse{
+    #[prost(bool,tag="1")] pub accept:bool,
+    #[prost(string,tag="2")] pub request_sender_user_uuid:String,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct MeetingResponseReceived{
+    #[prost(bool,tag="1")] pub accepted:bool,
+    #[prost(string,tag="2")] pub responder_name:String,
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Joined {

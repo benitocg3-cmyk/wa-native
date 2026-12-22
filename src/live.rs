@@ -23,6 +23,7 @@ pub enum Update {
     MeetingPatch(crate::meeting::Patch),MeetingResult(String,u64,bool),
     End(String),
     CompanionSaved(Result<(),String>),
+    MeetingInvite(MeetingRequestReceived),MeetingInviteResponse(MeetingResponseReceived),MeetingInviteLimit,MeetingInviteClosed,
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
@@ -41,6 +42,7 @@ pub fn retryable(reason:&str)->bool{
 pub enum Command {
     ReadyJoin(Option<Position>),
     LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
+    MeetingInvite(MeetingRequest),MeetingAnswer{accept:bool,request:MeetingRequestReceived},
     EntitySound{id:String,url:String},
     FileToken(u64),
     Recording{request:u64,query:crate::recordings::Request},
@@ -380,6 +382,13 @@ async fn run(
                         let (leader,follower)=match leader{Some(id) if id>0&&id!=local_id=>(id,local_id),None=>(local_id,0),_=>continue};
                         outgoing.push(Out::FollowAbort(FollowLink{leader,follower}));
                     }
+                    Command::MeetingInvite(request) if local_id>0&&crate::invitations::valid_uuid(&request.receiver_user_uuid)&&request.receiver_user_id!=Some(local_id)=>{
+                        outgoing.push(Out::MeetingRequest(request));
+                    }
+                    Command::MeetingAnswer{accept,request} if local_id>0&&crate::invitations::valid_uuid(&request.sender_user_uuid)&&crate::invitations::valid_room(&request.sender_play_uri)=>{
+                        outgoing.push(Out::MeetingResponse(MeetingResponse{accept,request_sender_user_uuid:request.sender_user_uuid.clone()}));
+                        if accept{outgoing.push(Out::AskPosition(AskPosition{user_identifier:request.sender_user_uuid,play_uri:request.sender_play_uri,ask_type:0,user_id:request.sender_user_id}));}
+                    }
                     Command::Chat{room,text,quote} if !text.trim().is_empty() && text.len()<=16_000=>{
                         if let Some(self_id)=spaces.active(&room){
                             let chat=space::Chat{text, textures:local_textures.clone(),sender_name:Some(name.clone()),id:Some(Uuid::new_v4().to_string()),quote};
@@ -554,6 +563,10 @@ async fn run(
                             Some(In::FollowRequest(msg)) if joined=>notify(tx,ctx,Update::FollowRequest(msg))?,
                             Some(In::FollowConfirm(msg)) if joined=>notify(tx,ctx,Update::FollowConfirm(msg))?,
                             Some(In::FollowAbort(msg)) if joined=>notify(tx,ctx,Update::FollowAbort(msg))?,
+                            Some(In::MeetingRequestReceived(msg)) if joined=>notify(tx,ctx,Update::MeetingInvite(msg))?,
+                            Some(In::MeetingResponseReceived(mut msg)) if joined=>{msg.responder_name=short_message(&msg.responder_name,80);notify(tx,ctx,Update::MeetingInviteResponse(msg))?;}
+                            Some(In::MeetingLimit(_)) if joined=>notify(tx,ctx,Update::MeetingInviteLimit)?,
+                            Some(In::MeetingClosed(_)) if joined=>notify(tx,ctx,Update::MeetingInviteClosed)?,
                             Some(In::Announcement(mut msg))=>{
                                 msg.text=short_message(&msg.text,2048);
                                 msg.sender=short_message(&msg.sender,120);

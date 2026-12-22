@@ -103,3 +103,7 @@ Lors d’une modification explicite du profil, le client enregistre le nom et le
 ### Compagnons
 
 Les compagnons associés au compte sont restaurés eux aussi. Le profil et l’écran de connexion proposent un sélecteur natif facultatif (neuf vignettes par page), y compris le retrait du compagnon. Les identifiants sont transmis au pusher et les compagnons confirmés par le protocole suivent les avatars locaux et distants. Les textures réutilisent le cache borné existant ; aucune ressource compagnon n’est préchargée. La persistance serveur utilise `save-companion-texture` si la capacité correspondante est déclarée.
+
+### Invitations de réunion et attention du bureau
+
+Depuis la fiche d’un participant, tu peux lui demander de te rejoindre. Le destinataire dispose d’une notification native avec acceptation/refus ; l’acceptation envoie une demande de position au serveur, sans activer les périphériques média. Les réponses et limites du serveur sont affichées. L’annuaire propose aussi la demande si le contact est présent dans la salle (les invitations inter-salons dépendent du serveur). La barre des tâches ou le dock peut signaler les nouvelles invitations et les nouveaux non-lus quand la fenêtre est inactive, sans envoyer le texte des conversations au système. Ce signal est désactivable.

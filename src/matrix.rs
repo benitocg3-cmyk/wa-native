@@ -317,6 +317,7 @@ pub struct MatrixUi{
     worker:Option<Worker>,
     pub user:Option<String>,
     rooms:Vec<RoomInfo>,
+    rooms_seen:bool,attention_pending:bool,
     selected:Option<String>,
     messages:BTreeMap<String,VecDeque<Line>>,
     pagination:BTreeMap<String,Option<String>>,
@@ -340,6 +341,7 @@ impl MatrixUi{
     pub fn clear(&mut self){*self=Self::default();}
     pub fn connected(&self)->bool{self.worker.is_some()}
     pub fn unread(&self)->u32{self.rooms.iter().map(|r|if r.invited{1}else{r.unread}).sum::<u32>().min(999)}
+    pub fn take_attention(&mut self)->bool{std::mem::take(&mut self.attention_pending)}
     pub fn note(&mut self,note:String){self.status=note;}
     pub fn poll(&mut self,ctx:&egui::Context){
         if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.recovery_open=false;self.recovery_key=Zeroizing::default();self.stop_typing();}
@@ -354,6 +356,13 @@ impl MatrixUi{
             match update{
                 Update::LoggedIn(user)=>{self.user=Some(user);self.status="Matrix connecté".into();}
                 Update::Rooms(rooms)=>{
+                    // Initial synchronization and history are not notifications.
+                    if self.rooms_seen&&rooms.iter().any(|room|{
+                        let old=self.rooms.iter().find(|r|r.id==room.id);
+                        room.invited&&old.is_none_or(|r|!r.invited)
+                            || (!room.invited&&old.is_some_and(|r|room.unread>r.unread||room.mentions>r.mentions))
+                    }){self.attention_pending=true;}
+                    self.rooms_seen=true;
                     self.messages.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.relations.retain(|id,_|rooms.iter().any(|r|&r.id==id));
                     self.pagination.retain(|id,_|rooms.iter().any(|r|&r.id==id));

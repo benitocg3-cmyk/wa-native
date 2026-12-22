@@ -65,7 +65,7 @@ pub struct Directory{
     pending:Option<(u64,Instant)>,sequence:u64,status:String,
     fetch_rooms:bool,fetch_member:Option<String>,
 }
-pub enum Action{Travel(String),Chat(String)}
+pub enum Action{Travel(String),Chat(String),Invite(String)}
 impl Directory{
     pub fn open_rooms(&mut self){self.visible=true;self.rooms_tab=true;if self.rooms.is_empty(){self.fetch_rooms=true;}}
     pub fn open_member(&mut self,id:String){self.visible=true;self.rooms_tab=false;self.member=None;self.fetch_member=Some(id);}
@@ -133,6 +133,7 @@ impl Directory{
                     ui.group(|ui|{
                         ui.strong(m.name.as_deref().unwrap_or("Contact"));
                         if let Some(url)=&m.card{if ui.button("Carte de visite").clicked(){card=Some(url.clone());}}
+                        if ui.button("Inviter à rejoindre (dans la salle)").clicked(){action=Some(Action::Invite(m.id.clone()));}
                         if chat{if let Some(id)=&m.chat_id{if ui.button("Message privé").clicked(){action=Some(Action::Chat(id.clone()));}}}
                         if ui.small_button("Retour aux résultats").clicked(){back=true;}
                     });

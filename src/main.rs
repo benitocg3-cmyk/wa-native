@@ -30,6 +30,7 @@ mod zone_features;
 mod desktop;
 mod avatar_ui;
 mod companion;
+mod invitations;
 mod icons;
 mod meeting;
 mod activities;
@@ -75,6 +76,7 @@ struct NativeApp {
     companion_texture:Option<protocol::CharacterTexture>,
     companion_dirty:bool,
     meetings:meeting::Meetings,
+    invitations:invitations::Invitations,
     recordings:recordings::Library,
     preferences:preferences::Preferences,
     features:desktop::Features,
@@ -156,7 +158,7 @@ impl NativeApp {
         let initial_room=preferences.rooms.first().map(|r|r.url.clone()).unwrap_or_default();
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
-            shell:desktop::Shell::default(),avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
+            shell:desktop::Shell::new(),avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),invitations:invitations::Invitations::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,account_avatar:None,use_account_avatar:false,account_name:None,profile_caps:network::ProfileCapabilities::default(),save_profile_on_join:false,profile_save_pending:None,profile_notice:String::new(),desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
@@ -386,7 +388,7 @@ impl NativeApp {
     fn disconnect(&mut self) {
         self.save_profile_on_join=false;
         self.session = None;
-        self.shell.leave();self.matrix.visible=false;self.meetings=meeting::Meetings::default();self.recordings.clear();
+        self.shell.leave();self.invitations.clear();self.matrix.visible=false;self.meetings=meeting::Meetings::default();self.recordings.clear();
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
         self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();self.files.clear();
         self.joined = false;
@@ -507,7 +509,7 @@ impl NativeApp {
                         }
                     }
                     Ok(live::Update::Leave(id)) => {
-                        self.peers.remove(&id);self.followers.remove(id);self.social.speech.remove(&id);self.social.emotes.remove(&id);self.presence.leave(id);
+                        self.peers.remove(&id);self.followers.remove(id);self.invitations.peer_left(id);self.social.speech.remove(&id);self.social.emotes.remove(&id);self.presence.leave(id);
                         if self.presence.leader==Some(id){
                             self.presence.stop_follow(session);
                             if self.walk_path.as_ref().is_some_and(|w|w.following){self.walk_path=None;}
@@ -517,6 +519,10 @@ impl NativeApp {
                     Ok(live::Update::GroupMembers(group))=>self.presence.members(group),
                     Ok(live::Update::GroupGone(id))=>self.presence.group_gone(id),
                     Ok(live::Update::FollowRequest(request))=>self.presence.receive_invite(request,self.social.self_id,Instant::now()),
+                    Ok(live::Update::MeetingInvite(request))=>{if self.invitations.receive(request){self.shell.alert(ctx);}},
+                    Ok(live::Update::MeetingInviteResponse(response))=>self.invitations.result(response),
+                    Ok(live::Update::MeetingInviteLimit)=>self.invitations.limit(),
+                    Ok(live::Update::MeetingInviteClosed)=>self.invitations.close_incoming(),
                     Ok(live::Update::FollowConfirm(link))=>self.presence.confirmed(link,self.social.self_id),
                     Ok(live::Update::FollowAbort(link))=>{
                         self.presence.aborted(link,self.social.self_id);
@@ -554,7 +560,10 @@ impl NativeApp {
                     Ok(live::Update::SpaceUsers(users))=>self.social.users(users),
                     Ok(live::Update::SpaceUser(user))=>self.social.user(user),
                     Ok(live::Update::SpaceUserLeft(user))=>{self.meetings.user_left(&user.name,&user.id);self.social.removed(user);},
-                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);self.meetings.public(&event);if self.features.chat{self.social.event(event);}},
+                    Ok(live::Update::SpaceEvent(event))=>{self.media.public(&event);self.meetings.public(&event);if self.features.chat{
+                        let unread=self.social.unread();self.social.event(event);
+                        if self.social.unread()>unread{self.shell.alert(ctx);}
+                    }},
                     Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
                     Ok(live::Update::IceServers(servers))=>self.media.ice(servers),
                     Ok(live::Update::Details(update))=>{
@@ -937,16 +946,18 @@ impl NativeApp {
         let Some(peer)=self.peers.get(&id).filter(|_|self.features.people)else{self.shell.peer=None;return;};
         let name=peer.name.chars().take(80).collect::<String>();
         let availability=peer.availability;let position=peer.position;let chat=peer.chat_id.clone();let uuid=peer.user_uuid.clone();let card=peer.visit_card_url.clone();
-        let mut open=true;let mut go=false;let mut direct=false;let mut detail=false;let mut visit=false;
+        let mut open=true;let mut go=false;let mut direct=false;let mut detail=false;let mut visit=false;let mut invite=false;
         egui::Window::new(name).id(egui::Id::new("participant-card")).open(&mut open).collapsible(false).default_width(240.).show(ctx,|ui|{
             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(availability));ui.label(social::availability(availability));});
             go=ui.add_enabled(position.is_some(),egui::Button::new("Aller vers cette personne")).clicked();
+            if invitations::valid_uuid(&uuid){invite=ui.button("Inviter à me rejoindre").clicked();}
             if !card.is_empty(){visit=ui.button("Carte de visite").clicked();}
             if self.account_connected&&!uuid.is_empty(){detail=ui.button("Fiche dans l’annuaire").clicked();}
             if self.features.chat&&self.features.matrix&&self.matrix.user.is_some()&&chat.is_some(){
                 direct=ui.button("Envoyer un message privé").clicked();
             }
         });
+        if invite{if let Some(session)=&self.session{self.invitations.request(uuid.clone(),Some(id),session);}open=false;}
         if visit{if let Ok(url)=network::validated_url(&card){if let Err(e)=auth::launch(&url){self.status=e;}}}
         if detail{self.directory.open_member(uuid);open=false;}
         if go{if let Some(p)=position{self.click_walk((p.x as f32,p.y as f32),ctx);}open=false;}
@@ -970,6 +981,7 @@ impl NativeApp {
                 self.map_audio.ui(ui);
                 ui.separator();
                 ui.heading("Préférences locales");
+                ui.checkbox(&mut self.shell.attention,"Signaler les nouveaux messages et invitations quand la fenêtre est inactive");
                 let mut remember=self.preferences.remember;
                 if ui.checkbox(&mut remember,"Mémoriser les salles, le nom et les avatars sur cet appareil").changed(){
                     self.shell.preferences_notice.clear();
@@ -1332,6 +1344,7 @@ impl eframe::App for NativeApp {
             else{ctx.request_repaint_after(at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)));}
         }
         self.matrix.poll(ctx);
+        if self.matrix.take_attention()&&self.features.chat&&self.features.matrix{self.shell.alert(ctx);}
         if let Some(session)=&self.session{
             if self.joined{
                 self.social.update(ctx,session);
@@ -1555,12 +1568,14 @@ impl eframe::App for NativeApp {
         if let Some(action)=directory_action{match action{
             directory::Action::Travel(target)=>{self.teleport=Some(target);},
             directory::Action::Chat(user)=>{self.matrix.direct(user);self.social.visible=false;self.shell.people=false;}
+            directory::Action::Invite(uuid)=>{if self.account_uuid.as_ref()!=Some(&uuid){if let Some(session)=&self.session{self.invitations.request(uuid,None,session);}}}
         }}
         if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);if self.account_connected{self.recordings.ui(ctx,session);}}}
         self.desktop_settings(ctx,&scenario);
         self.object_panel(ctx);
         if self.joined{
             self.peer_window(ctx);
+            if let Some(session)=&self.session{self.invitations.ui(ctx,session);}
             self.files.ui(ctx);
             if let Some(target)=self.zone_controls.search(ctx,&self.scene,&self.world,self.player){self.click_walk(target,ctx);}
         }
