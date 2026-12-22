@@ -206,9 +206,16 @@ fn peer(device:&Device,config:&RtcConfiguration,key:&Key,connection:String,name:
     if initiator{match pc.create_data_channel(&uuid::Uuid::new_v4().to_string(),DataChannelInit::default()){Ok(c)=>{watch_channel(&c,key,epoch,callbacks);channels.push(c);},Err(_)=>{pc.close();return Err("Canal WebRTC indisponible.".into());}}}
     Ok(Peer{pc,connection,epoch,remote_session:None,screen_sender,camera_sender,stream_id:stream,remote_camera:None,requested_video_track:None,remote_receiving:false,name,initiator,candidates:vec![],channels,dirty:!initiator&&!key.1&&camera.is_some()})
 }
+// The SDK's legacy defaults set offer_to_receive_* to false (not unset).
+// That turns receive-only transceivers inactive during create_offer, including
+// the very m-line requested by a peer trying to re-enable their camera.
+// Keep inbound video enabled, and audio on ordinary conversation peers only.
+fn offer_options(screen:bool)->OfferOptions{
+    OfferOptions{offer_to_receive_audio:(!screen).into(),offer_to_receive_video:true.into(),..OfferOptions::default()}
+}
 async fn offer(p:&mut Peer,key:&Key,tx:&mpsc::Sender<Update>,ctx:&egui::Context)->Result<()>{
     if p.pc.signaling_state()!=SignalingState::Stable{p.dirty=true;return Ok(());}
-    let desc=p.pc.create_offer(OfferOptions::default()).await.map_err(|_|"Offre WebRTC refusée.")?;
+    let desc=p.pc.create_offer(offer_options(key.1)).await.map_err(|_|"Offre WebRTC refusée.")?;
     let sdp=desc.to_string();
     p.pc.set_local_description(desc).await.map_err(|_|"Description WebRTC refusée.")?;
     send(tx,ctx,key,&p.connection,json!({"type":"offer","sdp":sdp}));p.dirty=false;Ok(())
@@ -556,7 +563,7 @@ mod tests{
     async fn camera_sender_can_be_removed_and_readded_without_closing_peer(){
         use super::*;
         async fn exchange(a:&PeerConnection,b:&PeerConnection){
-            let offer=a.create_offer(OfferOptions::default()).await.unwrap();let sdp=offer.to_string();
+            let offer=a.create_offer(offer_options(false)).await.unwrap();let sdp=offer.to_string();
             a.set_local_description(offer).await.unwrap();b.set_remote_description(SessionDescription::parse(&sdp,SdpType::Offer).unwrap()).await.unwrap();
             let answer=b.create_answer(AnswerOptions::default()).await.unwrap();let sdp=answer.to_string();
             b.set_local_description(answer).await.unwrap();a.set_remote_description(SessionDescription::parse(&sdp,SdpType::Answer).unwrap()).await.unwrap();
@@ -587,7 +594,7 @@ mod tests{
                     }
                     exchange(&other,&p.pc).await;
                 }
-                assert!(receives(&other),"camera not negotiated; initiator={initiator} cycle={i}");
+                assert!(receives(&other),"camera not negotiated; initiator={initiator} cycle={i}; offerer={:?}; answerer={:?}",other.transceivers().iter().map(|t|(t.mid(),t.direction(),t.current_direction())).collect::<Vec<_>>(),p.pc.transceivers().iter().map(|t|(t.mid(),t.direction(),t.current_direction())).collect::<Vec<_>>());
                 assert!(change_camera_sender(&mut p,None).unwrap());
                 assert!(p.camera_sender.is_none());assert!(!change_camera_sender(&mut p,None).unwrap());
                 if initiator{exchange(&p.pc,&other).await;}else{exchange(&other,&p.pc).await;}
