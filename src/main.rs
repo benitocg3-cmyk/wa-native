@@ -992,9 +992,9 @@ impl NativeApp {
         egui::TopBottomPanel::top("desktop_action_bar").show(ctx,|ui|{
             if ui.available_width()>=940.{
                 ui.columns(3,|columns|{
-                    columns[0].horizontal(|ui|self.action_left(ui));
-                    columns[1].with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Center),|ui|self.action_center(ui));
-                    columns[2].with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|self.action_right(ui,ctx));
+                    desktop::action_group(&mut columns[0],egui::Layout::left_to_right(egui::Align::Center),|ui|self.action_left(ui));
+                    desktop::action_group(&mut columns[1],egui::Layout::left_to_right(egui::Align::Center),|ui|{ui.add_space((ui.available_width()-280.).max(0.)/2.);self.action_center(ui);});
+                    desktop::action_group(&mut columns[2],egui::Layout::right_to_left(egui::Align::Center),|ui|self.action_right(ui,ctx));
                 });
             }else{
                 ui.horizontal_wrapped(|ui|{

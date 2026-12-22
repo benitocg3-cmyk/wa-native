@@ -44,6 +44,12 @@ impl Features{
         Self{chat:chat.unwrap_or(true),matrix:matrix.unwrap_or(true),people:people.unwrap_or(true),say:say.unwrap_or(true),upload:true,recording:false,force_name:false,report:false}
     }
 }
+/// Reserve only one toolbar row: a full-height child with vertical centring
+/// would otherwise pull the controls and the top panel down into the map.
+pub fn action_group<R>(ui:&mut egui::Ui,layout:egui::Layout,contents:impl FnOnce(&mut egui::Ui)->R)->egui::InnerResponse<R>{
+    let width=ui.available_width();
+    ui.allocate_ui_with_layout(egui::vec2(width,40.),layout,contents)
+}
 #[derive(Default)]
 pub struct Shell{
     pub settings:bool,pub actions:bool,pub action_prompted:bool,pub people:bool,pub people_query:String,pub peer:Option<i32>,pub fullscreen:bool,
@@ -89,6 +95,19 @@ impl Shell{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn toolbar_stays_compact_in_tall_windows(){
+        let ctx=egui::Context::default();
+        let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1440.,1000.))),..Default::default()},|ctx|{
+            let bar=egui::TopBottomPanel::top("test-action-bar").show(ctx,|ui|{
+                ui.columns(3,|columns|{
+                    action_group(&mut columns[0],egui::Layout::left_to_right(egui::Align::Center),|ui|{let _=ui.button("Chat");});
+                    action_group(&mut columns[1],egui::Layout::left_to_right(egui::Align::Center),|ui|{let _=ui.button("Micro");});
+                    action_group(&mut columns[2],egui::Layout::right_to_left(egui::Align::Center),|ui|{let _=ui.button("Profil");});
+                });
+            });
+            assert!(bar.response.rect.height()<80.,"the map should not be displaced by the toolbar");
+        });
+    }
     #[test]fn invite_does_not_copy_secrets(){
         assert_eq!(invitation("https://play.example.org/@/org/world/room?token=secret#moveTo=x").as_deref(),Some("https://play.example.org/@/org/world/room"));
         assert!(invitation("https://user:pass@play.example.org/room").is_none());

@@ -124,7 +124,7 @@ Les choix explicites de profil suivent désormais l’ordre de l’application w
 
 ### Réglages et vidéo native
 
-- Réglages enregistrés automatiquement : périphériques audio par nom, indice caméra, écoute automatique, volume et activation des sons de carte, zoom, notifications et sonnerie. Les anciens fichiers restent lisibles.
-- L’aperçu local utilise la capture déjà ouverte, en miroir uniquement côté local. Les caméras et partages peuvent être agrandis dans une fenêtre redimensionnable ou maximisée ; un seul flux distant sélectionné peut demander une qualité supérieure (jusqu’à 720p), les vignettes restent légères. Les états micro/caméra proviennent des messages Space ; les personnes sans vidéo ont une tuile dédiée.
-- Les pseudos sont affichés sur un fond contrasté avec un indicateur de disponibilité. Les boutons média ont des icônes avec états actifs/coupés. Le nombre de décodages distants demeure limité à quatre ; les aperçus locaux n’ajoutent aucun encodeur ni appareil de capture.
+- Réglages enregistrés automatiquement : périphériques audio par nom, indice caméra, résolutions vidéo d’émission et de réception, écoute automatique, volume et activation des sons de carte, zoom, notifications et sonnerie. Les anciens fichiers restent lisibles.
+- L’aperçu local utilise la capture déjà ouverte, en miroir uniquement côté local. Les caméras et partages peuvent être agrandis dans une fenêtre redimensionnable ou maximisée ; un seul flux distant sélectionné peut demander une qualité supérieure (jusqu’à 2160p selon les réglages et la source), les vignettes restent légères. Les états micro/caméra proviennent des messages Space ; les personnes sans vidéo ont une tuile dédiée.
+- Les pseudos sont affichés sur un fond contrasté avec un indicateur de disponibilité. Les boutons média ont des icônes avec états actifs/coupés. Le nombre de décodages distants est limité à quatre caméras et quatre écrans ; les aperçus locaux n’ajoutent aucun encodeur ni appareil de capture.
 - La reconnexion rapide requiert un coffre système disponible et une session WA encore valide. Une nouvelle authentification complète reste disponible.

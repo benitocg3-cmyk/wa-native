@@ -616,7 +616,7 @@ impl MediaUi{
             if self.worker.is_none(){
                 let options:Vec<_>=self.desired.keys().filter(|room|self.available(room).is_some()).cloned().collect();
                 if self.consent.is_some(){
-                    ui.spinner();if ui.button("Annuler").clicked(){if let Some(room)=self.consent.take(){self.declined.insert(room);}self.restore=None;}
+                    ui.spinner();if crate::icons::compact(ui,crate::icons::Icon::Hangup,false,true,"Annuler la connexion média"){if let Some(room)=self.consent.take(){self.declined.insert(room);}self.restore=None;}
                 }else if options.len()==1{
                     if crate::icons::compact(ui,crate::icons::Icon::Listen,false,true,"Rejoindre la conversation, micro et caméra coupés"){
                         let room=options[0].clone();self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
@@ -633,7 +633,7 @@ impl MediaUi{
             }else if self.ready&&!self.closing{
                 if crate::icons::compact(ui,crate::icons::Icon::Hangup,false,true,"Arrêter le média et couper tous les périphériques"){self.stop_report(session);}
             }else{
-                ui.spinner();if ui.button("Annuler l’appel").clicked(){self.stop_report(session);}
+                ui.spinner();if crate::icons::compact(ui,crate::icons::Icon::Hangup,false,true,"Annuler l’appel"){self.stop_report(session);}
             }
             let ready=self.ready&&!self.closing;
             let (mic_allowed,cam_allowed,screen_allowed)=self.publish_permissions.unwrap_or((true,true,true));
