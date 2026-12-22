@@ -31,3 +31,7 @@ Le relevé intégré ne mesure pas la VRAM. Aucune télémétrie n'est envoyée.
 Le partage conserve les valeurs sRGB du bureau capturé, sans filtre de luminosité. L’aperçu local utilise directement ces pixels ; la transmission utilise le format SDR I420 compatible WebRTC. Les anciennes préférences de correction sont ignorées.
 
 Dans une conversation, l’activation de la caméra doit attendre la première image capturée. À l’arrêt, le client retire la piste vidéo WebRTC ou dépublie la piste LiveKit, sans interrompre le microphone, puis libère son aperçu. Une nouvelle activation doit recréer une piste vidéo fonctionnelle, y compris si un participant rejoint pendant que la caméra est coupée.
+
+## Qualité adaptative et microphone P2P
+
+En conversation directe, un participant utilisant le client web peut réduire/agrandir sa vignette vidéo sans imposer cette qualité aux autres participants. Le partage et la caméra doivent retrouver une qualité adaptée en grand format, dans la limite de la qualité d'envoi sélectionnée. Masquer complètement une vignette puis la rouvrir ; les autres spectateurs ne doivent pas être interrompus. Couper/rétablir le micro plusieurs fois pendant la vidéo, puis changer de microphone : ni la conversation ni les vidéos ne doivent être interrompues. Arrêter un partage, sélectionner une autre qualité dans les réglages, puis relancer : la nouvelle capture doit respecter cette sélection.

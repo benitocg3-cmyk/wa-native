@@ -2,10 +2,10 @@
 //! Capture starts only on an explicit UI command and stops on drop.
 use livekit::webrtc::{
     desktop_capturer::{DesktopCapturer,DesktopCapturerOptions,DesktopCaptureSourceType,CaptureError},
-    video_frame::{I420Buffer,VideoFrame,VideoRotation},
+    video_frame::{I420Buffer,VideoBuffer,VideoFrame,VideoRotation},
     video_source::{VideoResolution,native::NativeVideoSource},
 };
-use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use crate::preferences::Resolution as Quality;
 use nokhwa::{Camera,pixel_format::RgbFormat,utils::{CameraIndex,CameraFormat,FrameFormat,RequestedFormat,RequestedFormatType,Resolution}};
 
@@ -23,9 +23,12 @@ pub struct Capture{
     pub source:NativeVideoSource,
     stop:Arc<AtomicBool>,
     pub alive:Arc<AtomicBool>,
+    dimensions:Arc<AtomicU64>,
 }
 impl Drop for Capture{fn drop(&mut self){self.stop.store(true,Ordering::Release);}}
 impl Capture{
+    /// Dimensions of the most recent published frame, including aspect ratio.
+    pub fn dimensions(&self)->(u32,u32){let packed=self.dimensions.load(Ordering::Acquire);((packed>>32) as u32,packed as u32)}
     pub async fn start_preview(kind:Kind,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>)->Result<Self,String>{
         let screen=matches!(kind,Kind::Screen(..));
         let (width,height)=kind.resolution().dimensions();
@@ -37,15 +40,16 @@ impl Capture{
         let source_worker=source.clone();
         let stop=Arc::new(AtomicBool::new(false));let cancelled=stop.clone();
         let alive=Arc::new(AtomicBool::new(true));let running=alive.clone();
+        let dimensions=Arc::new(AtomicU64::new(0));let frame_size=dimensions.clone();
         let (ready,rx)=tokio::sync::oneshot::channel();
         std::thread::spawn(move||{
             match kind{
-                Kind::Camera(index,quality)=>camera(index,quality,source_worker,cancelled.clone(),ready,preview),
-                Kind::Screen(selection,quality)=>screen_capture(selection,quality,source_worker,cancelled.clone(),ready,preview),
+                Kind::Camera(index,quality)=>camera(index,quality,source_worker,cancelled.clone(),frame_size,ready,preview),
+                Kind::Screen(selection,quality)=>screen_capture(selection,quality,source_worker,cancelled.clone(),frame_size,ready,preview),
             }
             running.store(false,Ordering::Release);
         });
-        let capture=Self{source,stop,alive};
+        let capture=Self{source,stop,alive,dimensions};
         match tokio::time::timeout(Duration::from_secs(30),rx).await{
             Ok(Ok(Ok(())))=>Ok(capture),
             Ok(Ok(Err(e)))=>Err(e),
@@ -53,7 +57,7 @@ impl Capture{
         }
     }
 }
-fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
+fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,frame_size:Arc<AtomicU64>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
     #[cfg(target_os="macos")]
     {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
@@ -85,7 +89,7 @@ fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool
                         }
                     }
                     if stop.load(Ordering::Acquire){break;}
-                    publish(&source,buffer);last=Instant::now();
+                    publish(&source,buffer,&frame_size);last=Instant::now();
                     if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
                 }
             }
@@ -94,7 +98,7 @@ fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool
     let _=camera.stop_stream();
     if let Some(ready)=ready.take(){let _=ready.send(Err("Aucune image de la caméra n’a pu être capturée.".into()));}
 }
-fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
+fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool>,frame_size:Arc<AtomicU64>,ready:tokio::sync::oneshot::Sender<Result<(),String>>,preview:Option<(crate::media::Frames,crate::media::Focus,eframe::egui::Context)>){
     let kind=if selection.as_ref().is_some_and(|s|s.window){DesktopCaptureSourceType::Window}else{DesktopCaptureSourceType::Screen};
     #[cfg(target_os="linux")]
     let kind=if selection.is_none() && std::env::var_os("WAYLAND_DISPLAY").is_some(){DesktopCaptureSourceType::Generic}else{kind};
@@ -129,7 +133,7 @@ fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVide
                         }
                     }
                     if callback_stop.load(Ordering::Acquire){return;}
-                    publish(&source,buffer);
+                    publish(&source,buffer,&frame_size);
                     if let Some(ready)=ready.take(){let _=ready.send(Ok(()));}
                 }
             }
@@ -145,7 +149,8 @@ fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVide
         std::thread::sleep(Duration::from_millis(100));
     }
 }
-fn publish(source:&NativeVideoSource,buffer:I420Buffer){
+fn publish(source:&NativeVideoSource,buffer:I420Buffer,dimensions:&AtomicU64){
+    dimensions.store((u64::from(buffer.width())<<32)|u64::from(buffer.height()),Ordering::Release);
     let mut frame=VideoFrame::new(VideoRotation::VideoRotation0,buffer);
     frame.timestamp_us=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros().min(i64::MAX as u128) as i64;
     source.capture_frame(&frame);
