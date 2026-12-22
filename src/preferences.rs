@@ -1,14 +1,37 @@
-//! Optional local room history. Never serializes authentication, Matrix data,
+//! Optional local room history and pseudonymous avatar preferences. Never serializes authentication, Matrix data,
 //! presence, query strings, media settings, or other session secrets.
 use serde::{Deserialize,Serialize};
 use std::{io::{Read,Write},path::PathBuf};
-const MAX_FILE:u64=16*1024;
+const MAX_FILE:u64=48*1024;
 const MAX_ROOMS:usize=8;
+const MAX_PROFILES:usize=8;
+#[derive(Clone,Debug,Serialize,Deserialize)]
+pub struct AvatarPreference{key:String,ids:Vec<String>}
+impl AvatarPreference{
+    fn valid(&self)->bool{
+        self.key.len()==64&&self.key.bytes().all(|b|b.is_ascii_hexdigit())&&crate::auth::valid_texture_ids(&self.ids)
+    }
+}
+/// Scope the preference to one account and one pusher endpoint (including its
+/// deployment prefix), without writing the account identifier itself to disk.
+fn avatar_key(pusher:&str,uuid:&str)->Option<String>{
+    use sha2::{Digest,Sha256};
+    let mut url=crate::network::validated_url(pusher).ok()?;
+    if url.query().is_some()||url.fragment().is_some()||uuid.is_empty()||uuid.len()>256||uuid.chars().any(char::is_control){return None;}
+    if !url.path().ends_with('/'){let path=format!("{}/",url.path());url.set_path(&path);}
+    let mut hash=Sha256::new();
+    hash.update(b"wa-native-avatar-v1\0");hash.update(url.as_str().as_bytes());hash.update(b"\0");hash.update(uuid.as_bytes());
+    Some(format!("{:x}",hash.finalize()))
+}
+pub fn cached_avatar(profiles:&[AvatarPreference],pusher:&str,uuid:&str)->Option<Vec<String>>{
+    let key=avatar_key(pusher,uuid)?;
+    profiles.iter().find(|p|p.key==key&&p.valid()).map(|p|p.ids.clone())
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq,Eq)]
 pub struct Recent{pub url:String,pub name:String}
 #[derive(Default,Serialize,Deserialize)]
 #[serde(default)]
-pub struct Preferences{pub remember:bool,pub rooms:Vec<Recent>,pub name:String}
+pub struct Preferences{pub remember:bool,pub rooms:Vec<Recent>,pub name:String,pub avatars:Vec<AvatarPreference>}
 impl Preferences{
     pub fn load()->Self{
         let Some(path)=path()else{return Self::default();};
@@ -20,7 +43,8 @@ impl Preferences{
         this.rooms.truncate(MAX_ROOMS);
         for r in &mut this.rooms{r.name=r.name.chars().take(100).collect();}
         this.name=this.name.chars().take(24).collect();
-        if !this.remember{this.rooms.clear();this.name.clear();}
+        this.avatars.retain(AvatarPreference::valid);this.avatars.truncate(MAX_PROFILES);
+        if !this.remember{this.rooms.clear();this.name.clear();this.avatars.clear();}
         this
     }
     pub fn joined(&mut self,room:&str,title:&str,name:&str)->Result<(),String>{
@@ -33,12 +57,19 @@ impl Preferences{
         self.name=name.chars().take(24).collect();
         self.save()
     }
+    pub fn remember_avatar(&mut self,pusher:&str,uuid:&str,ids:&[String])->Result<(),String>{
+        if !self.remember||!crate::auth::valid_texture_ids(ids){return Ok(());}
+        let Some(key)=avatar_key(pusher,uuid)else{return Ok(());};
+        if self.avatars.iter().any(|p|p.key==key&&p.ids.as_slice()==ids){return Ok(());}
+        self.avatars.retain(|p|p.key!=key);self.avatars.insert(0,AvatarPreference{key,ids:ids.to_vec()});self.avatars.truncate(MAX_PROFILES);
+        self.save()
+    }
     pub fn toggle(&mut self,remember:bool)->Result<(),String>{
-        self.remember=remember;if !remember{self.rooms.clear();self.name.clear();}
+        self.remember=remember;if !remember{self.rooms.clear();self.name.clear();self.avatars.clear();}
         self.save()
     }
     pub fn forget(&mut self)->Result<(),String>{
-        self.rooms.clear();self.name.clear();self.save()
+        self.rooms.clear();self.name.clear();self.avatars.clear();self.save()
     }
     fn save(&self)->Result<(),String>{
         let path=path().ok_or("Dossier de préférences indisponible.")?;
@@ -74,6 +105,15 @@ fn safe_room(value:&str)->Option<String>{
 }
 #[cfg(test)]
 mod tests{
+    #[test]fn avatar_preference_is_scoped_and_contains_no_raw_account_id(){
+        let ids=vec!["private-avatar".to_owned()];
+        let p=super::AvatarPreference{key:super::avatar_key("https://a.example/pusher","alice@example.org").unwrap(),ids:ids.clone()};
+        assert!(p.valid());
+        assert!(!serde_json::to_string(&p).unwrap().contains("alice@example.org"));
+        assert_eq!(super::cached_avatar(std::slice::from_ref(&p),"https://a.example/pusher/","alice@example.org"),Some(ids));
+        assert!(super::cached_avatar(std::slice::from_ref(&p),"https://a.example/pusher","bob@example.org").is_none());
+        assert!(super::cached_avatar(&[p],"https://b.example/pusher","alice@example.org").is_none());
+    }
     #[test]fn no_identity_or_token_urls_in_history(){
         assert_eq!(super::safe_room("https://play.example.org/@/org/world/room").as_deref(),Some("https://play.example.org/@/org/world/room"));
         for bad in ["https://play.example.org/@/org/world/room?token=abc","https://play.example.org/@/org/world/room#secret","https://user:pass@play.example.org/@/world/room","https://play.example.org/login"]{assert!(super::safe_room(bad).is_none());}

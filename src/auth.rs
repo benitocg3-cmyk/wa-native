@@ -13,7 +13,7 @@ pub struct Identity { pub token: String, pub room: String, pub pusher: String }
 struct Exchange { token: String, target_url: String }
 pub struct MatrixLogin { pub server:Url, pub token:String, pub expected_user:Option<String> }
 pub struct SignIn { pub identity:Identity,pub user_uuid:Option<String>,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String>,
-    pub avatar:Option<Vec<String>>,pub username:Option<String> }
+    pub avatar:Option<Vec<String>>,pub username:Option<String>,pub profile_caps:network::ProfileCapabilities }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Me {
@@ -46,6 +46,38 @@ impl Me {
 }
 pub(crate) fn valid_texture_id(id:&str)->bool{
     !id.is_empty()&&id.len()<=256&&!id.chars().any(char::is_control)
+}
+pub(crate) fn valid_texture_ids(ids:&[String])->bool{
+    !ids.is_empty()&&ids.len()<=6&&ids.iter().enumerate().all(|(i,id)|valid_texture_id(id)&&!ids[..i].contains(id))
+}
+fn lookup_account(client:&reqwest::blocking::Client,identity:&Identity,local_ids:&[String])->Option<Me>{
+    let mut target=network::endpoint(&identity.pusher,"me").ok()?;
+    {
+        let mut query=target.query_pairs_mut();
+        query.append_pair("token",&identity.token).append_pair("playUri",&identity.room);
+        for id in local_ids {query.append_pair("localStorageCharacterTextureIds[]",id);}
+    }
+    serde_json::from_slice(&network::bytes(client.get(target).send().ok()?).ok()?).ok()
+}
+/// Save only explicit changes after a successful server join, with the same
+/// authenticated pusher endpoint and the original API capability contract.
+pub fn save_profile(identity:Identity,name:Option<String>,ids:Option<Vec<String>>)->Result<(),String>{
+    let client=network::http_client()?;
+    let post=|route:&str,body:serde_json::Value|->Result<(),String>{
+        let target=network::endpoint(&identity.pusher,route)?;
+        let response=client.post(target).header("Authorization",identity.token.as_str()).json(&body).send()
+            .map_err(|_|"Sauvegarde du profil inaccessible.".to_owned())?;
+        if !response.status().is_success(){return Err(format!("Sauvegarde du profil refusée (HTTP {}).",response.status().as_u16()));}
+        Ok(())
+    };
+    let mut errors=Vec::new();
+    if let Some(name)=name.filter(|s|!s.trim().is_empty()&&s.chars().count()<=24&&!s.chars().any(char::is_control)){
+        if let Err(e)=post("save-name",serde_json::json!({"roomUrl":identity.room,"name":name})){errors.push(e);}
+    }
+    if let Some(ids)=ids.filter(|ids|valid_texture_ids(ids)){
+        if let Err(e)=post("save-textures",serde_json::json!({"roomUrl":identity.room,"textures":ids})){errors.push(e);}
+    }
+    if errors.is_empty(){Ok(())}else{Err(errors.join(" "))}
 }
 struct Callback { code:String,matrix_token:Option<String> }
 
@@ -82,7 +114,7 @@ fn callback(target: &str, path: &str, state: &str, origin: &Url) -> Result<Callb
     let matrix_token=params.get("matrixLoginToken").filter(|c|!c.is_empty() && c.len()<=4096).map(|c|c.to_string());
     Ok(Callback{code:code.to_string(),matrix_token})
 }
-pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Result<SignIn, String> {
+pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>, local_profiles:Vec<crate::preferences::AvatarPreference>) -> Result<SignIn, String> {
     let room = network::validated_url(room)?;
     if room.query().is_some() || room.fragment().is_some() { return Err("URL de salon sans paramètres requise.".into()); }
     let client = network::http_client()?;
@@ -140,10 +172,20 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
     let mut matrix_notice=None;
     let mut avatar=None;let mut username=None;
     // The account lookup resolves the trusted Matrix homeserver and refreshes the WA token.
-    let mut me_url=network::endpoint(&identity.pusher,"me")?;
-    me_url.query_pairs_mut().append_pair("token",&identity.token).append_pair("playUri",&identity.room);
-    let me=client.get(me_url).send().ok().and_then(|r|network::bytes(r).ok()).and_then(|bytes|serde_json::from_slice::<Me>(&bytes).ok());
-    if let Some(me)=me{
+    let me=lookup_account(&client,&identity,&[]);
+    if let Some(mut me)=me{
+        // For standalone/self-hosted instances where /me validates local
+        // rather than server-stored textures, only submit the locally remembered
+        // IDs after the authenticated account UUID has been established.
+        if me.avatar().is_none(){
+            if let Some(ids)=me.user_uuid.as_deref().and_then(|uuid|crate::preferences::cached_avatar(&local_profiles,&identity.pusher,uuid)){
+                let mut refreshed=identity.clone();
+                if let Some(token)=me.auth_token.as_ref().filter(|s|!s.is_empty()&&s.len()<=16384){refreshed.token=token.clone();}
+                if let Some(checked)=lookup_account(&client,&refreshed,&ids){
+                    if checked.user_uuid==me.user_uuid&&checked.avatar().is_some(){me=checked;}
+                }
+            }
+        }
         avatar=me.avatar();username=me.name();
         user_uuid=me.user_uuid.filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control));
         if let Some(token)=me.auth_token.filter(|s|!s.is_empty() && s.len()<=16384){identity.token=token;}
@@ -157,7 +199,8 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
             }
         }
     }else if callback.matrix_token.is_some(){matrix_notice=Some("Identité Matrix inaccessible.".into());}
-    Ok(SignIn{identity,user_uuid,matrix,matrix_notice,avatar,username})
+    let profile_caps=network::profile_capabilities(&client,&target_room);
+    Ok(SignIn{identity,user_uuid,matrix,matrix_notice,avatar,username,profile_caps})
 }
 #[cfg(test)]
 mod tests {

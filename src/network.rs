@@ -109,6 +109,18 @@ fn front_html(client: &Client, room: &Url) -> Option<String> {
     String::from_utf8(bytes(client.get(room.clone()).send().ok()?).ok()?).ok()
 }
 
+#[derive(Clone,Copy,Default)]
+pub struct ProfileCapabilities{pub name:bool,pub textures:bool}
+fn profile_capabilities_from_html(html:&str)->ProfileCapabilities{
+    let value=html.split_once("window.capabilities").and_then(|(_,tail)|tail.trim_start().strip_prefix('='))
+        .and_then(|tail|serde_json::Deserializer::from_str(tail.trim_start()).into_iter::<serde_json::Value>().next()?.ok());
+    let supported=|key:&str|value.as_ref().and_then(|v|v.get(key)).and_then(|v|v.as_str()).is_some_and(|s|s=="v1");
+    ProfileCapabilities{name:supported("api/save-name"),textures:supported("api/save-textures")}
+}
+pub(crate) fn profile_capabilities(client:&Client,room:&Url)->ProfileCapabilities{
+    front_html(client,room).as_deref().map(profile_capabilities_from_html).unwrap_or_default()
+}
+
 pub(crate) fn matrix_server(client:&Client,room:&Url)->Option<String>{
     let data=bytes(client.get(room.clone()).send().ok()?).ok()?;
     let html=String::from_utf8(data).ok()?;
@@ -338,6 +350,13 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_announced_profile_save_capabilities_are_enabled(){
+        let caps=profile_capabilities_from_html(r#"<script>window.capabilities = {"api/save-name":"v1","api/save-textures":"v1"};</script>"#);
+        assert!(caps.name&&caps.textures);
+        let caps=profile_capabilities_from_html(r#"window.capabilities = {"api/save-name":true,"api/save-textures":"unknown"}"#);
+        assert!(!caps.name&&!caps.textures);
+    }
     #[test]
     fn resolves_wam_and_renders_atlas_assets_from_local_fixture() {
         use std::{io::{BufRead, BufReader, Cursor, Write}, net::TcpListener};
