@@ -47,18 +47,25 @@ pub struct VideoSettings{pub receive_camera:Resolution,pub receive_screen:Resolu
 impl Default for VideoSettings{
     fn default()->Self{Self{receive_camera:Resolution::P720,receive_screen:Resolution::P1080,send_camera:Resolution::P480,send_screen:Resolution::P1080}}
 }
+#[derive(Clone,Copy,Debug,Serialize,Deserialize,PartialEq,Eq,Default)]
+pub enum BubbleSound{#[default]Chime,Soft,Off}
+impl BubbleSound{
+    pub const ALL:[Self;3]=[Self::Chime,Self::Soft,Self::Off];
+    pub fn label(self)->&'static str{match self{Self::Chime=>"Carillon",Self::Soft=>"Doux",Self::Off=>"Désactivé"}}
+}
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default)]
 pub struct Settings{
     pub mic:Option<String>,pub speaker:Option<String>,pub camera:u32,pub auto_listen:bool,pub auto_bubbles:bool,
-    pub map_audio:bool,pub map_volume:f32,pub zoom:f32,pub attention:bool,pub invite_sound:bool,pub duplicate_dont_remind:bool,pub video:VideoSettings,
+    pub map_audio:bool,pub map_volume:f32,pub zoom:f32,pub attention:bool,pub invite_sound:bool,pub bubble_sound:BubbleSound,pub notification_volume:f32,pub duplicate_dont_remind:bool,pub video:VideoSettings,
 }
-impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,auto_bubbles:true,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true,duplicate_dont_remind:false,video:VideoSettings::default()}}}
+impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,auto_bubbles:true,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true,bubble_sound:BubbleSound::Chime,notification_volume:0.7,duplicate_dont_remind:false,video:VideoSettings::default()}}}
 impl Settings{
     fn sanitize(&mut self){
         for name in [&mut self.mic,&mut self.speaker]{if name.as_ref().is_some_and(|s|s.is_empty()||s.len()>512||s.chars().any(char::is_control)){*name=None;}}
         self.camera=self.camera.min(15);
         self.map_volume=if self.map_volume.is_finite(){self.map_volume.clamp(0.,1.)}else{1.};
+        self.notification_volume=if self.notification_volume.is_finite(){self.notification_volume.clamp(0.,1.)}else{0.7};
         self.zoom=if self.zoom.is_finite(){self.zoom.clamp(0.5,3.)}else{1.};
     }
 }

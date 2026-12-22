@@ -30,6 +30,7 @@ mod dialog;
 mod property_edit;
 mod zone_features;
 mod desktop;
+mod notifications;
 mod avatar_ui;
 mod companion;
 mod invitations;
@@ -163,7 +164,7 @@ impl NativeApp {
         let preferences=preferences::Preferences::load();
         let initial_room=preferences.rooms.first().map(|r|r.url.clone()).or_else(||preferences.session.as_ref().map(|s|s.room.clone())).unwrap_or_default();
         let initial_settings=preferences.settings.clone();
-        let mut shell=desktop::Shell::new();shell.attention=initial_settings.attention;shell.invite_sound=initial_settings.invite_sound;shell.duplicate_dont_remind=initial_settings.duplicate_dont_remind;
+        let mut shell=desktop::Shell::new();shell.attention=initial_settings.attention;shell.invite_sound=initial_settings.invite_sound;shell.bubble_sound=initial_settings.bubble_sound;shell.notification_volume=initial_settings.notification_volume;shell.duplicate_dont_remind=initial_settings.duplicate_dont_remind;
         let mut media=media::MediaUi::default();media.restore_preferences(&initial_settings);
         let mut map_audio=map_audio::AudioUi::default();map_audio.enabled=initial_settings.map_audio;map_audio.volume=initial_settings.map_volume;
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
@@ -183,7 +184,7 @@ impl NativeApp {
     fn current_settings(&self)->preferences::Settings{
         let mut settings=self.preferences.settings.clone();self.media.preferences(&mut settings);
         settings.map_audio=self.map_audio.enabled;settings.map_volume=self.map_audio.volume;settings.zoom=self.zoom;
-        settings.attention=self.shell.attention;settings.invite_sound=self.shell.invite_sound;settings.duplicate_dont_remind=self.shell.duplicate_dont_remind;settings
+        settings.attention=self.shell.attention;settings.invite_sound=self.shell.invite_sound;settings.bubble_sound=self.shell.bubble_sound;settings.notification_volume=self.shell.notification_volume;settings.duplicate_dont_remind=self.shell.duplicate_dont_remind;settings
     }
     fn autosave_settings(&mut self,ctx:&egui::Context){
         if self.automated_benchmark{return;}
@@ -589,12 +590,18 @@ impl NativeApp {
                     Ok(live::Update::Group(group))=>self.presence.group(group),
                     Ok(live::Update::GroupMembers(group))=>self.presence.members(group),
                     Ok(live::Update::GroupGone(id))=>self.presence.group_gone(id),
-                    Ok(live::Update::FollowRequest(request))=>self.presence.receive_invite(request,self.social.self_id,Instant::now()),
+                    Ok(live::Update::FollowRequest(request))=>{
+                        if self.presence.receive_invite(request,self.social.self_id,Instant::now()){
+                            let status=self.social.zone_status.unwrap_or(self.social.status);
+                            if status!=9{self.shell.alert(ctx);}
+                            if !matches!(status,2|9|10|13){self.shell.ring(self.media.preferred_output());}
+                        }
+                    },
                     Ok(live::Update::MeetingInvite(request))=>{
                         if self.invitations.receive(request){
                             let status=self.social.zone_status.unwrap_or(self.social.status);
                             if status!=9{self.shell.alert(ctx);}
-                            if !matches!(status,2|9|13){self.shell.ring();}
+                            if !matches!(status,2|9|10|13){self.shell.ring(self.media.preferred_output());}
                         }
                     },
                     Ok(live::Update::MeetingInviteResponse(response))=>self.invitations.result(response),
@@ -1197,8 +1204,14 @@ impl NativeApp {
                 self.map_audio.ui(ui);
                 ui.separator();
                 ui.heading("Préférences locales");
-                ui.checkbox(&mut self.shell.attention,"Signaler les nouveaux messages et invitations quand la fenêtre est inactive");
-                ui.checkbox(&mut self.shell.invite_sound,"Son des invitations de réunion");
+                ui.checkbox(&mut self.shell.attention,"Signaler les nouvelles conversations, messages et invitations en arrière-plan");
+                ui.checkbox(&mut self.shell.invite_sound,"Son des invitations");
+                egui::ComboBox::from_id_salt("native-bubble-sound").selected_text(format!("Son des bulles · {}",self.shell.bubble_sound.label())).show_ui(ui,|ui|{
+                    for sound in preferences::BubbleSound::ALL{ui.selectable_value(&mut self.shell.bubble_sound,sound,sound.label());}
+                });
+                ui.add(egui::Slider::new(&mut self.shell.notification_volume,0.0..=1.0).text("Volume des notifications"));
+                if ui.button("Préécouter le son").clicked(){self.shell.notifications.preview(self.shell.bubble_sound,self.shell.notification_volume,self.media.preferred_output());}
+
                 ui.checkbox(&mut self.shell.duplicate_dont_remind,"Ne plus afficher l’avertissement de connexion en double");
                 let mut remember=self.preferences.remember;
                 if ui.checkbox(&mut remember,"Mémoriser les salles, le nom et les avatars sur cet appareil").changed(){
@@ -1583,6 +1596,7 @@ impl eframe::App for NativeApp {
                 self.meetings.tick(ctx);
                 self.zone_controls.tick(ctx);
                 self.desks.tick(ctx,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,session);
+                self.shell.observe_bubbles(ctx,&self.social.rooms,self.social.zone_status.unwrap_or(self.social.status),self.media.preferred_output());
                 self.media.poll(ctx,session,&self.social.rooms,self.social.zone_status.unwrap_or(self.social.status));
                 if let Some(user)=self.matrix.user.clone().filter(|_|self.features.chat&&self.features.matrix){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
@@ -1763,6 +1777,13 @@ impl eframe::App for NativeApp {
         if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);if self.account_connected{self.recordings.ui(ctx,session);}}}
         self.desktop_settings(ctx,&scenario);
         self.duplicate_window(ctx);
+        if self.joined&&self.shell.notifications.ui(ctx){
+            if let Some(session)=&self.session{
+                if self.social.zone_status.is_none()&&session.command(live::Command::Availability(1)).is_ok(){
+                    self.social.status=1;self.media.request_bubble(&self.social.rooms);
+                }
+            }
+        }
         self.autosave_settings(ctx);
         self.object_panel(ctx);
         if self.joined{

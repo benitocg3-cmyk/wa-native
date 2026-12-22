@@ -55,12 +55,12 @@ pub struct Shell{
     pub duplicate:bool,pub duplicate_dont_remind:bool,pub duplicate_checkbox:bool,pub settings:bool,pub actions:bool,pub action_prompted:bool,pub people:bool,pub people_query:String,pub peer:Option<i32>,pub fullscreen:bool,
     pub share_notice:Option<std::time::Instant>,pub show_advanced:bool,pub preferences_notice:String,
     pub attention:bool,last_attention:Option<std::time::Instant>,
-    pub invite_sound:bool,last_ring:Option<std::time::Instant>,
-    ring_busy:std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub invite_sound:bool,pub bubble_sound:crate::preferences::BubbleSound,pub notification_volume:f32,
+    pub notifications:crate::notifications::Notifications,
 }
 impl Shell{
-    pub fn new()->Self{Self{attention:true,invite_sound:true,..Default::default()}}
-    pub fn leave(&mut self){self.duplicate=false;self.duplicate_checkbox=false;self.people=false;self.actions=false;self.action_prompted=false;self.peer=None;self.people_query.clear();self.share_notice=None;}
+    pub fn new()->Self{Self{attention:true,invite_sound:true,notification_volume:0.7,..Default::default()}}
+    pub fn leave(&mut self){self.notifications.clear();self.duplicate=false;self.duplicate_checkbox=false;self.people=false;self.actions=false;self.action_prompted=false;self.peer=None;self.people_query.clear();self.share_notice=None;}
     /// Request standard taskbar/dock attention only for a background window.
     /// No message bodies or personal data are submitted to the OS.
     pub fn alert(&mut self,ctx:&egui::Context){
@@ -69,28 +69,11 @@ impl Shell{
             self.last_attention=Some(now);ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
         }
     }
-    /// A short original two-tone alert. The native output exists only during
-    /// playback, with at most one worker; no microphone or network fetch.
-    pub fn ring(&mut self){
-        use std::{sync::atomic::Ordering,time::{Duration,Instant}};
-        use rodio::{OutputStreamBuilder,Sink,Source,source::SineWave};
-        let now=Instant::now();
-        if !self.invite_sound||self.last_ring.is_some_and(|at|now.saturating_duration_since(at)<Duration::from_secs(5)){return;}
-        if self.ring_busy.swap(true,Ordering::AcqRel){return;}
-        self.last_ring=Some(now);
-        let busy=self.ring_busy.clone();
-        std::thread::spawn(move||{
-            struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
-            impl Drop for Done{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
-            let _done=Done(busy);
-            if let Ok(stream)=OutputStreamBuilder::open_default_stream(){
-                let sink=Sink::connect_new(stream.mixer());
-                sink.append(SineWave::new(660.).take_duration(Duration::from_millis(115)).amplify(0.08));
-                sink.append(SineWave::new(880.).take_duration(Duration::from_millis(145)).amplify(0.07));
-                std::thread::sleep(Duration::from_millis(380));
-            }
-        });
+    pub fn ring(&self,output:Option<&str>){if self.invite_sound{self.notifications.ring(self.notification_volume,output);}}
+    pub fn observe_bubbles(&mut self,ctx:&egui::Context,rooms:&std::collections::BTreeMap<String,crate::space::Conversation>,status:i32,output:Option<&str>){
+        if self.notifications.observe(rooms,status,self.bubble_sound,self.notification_volume,output){self.alert(ctx);}
     }
+
 }
 #[cfg(test)]
 mod tests{

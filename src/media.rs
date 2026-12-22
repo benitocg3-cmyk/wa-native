@@ -481,6 +481,13 @@ impl MediaUi{
     }
     pub fn ice(&mut self,ice:space::IceServers){self.ice=Some(ice);self.ice_failed=false;}
     pub fn ice_failed(&mut self){self.ice_failed=true;self.status="Configuration WebRTC indisponible. Réessaie depuis le bouton d’écoute.".into();}
+    pub fn request_bubble(&mut self,rooms:&BTreeMap<String,space::Conversation>){
+        if self.worker.is_some(){return;}
+        let mut bubbles=rooms.iter().filter(|(_,r)|r.bubble&&!r.users.is_empty());
+        if let Some((room,_))=bubbles.next(){if bubbles.next().is_none(){
+            self.declined.remove(room);self.retry_at=None;self.retry_count=0;self.consent=Some(room.clone());self.restore=None;
+        }}
+    }
     pub fn preferred_output(&self)->Option<&str>{self.preferred_output.as_deref()}
     fn auto_target(&self,rooms:&BTreeMap<String,space::Conversation>,status:i32)->Option<String>{
         // Respect the server's availability state, particularly Busy (manual consent),

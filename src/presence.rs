@@ -92,13 +92,15 @@ impl Presence{
     pub fn local_group(&self,id:i32)->Option<(i32,&Group)>{
         self.groups.iter().find(|(_,g)|g.members.contains(&id)).map(|(id,g)|(*id,g))
     }
-    pub fn receive_invite(&mut self,request:protocol::FollowRequest,own:i32,now:Instant){
-        if request.leader<=0||request.leader==own||self.leading||self.leader.is_some(){return;}
+    pub fn receive_invite(&mut self,request:protocol::FollowRequest,own:i32,now:Instant)->bool{
+        if request.leader<=0||request.leader==own||self.leading||self.leader.is_some(){return false;}
         if self.invites.len()<MAX_INVITES||self.invites.contains_key(&request.leader){
             // Even force-follow requests are surfaced for explicit consent; movement
             // should never be taken over silently by an untrusted map script.
-            self.invites.insert(request.leader,now+REQUEST_TTL);
+            let fresh=self.invites.get(&request.leader).is_none_or(|until|*until<=now);
+            self.invites.insert(request.leader,now+REQUEST_TTL);return fresh;
         }
+        false
     }
     pub fn confirmed(&mut self,link:protocol::FollowLink,own:i32){
         if self.leading&&link.leader==own&&link.follower!=own&&link.follower>0&&self.followers.len()<MAX_MEMBERS{
