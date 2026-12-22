@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 pub struct State{pub mic:bool,pub camera:bool,pub screen:bool}
 pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String,pub(crate) owner:Option<String>,pub(crate) screen_target:Option<String>}
 pub(crate) type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
+pub(crate) type Focus=Arc<Mutex<Option<String>>>;
 pub(crate) enum Command{Peer(p2p::Instruction),Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
 pub(crate) enum Update{Ended,Restart{user:String,connection:Option<String>},Signal{receiver:String,signal:space::WebRtcSignal,screen:bool},Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
 struct Worker{
@@ -21,6 +22,7 @@ struct Worker{
     recv:tokio::sync::mpsc::Receiver<Update>,
     stop:tokio::sync::watch::Sender<bool>,
     frames:Frames,
+    focus:Focus,
     done:Arc<AtomicBool>,
 }
 impl Drop for Worker{fn drop(&mut self){self.stop.send_replace(true);}}
@@ -29,31 +31,31 @@ impl Worker{
         let (send,commands)=tokio::sync::mpsc::channel(24);
         let (tx,recv)=tokio::sync::mpsc::channel(64);
         let (stop,cancel)=tokio::sync::watch::channel(false);
-        let frames=Frames::default();let output=frames.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
+        let frames=Frames::default();let output=frames.clone();let focus=Focus::default();let selected=focus.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
         std::thread::spawn(move||{
             let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .map_err(|_|"Runtime média indisponible.".to_owned())
-                .and_then(|rt|rt.block_on(run(invitation,commands,cancel,output,tx.clone(),ctx.clone())));
+                .and_then(|rt|rt.block_on(run(invitation,commands,cancel,output,selected,tx.clone(),ctx.clone())));
             if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
             emit(&tx,&ctx,Update::State(State::default()));
             emit(&tx,&ctx,Update::Ended);finished.store(true,Ordering::Release);ctx.request_repaint();
         });
-        Self{send,recv,stop,frames,done}
+        Self{send,recv,stop,frames,focus,done}
     }
     fn start_p2p(ice:space::IceServers,ctx:egui::Context)->Self{
         let (send,commands)=tokio::sync::mpsc::channel(160);
         let (tx,recv)=tokio::sync::mpsc::channel(256);
         let (stop,cancel)=tokio::sync::watch::channel(false);
-        let frames=Frames::default();let output=frames.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
+        let frames=Frames::default();let output=frames.clone();let focus=Focus::default();let selected=focus.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
         std::thread::spawn(move||{
             let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .map_err(|_|"Runtime média indisponible.".to_owned())
-                .and_then(|rt|rt.block_on(p2p::run(ice,commands,cancel,output,tx.clone(),ctx.clone())));
+                .and_then(|rt|rt.block_on(p2p::run(ice,commands,cancel,output,selected,tx.clone(),ctx.clone())));
             if let Err(error)=result{emit(&tx,&ctx,Update::Error(error));}
             emit(&tx,&ctx,Update::State(State::default()));
             emit(&tx,&ctx,Update::Ended);finished.store(true,Ordering::Release);ctx.request_repaint();
         });
-        Self{send,recv,stop,frames,done}
+        Self{send,recv,stop,frames,focus,done}
     }
 }
 pub(crate) fn emit(tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context,msg:Update){
@@ -86,7 +88,7 @@ async fn stop_video(room:&Room,publication:&mut Option<VideoPublication>){
     }
 }
 async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc::Receiver<Command>,
-    mut cancel:tokio::sync::watch::Receiver<bool>,frames:Frames,tx:tokio::sync::mpsc::Sender<Update>,ctx:egui::Context)->Result<(),String>{
+    mut cancel:tokio::sync::watch::Receiver<bool>,frames:Frames,focus:Focus,tx:tokio::sync::mpsc::Sender<Update>,ctx:egui::Context)->Result<(),String>{
     let url=validated_server(&invitation.server_url)?;
     if invitation.token.is_empty() || invitation.token.len()>16384{return Err("Invitation média invalide.".into());}
     let audio=PlatformAudio::new().map_err(|_|"Périphériques audio indisponibles.")?;
@@ -108,6 +110,8 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
     let mut screen:Option<VideoPublication>=None;
     let mut remote=BTreeMap::<String,JoinHandle<()>>::new();
     let mut subscriptions=BTreeMap::<String,TrackKind>::new();
+    let mut videos=BTreeMap::<String,RemoteTrackPublication>::new();
+    let mut selected:Option<String>=None;
     let mut tick=tokio::time::interval(Duration::from_millis(500));
     fn subscribe(publi:&RemoteTrackPublication,subscriptions:&mut BTreeMap<String,TrackKind>){
         let key=publi.sid().to_string();let kind=publi.kind();
@@ -123,6 +127,12 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
         tokio::select!{
             _=cancel.changed()=>break,
             _=tick.tick()=>{
+                let wanted=focus.lock().ok().and_then(|f|f.clone());
+                if wanted!=selected{
+                    if let Some(old)=selected.as_ref().and_then(|id|videos.get(id)){old.set_video_quality(VideoQuality::Low);}
+                    if let Some(new)=wanted.as_ref().and_then(|id|videos.get(id)){new.set_video_quality(VideoQuality::High);}
+                    selected=wanted;
+                }
                 if camera.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
                     stop_video(&room,&mut camera).await;state.camera=false;emit(&tx,&ctx,Update::State(state));
                 }
@@ -184,6 +194,9 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         let key=publication.sid().to_string();
                         if remote.len()>=4 || remote.contains_key(&key){continue;}
                         let output=frames.clone();let ctx=ctx.clone();let key2=key.clone();let name=participant.name();
+                        let selected_focus=focus.clone();
+                        if selected.as_ref()==Some(&key){publication.set_video_quality(VideoQuality::High);}
+                        videos.insert(key.clone(),publication.clone());
                         let owner=Some(participant.identity().to_string());let screen_target=(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string());
                         let task=tokio::spawn(async move{
                             let mut stream=NativeVideoStream::new(track.rtc_track());
@@ -192,7 +205,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                                 if last.elapsed()<Duration::from_millis(83){continue;}
                                 let owned;
                                 let i420=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
-                                if let Some((size,rgb))=render_frame(i420,frame.rotation){
+                                if let Some((size,rgb))=render_frame_focused(i420,frame.rotation,is_focused(&selected_focus,&key2)){
                                     if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone(),owner:owner.clone(),screen_target:screen_target.clone()});}
                                     ctx.request_repaint();last=Instant::now();
                                 }
@@ -203,7 +216,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                     RoomEvent::TrackUnsubscribed{publication,..}|RoomEvent::TrackUnpublished{publication,..}=>{
                         let key=publication.sid().to_string();
                         if let Some(task)=remote.remove(&key){task.abort();}
-                        subscriptions.remove(&key);
+                        subscriptions.remove(&key);videos.remove(&key);
                         if let Ok(mut map)=frames.lock(){map.remove(&key);}
                         emit(&tx,&ctx,Update::RemoveVideo(key));
                     }
@@ -221,11 +234,16 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
     let _=tokio::time::timeout(Duration::from_secs(4),room.close()).await;
     Ok(())
 }
+pub(crate) fn is_focused(focus:&Focus,id:&str)->bool{focus.lock().is_ok_and(|f|f.as_deref()==Some(id))}
 pub(crate) fn render_frame(buffer:&I420Buffer,rotation:VideoRotation)->Option<([usize;2],Vec<u8>)>{
+    render_frame_focused(buffer,rotation,false)
+}
+pub(crate) fn render_frame_focused(buffer:&I420Buffer,rotation:VideoRotation,focused:bool)->Option<([usize;2],Vec<u8>)>{
     use livekit::webrtc::video_frame::VideoBuffer;
     let (w,h)=(buffer.width() as usize,buffer.height() as usize);
     if w==0 || h==0 || w>8192 || h>8192{return None;}
-    let factor=(640./w as f64).min(360./h as f64).min(1.);
+    let (max_w,max_h)=if focused{(1280.,720.)}else{(640.,360.)};
+    let factor=(max_w/w as f64).min(max_h/h as f64).min(1.);
     let (dw,dh)=(((w as f64*factor) as usize).max(1),((h as f64*factor) as usize).max(1));
     let rotated=matches!(rotation,VideoRotation::VideoRotation90|VideoRotation::VideoRotation270);
     let (ow,oh)=if rotated{(dh,dw)}else{(dw,dh)};
@@ -434,6 +452,7 @@ impl MediaUi{
     pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session){
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{
+            if let Ok(mut focus)=worker.focus.lock(){if *focus!=self.focused_screen{*focus=self.focused_screen.clone();}}
             for _ in 0..64{match worker.recv.try_recv(){Ok(u)=>updates.push(u),Err(_)=>break,}}
             let frames=worker.frames.lock().ok().map(|mut frames|std::mem::take(&mut *frames)).unwrap_or_default();
             for (id,frame) in frames{

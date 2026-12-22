@@ -1,6 +1,6 @@
 //! Direct WorkAdventure WebRTC signaling, with explicit capture consent.
 //! The existing simple-peer JSON envelope is carried by the space protocol.
-use crate::{capture,media::{self,Command,Update,Frames,Frame,State},space};
+use crate::{capture,media::{self,Command,Update,Frames,Focus,Frame,State},space};
 use eframe::egui;
 use futures_util::StreamExt;
 use livekit::webrtc::{
@@ -155,8 +155,9 @@ fn remove(key:&Key,peers:&mut BTreeMap<Key,Peer>,videos:&mut BTreeMap<Key,JoinHa
     let id=frame_key(key);if let Ok(mut f)=frames.lock(){f.remove(&id);}
     media::emit(tx,ctx,Update::RemoveVideo(id));
 }
-fn report(peer:&Peer,screen:bool){
-    let value=json!({"type":"resolution","width":if screen{640}else{320},"height":if screen{360}else{240},"maxBitrate":if screen{700000}else{350000}}).to_string();
+fn report(peer:&Peer,screen:bool,focused:bool){
+    let (width,height,max_bitrate)=if focused{if screen{(1280,720,1800000)}else{(640,480,1000000)}}else if screen{(640,360,700000)}else{(320,240,350000)};
+    let value=json!({"type":"resolution","width":width,"height":height,"maxBitrate":max_bitrate}).to_string();
     for channel in &peer.channels{if channel.state()==DataChannelState::Open&&channel.buffered_amount()<8192{let _=channel.send(value.as_bytes(),false);}}
 }
 async fn add_screen(device:&Device,config:&RtcConfiguration,key:Key,connection:String,name:String,peers:&mut BTreeMap<Key,Peer>,callback:&mpsc::Sender<Callback>,tx:&mpsc::Sender<Update>,ctx:&egui::Context){
@@ -165,7 +166,7 @@ async fn add_screen(device:&Device,config:&RtcConfiguration,key:Key,connection:S
         if offer(&mut p,&key,tx,ctx).await.is_ok(){peers.insert(key,p);}
     }
 }
-pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Command>,mut cancel:watch::Receiver<bool>,frames:Frames,tx:mpsc::Sender<Update>,ctx:egui::Context)->Result<()>{
+pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Command>,mut cancel:watch::Receiver<bool>,frames:Frames,focus:Focus,tx:mpsc::Sender<Update>,ctx:egui::Context)->Result<()>{
     let device=Device::new()?;let config=ice_config(ice);
     let inputs=(0..device.factory.recording_devices().max(0) as u16).map(|i|device.factory.recording_device_name(i)).collect();
     let outputs=(0..device.factory.playout_devices().max(0) as u16).map(|i|device.factory.playout_device_name(i)).collect();
@@ -182,7 +183,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
             _=tick.tick()=>{
                 if camera.as_ref().is_some_and(|c|!c.alive.load(Ordering::Acquire)){camera=None;device.camera.set_enabled(false);state.camera=false;media::emit(&tx,&ctx,Update::State(state));}
                 if screen.as_ref().is_some_and(|c|!c.alive.load(Ordering::Acquire)){screen=None;device.screen.set_enabled(false);state.screen=false;media::emit(&tx,&ctx,Update::State(state));}
-                for (key,peer) in &peers{report(peer,key.1);}
+                for (key,peer) in &peers{report(peer,key.1,media::is_focused(&focus,&frame_key(key)));}
             }
             command=commands.recv()=>{
                 let Some(command)=command else{break;};
@@ -258,7 +259,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                         if let Some(p)=peers.get(&key).filter(|p|p.connection==id){
                             let name=if key.1{format!("{} · écran",p.name)}else{p.name.clone()};
                             let owner=Some(key.0.clone());let screen_target=key.1.then(||key.0.clone());
-                            let frame_id=frame_key(&key);let output=frames.clone();let ui=ctx.clone();
+                            let frame_id=frame_key(&key);let output=frames.clone();let ui=ctx.clone();let selected_focus=focus.clone();
                             let task=tokio::spawn(async move{
                                 let mut stream=NativeVideoStream::new(video);
                                 let mut last=Instant::now()-Duration::from_secs(1);
@@ -266,7 +267,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                                     if last.elapsed()<Duration::from_millis(83){continue;}
                                     let owned;
                                     let buffer=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
-                                    if let Some((size,rgb))=media::render_frame(buffer,frame.rotation){
+                                    if let Some((size,rgb))=media::render_frame_focused(buffer,frame.rotation,media::is_focused(&selected_focus,&frame_id)){
                                         if let Ok(mut map)=output.lock(){map.insert(frame_id.clone(),Frame{size,rgb,name:name.clone(),owner:owner.clone(),screen_target:screen_target.clone()});}
                                         ui.request_repaint();last=Instant::now();
                                     }
