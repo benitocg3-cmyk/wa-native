@@ -163,7 +163,7 @@ impl NativeApp {
         let preferences=preferences::Preferences::load();
         let initial_room=preferences.rooms.first().map(|r|r.url.clone()).or_else(||preferences.session.as_ref().map(|s|s.room.clone())).unwrap_or_default();
         let initial_settings=preferences.settings.clone();
-        let mut shell=desktop::Shell::new();shell.attention=initial_settings.attention;shell.invite_sound=initial_settings.invite_sound;
+        let mut shell=desktop::Shell::new();shell.attention=initial_settings.attention;shell.invite_sound=initial_settings.invite_sound;shell.duplicate_dont_remind=initial_settings.duplicate_dont_remind;
         let mut media=media::MediaUi::default();media.restore_preferences(&initial_settings);
         let mut map_audio=map_audio::AudioUi::default();map_audio.enabled=initial_settings.map_audio;map_audio.volume=initial_settings.map_volume;
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
@@ -183,7 +183,7 @@ impl NativeApp {
     fn current_settings(&self)->preferences::Settings{
         let mut settings=self.preferences.settings.clone();self.media.preferences(&mut settings);
         settings.map_audio=self.map_audio.enabled;settings.map_volume=self.map_audio.volume;settings.zoom=self.zoom;
-        settings.attention=self.shell.attention;settings.invite_sound=self.shell.invite_sound;settings
+        settings.attention=self.shell.attention;settings.invite_sound=self.shell.invite_sound;settings.duplicate_dont_remind=self.shell.duplicate_dont_remind;settings
     }
     fn autosave_settings(&mut self,ctx:&egui::Context){
         if self.automated_benchmark{return;}
@@ -662,6 +662,9 @@ impl NativeApp {
                         if self.world.can_walk(x,y){self.player=(x,y);self.player_px=(position.x as f32,position.y as f32);self.direction=position.direction;}
                     }
                     Ok(live::Update::Teleport(target))=>self.teleport=Some(target),
+                    Ok(live::Update::DuplicateSession)=>{
+                        if !self.shell.duplicate_dont_remind&&!self.shell.duplicate{self.shell.duplicate=true;self.shell.duplicate_checkbox=false;self.shell.alert(ctx);}
+                    }
                     Ok(live::Update::Notice(notice))=>self.status=notice,
                     Ok(live::Update::ProfileSaved{result,name})=>{
                         self.profile_notice=match result{
@@ -1161,6 +1164,21 @@ impl NativeApp {
         if direct{if let Some(user)=chat{self.matrix.direct(user);self.social.visible=false;self.shell.people=false;}open=false;}
         if !open{self.shell.peer=None;}
     }
+    fn duplicate_window(&mut self,ctx:&egui::Context){
+        if !self.shell.duplicate{return;}
+        let mut continue_here=false;let mut leave=false;
+        egui::Window::new("Compte déjà connecté").id(egui::Id::new("duplicate-account-warning"))
+            .anchor(egui::Align2::CENTER_CENTER,egui::Vec2::ZERO).collapsible(false).resizable(false).default_width(390.).show(ctx,|ui|{
+            ui.label("Une autre instance utilise déjà ce compte dans ce salon. Tu peux continuer ici ou quitter cette instance. Les deux sessions peuvent rester actives.");
+            ui.checkbox(&mut self.shell.duplicate_checkbox,"Ne plus me rappeler cet avertissement");
+            ui.horizontal(|ui|{
+                continue_here=ui.button("Continuer ici").clicked();
+                leave=ui.button("Quitter cette instance").clicked();
+            });
+        });
+        if continue_here{self.shell.duplicate=false;if self.shell.duplicate_checkbox{self.shell.duplicate_dont_remind=true;}}
+        if leave{self.disconnect();self.status="Connexion quittée. L’autre instance n’a pas été fermée.".into();}
+    }
     fn desktop_settings(&mut self,ctx:&egui::Context,scenario:&str){
         if !self.shell.settings{return;}
         let mut open=true;
@@ -1180,6 +1198,7 @@ impl NativeApp {
                 ui.heading("Préférences locales");
                 ui.checkbox(&mut self.shell.attention,"Signaler les nouveaux messages et invitations quand la fenêtre est inactive");
                 ui.checkbox(&mut self.shell.invite_sound,"Son des invitations de réunion");
+                ui.checkbox(&mut self.shell.duplicate_dont_remind,"Ne plus afficher l’avertissement de connexion en double");
                 let mut remember=self.preferences.remember;
                 if ui.checkbox(&mut remember,"Mémoriser les salles, le nom et les avatars sur cet appareil").changed(){
                     self.shell.preferences_notice.clear();
@@ -1742,6 +1761,7 @@ impl eframe::App for NativeApp {
         }}
         if self.joined{if let Some(session)=&self.session{self.media.screen_window(ctx,&mut self.meetings,session);if self.account_connected{self.recordings.ui(ctx,session);}}}
         self.desktop_settings(ctx,&scenario);
+        self.duplicate_window(ctx);
         self.autosave_settings(ctx);
         self.object_panel(ctx);
         if self.joined{

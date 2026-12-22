@@ -21,7 +21,7 @@ pub enum Update {
     Recording(u64,Result<crate::recordings::Reply,String>),
     Directory(u64,Result<crate::directory::Reply,String>),
     MeetingPatch(crate::meeting::Patch),MeetingResult(String,u64,bool),
-    End(String),
+    End(String), DuplicateSession,
     ProfileSaved{result:Result<(),String>,name:Option<String>},
     MeetingInvite(MeetingRequestReceived),MeetingInviteResponse(MeetingResponseReceived),MeetingInviteLimit,MeetingInviteClosed,
     SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
@@ -31,8 +31,8 @@ pub enum Update {
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
 }
 
-/// Only transport failures are retryable. Refused identities, duplicate sessions,
-/// protocol versions and permission errors are deliberately not retried.
+/// Only transport failures are retryable. Refused identities, protocol versions
+/// and permission errors are deliberately not retried. Duplicate sessions are a warning.
 pub fn retryable(reason:&str)->bool{
     matches!(reason,"Aucune réponse attendue du serveur."|"Envoi interrompu."|"Serveur déconnecté."|
         "Transport interrompu."|"Connexion interrompue."|"Délai de connexion WebSocket dépassé."|
@@ -181,6 +181,12 @@ struct Connection {
     token: String,
 }
 
+// Like the original frontend, one process has one tab identity. New sockets
+// still get unique connection IDs, so a reconnect cannot impersonate another app instance.
+fn tab_id()->&'static Uuid{
+    static TAB:std::sync::OnceLock<Uuid>=std::sync::OnceLock::new();
+    TAB.get_or_init(Uuid::new_v4)
+}
 fn prepare(identity:crate::auth::Identity, textures:Vec<String>, companion:Option<String>, name:&str, initial:Position,view:View) -> Result<Connection, String> {
     let room = network::validated_url(&identity.room)?;
     let base = identity.pusher;
@@ -199,7 +205,7 @@ fn prepare(identity:crate::auth::Identity, textures:Vec<String>, companion:Optio
         .append_pair("chatID", "").append_pair("roomName", "")
         .append_pair("cameraState", "false").append_pair("microphoneState", "false")
         .append_pair("screenSharingState", "false")
-        .append_pair("tabId", &Uuid::new_v4().to_string())
+        .append_pair("tabId", &tab_id().to_string())
         .append_pair("connectionId", &Uuid::new_v4().to_string());
     for id in textures { query.append_pair("characterTextureIds", &id); }
     if let Some(id)=companion.filter(|id|crate::auth::valid_texture_id(id)){query.append_pair("companionTextureId",&id);}
@@ -594,6 +600,7 @@ async fn run(
                             Some(In::Batch(batch)) => {
                                 for event in batch.events.into_iter().filter_map(|s| s.event) {
                                     match event {
+                                        Event::Duplicate(_)=>notify(tx,ctx,Update::DuplicateSession)?,
                                         Event::Ping(_) => {
                                             sink.send(next_out(Out::Pong(Empty {}))).await.map_err(|_| "Envoi pong impossible.")?;
                                         }
@@ -634,7 +641,7 @@ async fn run(
                                 let code=screen.code.map(|v|v.value).filter(|v|!v.is_empty()&&v.len()<=64&&v.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'));
                                 return Err(code.map(|v|format!("Salon refusé par le serveur ({v}).")).unwrap_or_else(||"Salon refusé par le serveur.".into()));
                             }
-                            Some(In::Duplicate(_))=>return Err("Ce compte est déjà connecté au salon.".into()),
+                            Some(In::Duplicate(_))=>notify(tx,ctx,Update::DuplicateSession)?,
                             Some(In::Error(error)) if joined=>notify(tx,ctx,Update::Notice(short_message(&error.message,300)))?,
                             Some(In::Error(_) | In::Closed(_)) => return Err("Session refusée ou interrompue par le serveur.".into()),
                             _ => {}
@@ -694,9 +701,11 @@ mod tests {
             socket.send(Message::Binary(vec![8, 1, 18, 2, 26, 0].into())).await.unwrap();
             let join = socket.next().await.unwrap().unwrap().into_data();
             assert!(matches!(Outbound::decode(join.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Join(_))));
-            socket.send(Message::Binary(vec![8, 2, 18, 4, 34, 2, 32, 13].into())).await.unwrap();
-            // Empty batch ping with nonce 3. Client must answer with pong.
-            socket.send(Message::Binary(vec![8, 3, 18, 6, 10, 4, 18, 2, 90, 0].into())).await.unwrap();
+            // The same-account warning is informational, even before Joined.
+            socket.send(Message::Binary(vec![8, 2, 18, 3, 202, 2, 0].into())).await.unwrap();
+            socket.send(Message::Binary(vec![8, 3, 18, 4, 34, 2, 32, 13].into())).await.unwrap();
+            // The batched form (tag 27) is informational as well; Pong must follow.
+            socket.send(Message::Binary(vec![8, 4, 18, 11, 10, 9, 18, 3, 218, 1, 0, 18, 2, 90, 0].into())).await.unwrap();
             let pong = socket.next().await.unwrap().unwrap().into_data();
             assert!(matches!(Outbound::decode(pong.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Pong(_))));
             pong_tx.send(()).unwrap();
@@ -706,7 +715,7 @@ mod tests {
             let query=socket.next().await.unwrap().unwrap().into_data();
             let Some(Out::Query(query))=Outbound::decode(query.as_ref()).unwrap().payload.unwrap().kind else{panic!("missing document query")};
             assert!(matches!(query.kind,Some(space::QueryKind::MapStorageJwt(_))));
-            let reply=Inbound{nonce:4,payload:Some(Server{kind:Some(In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::MapStorageJwt(space::StorageJwt{jwt:"fixture-document-token".into()}))}))})};
+            let reply=Inbound{nonce:5,payload:Some(Server{kind:Some(In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::MapStorageJwt(space::StorageJwt{jwt:"fixture-document-token".into()}))}))})};
             socket.send(Message::Binary(reply.encode_to_vec().into())).await.unwrap();
             let moved = socket.next().await.unwrap().unwrap().into_data();
             assert!(matches!(Outbound::decode(moved.as_ref()).unwrap().payload.unwrap().kind, Some(Out::Move(m)) if m.viewport==Some(larger)));
@@ -724,10 +733,12 @@ mod tests {
                 "fixture".into(), initial, View { left: 0, top: 0, right: 100, bottom: 100 }, move_rx, view_rx, stop_rx, cmd_rx, &tx, &ctx).await
         };
         let movement = async {
+            let mut duplicate=0;
             loop {
                 match inbox.try_recv() {
                     Ok(Update::JoinReady(_))=>commands.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
-                    Ok(Update::Joined(Joined { id: 13, .. })) => break,
+                    Ok(Update::DuplicateSession)=>duplicate+=1,
+                    Ok(Update::Joined(Joined { id: 13, .. })) => {assert_eq!(duplicate,1);break;},
                     Ok(_) | Err(mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(5)).await,
                     Err(mpsc::TryRecvError::Disconnected) => panic!("missing join"),
                 }
@@ -738,7 +749,8 @@ mod tests {
             commands.send(Command::FileToken(74)).await.unwrap();
             loop{
                 match inbox.try_recv(){
-                    Ok(Update::FileToken(74,Some(token)))=>{assert_eq!(token,"fixture-document-token");break;},
+                    Ok(Update::DuplicateSession)=>duplicate+=1,
+                    Ok(Update::FileToken(74,Some(token)))=>{assert_eq!(duplicate,2);assert_eq!(token,"fixture-document-token");break;},
                     Ok(Update::FileToken(..))=>panic!("invalid document response"),
                     Ok(_)|Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(5)).await,
                     Err(mpsc::TryRecvError::Disconnected)=>panic!("missing document response"),
