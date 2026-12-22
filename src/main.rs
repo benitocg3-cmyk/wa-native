@@ -127,6 +127,7 @@ struct NativeApp {
     last_step: Instant,
     meter: benchmark::Meter,
     automated_benchmark:bool,
+    benchmark_reported:bool,
     atlases: Vec<assets::Atlas>,
     missing_atlases: usize,
     scene: wam::Scene,
@@ -174,7 +175,7 @@ impl NativeApp {
             status: "Hors ligne · aucun serveur contacté".into(),
             pending: None, auth_pending: None, vault_pending:None, auth_cancel: None, identity: None, catalogue_pending: None, catalogue: None, selection: BTreeMap::new(), custom_avatar: false,
             last_step: Instant::now(),
-            meter: benchmark::Meter::new(),automated_benchmark:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: initial_settings.zoom,
+            meter: benchmark::Meter::new(),automated_benchmark:false,benchmark_reported:false, atlases: vec![], missing_atlases: 0, scene: wam::Scene::default(), cache: sprites::Cache::new(ctx), textures: vec![], direction: 2, moving: false, animation_start: Instant::now(), zoom: initial_settings.zoom,
             loaded: None, session: None, joined: false,reconnect_at:None,reconnect_attempt:0,joined_at:None, player_name: initial_name, peers: BTreeMap::new(), social: social::Social::default(), matrix:matrix::MatrixUi::default(),media,matrix_announced:None,teleport: None,zones:zones::Zones::default(),zone_controls:zone_features::Controls::default(),editor:mapedit::Editor::default(),travel_area:None,join_after_load:false,travel_selection:None,
         }
     }
@@ -1510,7 +1511,8 @@ impl eframe::App for NativeApp {
         }
         self.meter.tick();
         if self.automated_benchmark && self.meter.finished(){
-            print!("{}",self.meter.csv());ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
+            if !self.benchmark_reported{self.benchmark_reported=true;print!("{}",self.meter.csv());}
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
         }
         if self.meter.running() { ctx.request_repaint_after(Duration::from_millis(200)); }
 
