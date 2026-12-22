@@ -327,7 +327,7 @@ pub struct Editor{
     custom_loaded:bool,custom:Option<std::sync::mpsc::Receiver<Result<Catalogue,String>>>,
     undo:VecDeque<History>,redo:VecDeque<History>,
     seen:VecDeque<String>,
-    upload_property:String,upload_path:String,
+    upload_property:String,upload_path:String,upload_picker:crate::dialog::Picker,
 }
 impl Editor{
     pub fn update_access(&mut self,scene:&wam::Scene,uuid:Option<&str>){
@@ -424,7 +424,7 @@ impl Editor{
     }
     pub fn areas_tab(&self)->bool{self.tab==Tab::Areas}
     pub fn ui(&mut self,ctx:&egui::Context,scene:&mut wam::Scene,world:&World,cache:&mut crate::sprites::Cache,session:&live::Session,x:i32,y:i32){
-        if !self.available()||!self.visible||!scene.editable{return;}
+        if !self.available()||!self.visible||!scene.editable{self.upload_picker.reset();return;}
         if self.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(if p.upload.is_some(){60}else{20})){self.pending=None;self.status="Aucune confirmation du serveur.".into();}
         if self.pending.is_some(){ctx.request_repaint_after(Duration::from_secs(1));}
         if let Some(result)=self.custom.as_ref().map(|r|r.try_recv()){
@@ -528,9 +528,10 @@ impl Editor{
                                     egui::ComboBox::from_id_salt("map_upload_property").selected_text(files.iter().position(|(id,_)|id==&self.upload_property).map(|i|format!("{} {}",files[i].1,i+1)).unwrap_or_default()).show_ui(ui,|ui|{
                                         for (i,(id,label)) in files.iter().enumerate(){ui.selectable_value(&mut self.upload_property,id.clone(),format!("{label} {}",i+1));}
                                     });
-                                    ui.small("Glisse un document ou son, ou indique son chemin (1 Mio maximum).");
-                                    ui.add(egui::TextEdit::singleline(&mut self.upload_path).hint_text("Chemin du fichier").char_limit(4096));
-                                    if ui.add_enabled(!self.upload_path.trim().is_empty(),egui::Button::new("Téléverser")).clicked(){upload=true;}
+                                    ui.small("Glisse ou choisis un document/son (1 Mio maximum).");
+                                    let scope=format!("{}:{}",form.id,self.upload_property);
+                                    if let Some(error)=self.upload_picker.path_field(ui,&mut self.upload_path,crate::dialog::Mode::Open,"Choisir le fichier de carte",&scope){self.status=error;}
+                                    if ui.add_enabled(!self.upload_picker.pending()&&!self.upload_path.trim().is_empty(),egui::Button::new("Téléverser")).clicked(){upload=true;}
                                 });
                             }
                         }

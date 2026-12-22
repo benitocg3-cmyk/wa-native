@@ -25,6 +25,7 @@ mod map_audio;
 mod presence;
 mod objects;
 mod files;
+mod dialog;
 mod property_edit;
 mod zone_features;
 mod desktop;

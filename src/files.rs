@@ -99,13 +99,13 @@ impl Drop for Task{fn drop(&mut self){self.cancel.store(true,Ordering::Relaxed);
 #[derive(Default)]
 pub struct Files{
     active:Option<Spec>, pending:Option<(u64,Instant)>, task:Option<Task>,
-    data:Option<Vec<u8>>, texture:Option<egui::TextureHandle>, path:String,
+    data:Option<Vec<u8>>, texture:Option<egui::TextureHandle>, path:String,path_picker:crate::dialog::Picker,
     status:String, counter:u64,
 }
 impl Files{
     pub fn clear(&mut self){
         if let Some(task)=&self.task{task.cancel.store(true,Ordering::Relaxed);}
-        self.active=None;self.pending=None;self.data=None;self.texture=None;self.path.clear();self.status.clear();
+        self.active=None;self.pending=None;self.data=None;self.texture=None;self.path.clear();self.path_picker.reset();self.status.clear();
     }
     pub fn open(&mut self,ctx:&egui::Context,base:&str,root:Option<&Url>,link:&str,name:&str,session:&live::Session)->Result<(),String>{
         if self.task.is_some()||self.pending.is_some(){return Err("Un document est déjà en cours de chargement.".into());}
@@ -184,8 +184,9 @@ impl Files{
                 ui.image((texture.id(),size*factor));
             }else if self.data.is_some(){ui.label("Document disponible à enregistrer. L’aperçu natif est réservé aux images compatibles et de taille raisonnable.");}
             if self.data.is_some(){
-                ui.label("Chemin d’enregistrement");ui.text_edit_singleline(&mut self.path);
-                if ui.button("Enregistrer sans écraser").clicked(){save=true;}
+                ui.label("Chemin d’enregistrement");
+                if let Some(error)=self.path_picker.path_field(ui,&mut self.path,crate::dialog::Mode::Save,"Enregistrer le document",&spec.name){self.status=error;}
+                if ui.add_enabled(!self.path_picker.pending(),egui::Button::new("Enregistrer sans écraser")).clicked(){save=true;}
             }
         });
         if save{self.save();}

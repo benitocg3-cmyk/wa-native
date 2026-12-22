@@ -126,7 +126,7 @@ enum PendingKind{List,Delete(String),Download(PathBuf,Option<u64>),Thumbnails(St
 struct Pending{request:u64,kind:PendingKind,at:Instant}
 #[derive(Default)]
 pub struct Library{
-    pub visible:bool,loaded:bool,rows:Vec<Recording>,selected:Option<String>,path:String,status:String,pending:Option<Pending>,counter:u64,
+    pub visible:bool,loaded:bool,rows:Vec<Recording>,selected:Option<String>,path:String,path_picker:crate::dialog::Picker,status:String,pending:Option<Pending>,counter:u64,
     transfer:Option<Transfer>,saved:Option<PathBuf>,preview:Option<egui::TextureHandle>,preview_task:Option<PreviewTask>,
     thumbnails:Vec<String>,thumbnail_idx:usize,confirm_delete:bool,
 }
@@ -158,6 +158,7 @@ impl Library{
         }
     }
     fn select(&mut self,selected:Option<String>){
+        self.path_picker.reset();
         self.selected=selected;self.preview=None;self.thumbnails.clear();self.thumbnail_idx=0;self.confirm_delete=false;
         self.path=self.selected.as_deref().map(crate::matrix_media::suggested_path).unwrap_or_default();
     }
@@ -185,7 +186,7 @@ impl Library{
         if self.pending.is_some()||self.transfer.is_some()||self.preview_task.is_some(){ctx.request_repaint_after(Duration::from_millis(200));}
     }
     pub fn ui(&mut self,ctx:&egui::Context,session:&live::Session){
-        if !self.visible{self.preview=None;return;}
+        if !self.visible{self.preview=None;self.path_picker.reset();return;}
         if !self.loaded&&self.pending.is_none()&&self.status.is_empty(){self.request(session,Request::List,PendingKind::List);}
         let mut open=true;let mut selected=self.selected.clone();
         egui::Window::new("Mes enregistrements").id(egui::Id::new("recording-library")).open(&mut open).default_width(510.).show(ctx,|ui|{
@@ -223,8 +224,8 @@ impl Library{
                         }
                     }
                     ui.label("Chemin de téléchargement");
-                    ui.text_edit_singleline(&mut self.path);
-                    if ui.add_enabled(self.pending.is_none()&&self.transfer.is_none()&&!self.path.trim().is_empty(),egui::Button::new("Télécharger la vidéo")).clicked(){
+                    if let Some(error)=self.path_picker.path_field(ui,&mut self.path,crate::dialog::Mode::Save,"Enregistrer la vidéo",&f.filename){self.status=error;}
+                    if ui.add_enabled(!self.path_picker.pending()&&self.pending.is_none()&&self.transfer.is_none()&&!self.path.trim().is_empty(),egui::Button::new("Télécharger la vidéo")).clicked(){
                         let path=PathBuf::from(self.path.trim());
                         if path.extension().and_then(|e|e.to_str()).is_some_and(|e|e.eq_ignore_ascii_case("mp4")){
                             self.request(session,Request::Signed(f.key),PendingKind::Download(path,f.size));

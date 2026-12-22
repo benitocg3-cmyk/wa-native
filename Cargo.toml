@@ -28,6 +28,7 @@ matrix-sdk = { version = "=0.21.0", default-features = false, features = ["e2e-e
 matrix-sdk-crypto = { version = "=0.21.0", default-features = false }
 zeroize = "1.8"
 sha2 = "0.10"
+rfd = { version = "=0.15.4", default-features = false, features = ["xdg-portal", "tokio"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 livekit = { version = "=0.15.0", default-features = false, features = ["native", "rustls-tls-webpki-roots", "glib-main-loop"] }
 nokhwa = { version = "=0.10.11", default-features = false, features = ["input-native", "decoding"] }

@@ -329,10 +329,10 @@ pub struct MatrixUi{
     status:String,
     pub visible:bool,
     pending_history:bool,
-    transfer_pending:bool, upload_open:bool, upload_path:String,
+    transfer_pending:bool, upload_open:bool, upload_path:String,upload_picker:crate::dialog::Picker,
     recovery_open:bool,recovery_key:Zeroizing<String>,recovery_pending:bool,
     verification:Option<VerifyView>,
-    downloaded:Option<(String,Vec<u8>)>,download_texture:Option<egui::TextureHandle>,download_path:String,
+    downloaded:Option<(String,Vec<u8>)>,download_texture:Option<egui::TextureHandle>,download_path:String,download_picker:crate::dialog::Picker,
 }
 impl MatrixUi{
     pub fn start(&mut self,login:MatrixLogin,ctx:egui::Context){
@@ -344,7 +344,7 @@ impl MatrixUi{
     pub fn take_attention(&mut self)->bool{std::mem::take(&mut self.attention_pending)}
     pub fn note(&mut self,note:String){self.status=note;}
     pub fn poll(&mut self,ctx:&egui::Context){
-        if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.recovery_open=false;self.recovery_key=Zeroizing::default();self.stop_typing();}
+        if !self.visible{self.upload_picker.reset();self.download_picker.reset();self.downloaded=None;self.download_texture=None;self.download_path.clear();self.recovery_open=false;self.recovery_key=Zeroizing::default();self.stop_typing();}
         if self.last_typed.is_some_and(|t|t.elapsed()>Duration::from_secs(4)){self.stop_typing();}
         self.typing.retain(|_,(_,at)|at.elapsed()<Duration::from_secs(10));
         if self.read_pending.as_ref().is_some_and(|(_,_,at)|at.elapsed()>Duration::from_secs(15)){self.read_pending=None;}
@@ -500,7 +500,7 @@ impl MatrixUi{
     pub fn direct(&mut self,user:String){if self.send(Command::Direct(user)){self.visible=true;}}
     pub fn panel(&mut self,ctx:&egui::Context,allow_upload:bool){
         if !self.visible{self.downloaded=None;self.download_texture=None;return;}
-        if !allow_upload{self.upload_open=false;self.upload_path.clear();}
+        if !allow_upload{self.upload_open=false;self.upload_path.clear();self.upload_picker.reset();}
         if allow_upload && self.upload_open{
             if let Some(path)=ctx.input(|i|i.raw.dropped_files.iter().find_map(|f|f.path.clone())){
                 self.upload_path=path.to_string_lossy().into_owned();
@@ -565,7 +565,7 @@ impl MatrixUi{
                         ui.selectable_value(&mut self.selected,Some(room.id.clone()),label);
                     }
                 });
-            if old!=self.selected{self.stop_typing();self.compose=None;self.draft.clear();self.upload_open=false;self.upload_path.clear();}
+            if old!=self.selected{self.stop_typing();self.compose=None;self.draft.clear();self.upload_open=false;self.upload_path.clear();self.upload_picker.reset();}
             let Some(id)=self.selected.clone() else{return};
             let invited=self.rooms.iter().find(|r|r.id==id).is_some_and(|r|r.invited);
             if invited{
@@ -656,16 +656,16 @@ impl MatrixUi{
             if let Some((new,text))=compose{self.compose=Some(new);if let Some(text)=text{self.draft=text;}}
             if let Some(a)=download{
                 if self.send(Command::Download(id.clone(),a)){
-                    self.downloaded=None;self.download_texture=None;self.transfer_pending=true;
+                    self.downloaded=None;self.download_texture=None;self.download_picker.reset();self.transfer_pending=true;
                     self.status="Téléchargement de la pièce jointe…".into();
                 }
             }
             if allow_upload{
-                if ui.add_enabled(!self.transfer_pending,egui::Button::new(if self.upload_open{"Annuler la pièce jointe"}else{"Joindre un fichier"})).clicked(){self.upload_open=!self.upload_open;}
+                if ui.add_enabled(!self.transfer_pending,egui::Button::new(if self.upload_open{"Annuler la pièce jointe"}else{"Joindre un fichier"})).clicked(){self.upload_open=!self.upload_open;if !self.upload_open{self.upload_picker.reset();}}
                 if self.upload_open{
-                    ui.small("Glisse un fichier ici ou entre son chemin (16 Mio maximum).");
-                    ui.add(egui::TextEdit::singleline(&mut self.upload_path).hint_text("Chemin du fichier").desired_width(f32::INFINITY).char_limit(4096));
-                    if ui.add_enabled(!self.transfer_pending&&!self.upload_path.trim().is_empty(),egui::Button::new("Envoyer le fichier")).clicked(){
+                    ui.small("Glisse ou choisis un fichier (16 Mio maximum).");
+                    if let Some(error)=self.upload_picker.path_field(ui,&mut self.upload_path,crate::dialog::Mode::Open,"Joindre un fichier",&id){self.status=error;}
+                    if ui.add_enabled(!self.transfer_pending&&!self.upload_picker.pending()&&!self.upload_path.trim().is_empty(),egui::Button::new("Envoyer le fichier")).clicked(){
                         if self.send(Command::Upload(id.clone(),self.upload_path.trim().to_owned())){
                             self.transfer_pending=true;self.status="Envoi de la pièce jointe…".into();
                         }
@@ -702,11 +702,12 @@ impl MatrixUi{
                 ui.image((texture.id(),size*factor));
             }
             ui.small(format!("{:.2} Mio",bytes.len() as f64/1048576.));
-            ui.label("Chemin d’enregistrement");ui.text_edit_singleline(&mut self.download_path);
-            if ui.button("Enregistrer sans écraser").clicked(){save=true;}
+            ui.label("Chemin d’enregistrement");
+            if let Some(error)=self.download_picker.path_field(ui,&mut self.download_path,crate::dialog::Mode::Save,"Enregistrer la pièce jointe",name){self.status=error;}
+            if ui.add_enabled(!self.download_picker.pending(),egui::Button::new("Enregistrer sans écraser")).clicked(){save=true;}
         });
         if save{self.status=match matrix_media::save(&self.download_path,bytes){Ok(())=>"Fichier enregistré.".into(),Err(e)=>e};}
-        if !open{self.downloaded=None;self.download_texture=None;self.download_path.clear();}
+        if !open{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.download_picker.reset();}
     }
 
 }
