@@ -80,7 +80,7 @@ fn camera(index:u32,quality:Quality,source:NativeVideoSource,stop:Arc<AtomicBool
                 let (w,h)=(rgb.width() as usize,rgb.height() as usize);
                 if let Some(buffer)=rgb_to_i420(rgb.as_raw(),w,h,w*3,3,false,max_w as usize,max_h as usize){
                     if stop.load(Ordering::Acquire){break;}
-                    if let Some((frames,focus,ctx))=&preview{
+                    if let Some((frames,focus,ctx))=preview.as_ref().filter(|(_,focus,_)|crate::media::preview_visible(focus,"local-camera")){
                         if let Some((size,mut rgb))=crate::media::render_frame_at(&buffer,VideoRotation::VideoRotation0,crate::media::preview_resolution(focus,"local-camera",false)){
                             // Mirror only the local preview, never the published camera.
                             for row in rgb.chunks_exact_mut(size[0]*3){for x in 0..size[0]/2{for channel in 0..3{row.swap(x*3+channel,(size[0]-1-x)*3+channel);}}}
@@ -122,7 +122,7 @@ fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVide
                 let Some(raw)=RgbFrame::new(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true)else{return;};
                 if let Some(buffer)=raw.to_i420(max_w as usize,max_h as usize){
                     if last_preview.elapsed()>Duration::from_millis(180){
-                        if let Some((frames,focus,ctx))=&preview{
+                        if let Some((frames,focus,ctx))=preview.as_ref().filter(|(_,focus,_)|crate::media::preview_visible(focus,"local-screen")){
                             // Preview the native sRGB source directly, not the
                             // transmitted 4:2:0 buffer (which loses chroma detail).
                             let (pw,ph)=crate::media::preview_resolution(focus,"local-screen",true).dimensions();

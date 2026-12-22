@@ -421,8 +421,8 @@ fn channel_message(peer:&Peer,value:&Value){
     let message=value.to_string();
     for channel in &peer.channels{if channel.state()==DataChannelState::Open&&channel.buffered_amount()<8192{let _=channel.send(message.as_bytes(),false);}}
 }
-fn report(peer:&Peer,quality:Resolution){
-    let (width,height)=quality.dimensions();let max_bitrate=quality.bitrate();
+fn report(peer:&Peer,quality:Option<Resolution>){
+    let (width,height)=quality.map(Resolution::dimensions).unwrap_or((0,0));let max_bitrate=quality.map(Resolution::bitrate).unwrap_or(0);
     channel_message(peer,&json!({"type":"resolution","width":width,"height":height,"maxBitrate":max_bitrate}));
     if let Some(plan)=peer.applied_encoding{channel_message(peer,&json!({"type":"encoding","expectedFps":plan.fps}));}
 }
@@ -491,7 +491,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                     request_missing_video(peer,key,&tx,&ctx);
                     if !key.1{sync_microphone(peer,&device,state.mic);}
                     sync_encoding(peer,if key.1{screen.as_ref()}else{camera.as_ref()},key.1);
-                    report(peer,media::receive_resolution(&focus,&frame_key(key),key.1));
+                    report(peer,media::receive_request(&focus,&frame_key(key),key.1));
                 }
             }
             command=commands.recv()=>{

@@ -33,9 +33,10 @@ impl VideoTask{
             while let Some(frame)=stream.next().await{
                 if !alive.load(Ordering::Acquire){break;}
                 if paused.load(Ordering::Acquire)||last.elapsed()<Duration::from_millis(83){continue;}
+                let Some(resolution)=receive_request(&focus,&id,meta.screen_target.is_some())else{continue;};
                 let owned;
                 let buffer=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
-                if let Some((size,rgb))=render_frame_at(buffer,frame.rotation,receive_resolution(&focus,&id,meta.screen_target.is_some())){
+                if let Some((size,rgb))=render_frame_at(buffer,frame.rotation,resolution){
                     if let Ok(mut map)=frames.lock(){
                         // Check under the same lock as the writer of the tombstone.
                         if alive.load(Ordering::Acquire)&&!paused.load(Ordering::Acquire){
@@ -55,8 +56,9 @@ impl VideoTask{
 }
 impl Drop for VideoTask{fn drop(&mut self){self.valid.store(false,Ordering::Release);self.task.abort();}}
 #[derive(Clone,Default,PartialEq,Eq)]
-pub(crate) struct VideoPolicy{selected:Option<String>,pub(crate) quality:VideoSettings}
+pub(crate) struct VideoPolicy{selected:Option<String>,exclusive:bool,minimized:bool,pub(crate) quality:VideoSettings}
 impl VideoPolicy{
+    fn displayed(&self,id:&str)->bool{!self.minimized&&(!self.exclusive||self.selected.as_deref()==Some(id))}
     fn receive(&self,id:&str,screen:bool)->Resolution{
         if self.selected.as_deref()!=Some(id){return Resolution::P360;}
         if screen{self.quality.receive_screen}else{self.quality.receive_camera}
@@ -66,7 +68,10 @@ impl VideoPolicy{
     }
 }
 pub(crate) type Focus=Arc<Mutex<VideoPolicy>>;
-pub(crate) fn receive_resolution(focus:&Focus,id:&str,screen:bool)->Resolution{focus.lock().map(|p|p.receive(id,screen)).unwrap_or(Resolution::P360)}
+// A hidden video has no resolution request: keep its negotiated track and
+// last thumbnail, but suspend network delivery / frame conversion if possible.
+pub(crate) fn receive_request(focus:&Focus,id:&str,screen:bool)->Option<Resolution>{focus.lock().map(|p|p.displayed(id).then(||p.receive(id,screen))).unwrap_or(Some(Resolution::P360))}
+pub(crate) fn preview_visible(focus:&Focus,id:&str)->bool{focus.lock().map(|p|p.displayed(id)).unwrap_or(true)}
 pub(crate) fn preview_resolution(focus:&Focus,id:&str,screen:bool)->Resolution{
     focus.lock().map(|p|if p.selected.as_deref()==Some(id){if screen{p.quality.send_screen}else{p.quality.send_camera}}else{Resolution::P360}).unwrap_or(Resolution::P360)
 }
@@ -88,7 +93,7 @@ impl Worker{
         let (send,commands)=tokio::sync::mpsc::channel(24);
         let (tx,recv)=tokio::sync::mpsc::channel(64);
         let (stop,cancel)=tokio::sync::watch::channel(false);
-        let frames=Frames::default();let output=frames.clone();let focus=Arc::new(Mutex::new(VideoPolicy{selected:None,quality}));let selected=focus.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
+        let frames=Frames::default();let output=frames.clone();let focus=Arc::new(Mutex::new(VideoPolicy{quality,..Default::default()}));let selected=focus.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
         std::thread::spawn(move||{
             let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .map_err(|_|"Runtime média indisponible.".to_owned())
@@ -103,7 +108,7 @@ impl Worker{
         let (send,commands)=tokio::sync::mpsc::channel(160);
         let (tx,recv)=tokio::sync::mpsc::channel(256);
         let (stop,cancel)=tokio::sync::watch::channel(false);
-        let frames=Frames::default();let output=frames.clone();let focus=Arc::new(Mutex::new(VideoPolicy{selected:None,quality}));let selected=focus.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
+        let frames=Frames::default();let output=frames.clone();let focus=Arc::new(Mutex::new(VideoPolicy{quality,..Default::default()}));let selected=focus.clone();let done=Arc::new(AtomicBool::new(false));let finished=done.clone();
         std::thread::spawn(move||{
             let result=tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
                 .map_err(|_|"Runtime média indisponible.".to_owned())
@@ -191,7 +196,10 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
             _=tick.tick()=>{
                 let wanted=focus.lock().map(|p|p.clone()).unwrap_or_default();
                 if wanted!=selected{
-                    for (id,(p,meta)) in &videos{p.set_video_quality(wanted.layer(id,meta.screen_target.is_some()));}
+                    for (id,(p,meta)) in &videos{
+                        if wanted.layer(id,meta.screen_target.is_some())!=selected.layer(id,meta.screen_target.is_some()){p.set_video_quality(wanted.layer(id,meta.screen_target.is_some()));}
+                        if wanted.displayed(id)!=selected.displayed(id){p.set_enabled(wanted.displayed(id));}
+                    }
                     selected=wanted;
                 }
                 remote.retain(|_,task|!task.is_finished());
@@ -258,6 +266,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         if videos.values().filter(|(_,m)|m.screen_target.is_some()==screen).count()>=4&&!videos.contains_key(&key){continue;}
                         if let Some(old)=remote.remove(&key){drop(old);clear_frame(&frames,&key,&ctx);}
                         publication.set_video_quality(selected.layer(&key,publication.source()==TrackSource::Screenshare));
+                        publication.set_enabled(selected.displayed(&key));
                         let owner=Some(participant.identity().to_string());
                         let meta=VideoMeta{name:participant.name(),owner,screen_target:(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string())};
                         let task=VideoTask::start(track.rtc_track(),key.clone(),meta.clone(),frames.clone(),focus.clone(),ctx.clone(),publication.is_muted());
@@ -527,7 +536,7 @@ impl MediaUi{
     }
     pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
     fn finish_stop(&mut self){
-        self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.remote_screens.clear();self.stopped_screens.clear();self.focused_screen=None;self.active=None;self.sources.clear();
+        self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.remote_screens.clear();self.stopped_screens.clear();self.focused_screen=None;self.enlarged=false;self.active=None;self.sources.clear();
     }
     fn stop_report(&mut self,session:&live::Session){
         self.retry_at=None;self.retry_count=0;
@@ -541,7 +550,7 @@ impl MediaUi{
     pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session,rooms:&BTreeMap<String,space::Conversation>,status:i32){
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{
-            if let Ok(mut focus)=worker.focus.lock(){if focus.selected!=self.focused_screen{focus.selected=self.focused_screen.clone();}focus.quality=self.quality;}
+            if let Ok(mut focus)=worker.focus.lock(){if focus.selected!=self.focused_screen{focus.selected=self.focused_screen.clone();}focus.quality=self.quality;focus.exclusive=self.enlarged&&self.focused_screen.is_some();focus.minimized=ctx.input(|i|i.viewport().minimized==Some(true));}
             for _ in 0..64{match worker.recv.try_recv(){Ok(u)=>updates.push(u),Err(_)=>break,}}
             let frames=worker.frames.lock().ok().map(|mut frames|std::mem::take(&mut *frames)).unwrap_or_default();
             for (id,frame) in frames{
@@ -852,6 +861,20 @@ mod transition_tests{
         assert_eq!(policy.receive("screen",true),Resolution::P2160);
         assert_eq!(policy.receive("other",true),Resolution::P360);
         policy.quality.receive_screen=Resolution::P1080;assert_eq!(policy.receive("screen",true),Resolution::P1080);
+    }
+    #[test]fn hidden_video_is_paused_without_affecting_focused_track(){
+        let mut policy=VideoPolicy::default();policy.selected=Some("screen".into());policy.quality.receive_screen=Resolution::P2160;
+        let focus=Arc::new(Mutex::new(policy.clone()));
+        assert_eq!(receive_request(&focus,"camera",false),Some(Resolution::P360));
+        policy.exclusive=true;*focus.lock().unwrap()=policy.clone();
+        assert_eq!(receive_request(&focus,"camera",false),None);
+        assert_eq!(receive_request(&focus,"screen",true),Some(Resolution::P2160));
+        assert!(!preview_visible(&focus,"local-camera"));
+        policy.minimized=true;*focus.lock().unwrap()=policy.clone();
+        assert_eq!(receive_request(&focus,"screen",true),None);
+        policy.minimized=false;policy.exclusive=false;*focus.lock().unwrap()=policy;
+        assert_eq!(receive_request(&focus,"camera",false),Some(Resolution::P360));
+        assert_eq!(receive_request(&focus,"screen",true),Some(Resolution::P2160));
     }
     #[test]fn no_room_auto_activates_from_invitation(){
         let mut ui=MediaUi::default();
