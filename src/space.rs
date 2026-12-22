@@ -170,7 +170,7 @@ pub struct PrivateIn {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct PrivateEvent {
-    #[prost(oneof="PrivateKind",tags="1,2,3,4,6,8,9,10,11,12,13,14,20,21")] pub kind:Option<PrivateKind>,
+    #[prost(oneof="PrivateKind",tags="1,2,3,4,6,8,9,10,11,12,13,14,16,17,18,20,21")] pub kind:Option<PrivateKind>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum PrivateKind {
@@ -188,6 +188,9 @@ pub enum PrivateKind {
     #[prost(message,tag="12")] Finalize(Strategy),
     #[prost(message,tag="13")] LiveKit(LiveKitInvitation),
     #[prost(message,tag="14")] LiveKitDisconnect(Empty),
+    #[prost(message,tag="16")] RosterAdd(UserChange),
+    #[prost(message,tag="17")] RosterUpdate(UserChange),
+    #[prost(message,tag="18")] RosterRemove(UserLeft),
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Mute { #[prost(bool,tag="1")] pub force:bool }
@@ -257,7 +260,7 @@ pub struct Tracker {
 #[derive(Default)]
 pub struct Transition {
     pub outgoing:Vec<Out>,
-    pub opened:Option<(String,String)>,
+    pub opened:Option<(String,String,&'static str)>,
     pub closed:Option<String>,
     pub error:Option<String>,
 }
@@ -299,6 +302,9 @@ impl Tracker {
     pub fn active(&self,name:&str)->Option<&str>{
         self.joined.get(name).filter(|_|self.wanted.contains_key(name)).map(String::as_str)
     }
+    pub fn joining(&self,name:&str)->bool{
+        self.wanted.contains_key(name)&&self.pending.values().any(|entry|matches!(entry,Pending::Join(n) if n==name))
+    }
     pub fn broadcast_filter(&self,name:&str)->Option<i32>{self.active(name)?;self.wanted.get(name).map(|w|w.filter).filter(|f|*f!=0)}
     pub fn answer(&mut self,a:Answer)->Transition{
         let Some(pending)=self.pending.remove(&a.id) else{return Transition::default()};
@@ -309,7 +315,7 @@ impl Tracker {
                 if let Some(kind)=self.wanted.get(&name).map(|w|w.kind){
                     t.outgoing.push(Out::AddFilter(Filter{name:Some(Name{name:name.clone()})}));
                     t.outgoing.push(self.query(Pending::Kind(name.clone()),QueryKind::Meeting(crate::meeting::Query{room:name.clone(),query:Some(crate::meeting::StateQuery{action:Some(crate::meeting::Action::SetKind(crate::meeting::SetKind{kind:kind.into()}))})})));
-                    t.opened=Some((name,joined.self_id));
+                    t.opened=Some((name,joined.self_id,kind));
                 }else{t.outgoing.extend(self.reconcile(&name));}
             }
             (Pending::Leave(name),Some(AnswerKind::Leave(_)))=>{
@@ -349,6 +355,7 @@ impl Line{
 #[derive(Default)]
 pub struct Conversation {
     pub self_id:String,
+    pub bubble:bool,
     pub users:BTreeMap<String,User>,
     pub messages:VecDeque<Line>,
     pub typing:BTreeMap<String,std::time::Instant>,

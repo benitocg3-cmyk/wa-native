@@ -50,10 +50,10 @@ impl Default for VideoSettings{
 #[derive(Clone,Debug,Serialize,Deserialize,PartialEq)]
 #[serde(default)]
 pub struct Settings{
-    pub mic:Option<String>,pub speaker:Option<String>,pub camera:u32,pub auto_listen:bool,
+    pub mic:Option<String>,pub speaker:Option<String>,pub camera:u32,pub auto_listen:bool,pub auto_bubbles:bool,
     pub map_audio:bool,pub map_volume:f32,pub zoom:f32,pub attention:bool,pub invite_sound:bool,pub duplicate_dont_remind:bool,pub video:VideoSettings,
 }
-impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true,duplicate_dont_remind:false,video:VideoSettings::default()}}}
+impl Default for Settings{fn default()->Self{Self{mic:None,speaker:None,camera:0,auto_listen:false,auto_bubbles:true,map_audio:true,map_volume:1.,zoom:1.,attention:true,invite_sound:true,duplicate_dont_remind:false,video:VideoSettings::default()}}}
 impl Settings{
     fn sanitize(&mut self){
         for name in [&mut self.mic,&mut self.speaker]{if name.as_ref().is_some_and(|s|s.is_empty()||s.len()>512||s.chars().any(char::is_control)){*name=None;}}
@@ -158,6 +158,7 @@ mod tests{
         let parsed:super::Preferences=serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(parsed.settings,p.settings);
         assert!(super::Preferences::default().remember);
+        let old:super::Settings=serde_json::from_str("{\"auto_listen\":false}").unwrap();assert!(old.auto_bubbles);assert!(!old.auto_listen);
     }
     #[test]fn no_identity_or_token_urls_in_history(){
         assert_eq!(super::safe_room("https://play.example.org/@/org/world/room").as_deref(),Some("https://play.example.org/@/org/world/room"));

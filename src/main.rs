@@ -628,7 +628,7 @@ impl NativeApp {
                     Ok(live::Update::MapEdits(edits))=>{for edit in edits{self.desks.observe(&edit);self.editor.incoming(edit,&mut self.scene,&mut self.world);}},
                     Ok(live::Update::MapEdit(edit))=>{self.desks.observe(&edit);self.editor.incoming(edit,&mut self.scene,&mut self.world);},
                     Ok(live::Update::MatrixAreaGranted(id))=>{if self.features.chat&&self.features.matrix{if let Some(open)=self.zones.matrix.get(&id){self.matrix.area(id,*open);if *open{self.matrix.visible=true;self.social.visible=false;self.shell.people=false;}}}},
-                    Ok(live::Update::SpaceOpened(name,id))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id);},
+                    Ok(live::Update::SpaceOpened(name,id,bubble))=>{self.meetings.open(name.clone(),id.clone());self.social.open(name,id,bubble);},
                     Ok(live::Update::SpaceClosed(name))=>{self.meetings.close(&name);self.social.close(&name);self.zones.broadcast.closed(&name);self.media.leave(&name);},
                     Ok(live::Update::Recording(request,result))=>self.recordings.result(ctx,request,result),
                     Ok(live::Update::Directory(request,result))=>self.directory.result(request,result),
@@ -643,6 +643,7 @@ impl NativeApp {
                     }},
                     Ok(live::Update::SpacePrivate(event))=>self.media.private(event,ctx),
                     Ok(live::Update::IceServers(servers))=>self.media.ice(servers),
+                    Ok(live::Update::IceFailed)=>self.media.ice_failed(),
                     Ok(live::Update::Details(update))=>{
                         if let Some(details)=update.details{
                             if let Some(peer)=self.peers.get_mut(&update.id){
@@ -1582,7 +1583,7 @@ impl eframe::App for NativeApp {
                 self.meetings.tick(ctx);
                 self.zone_controls.tick(ctx);
                 self.desks.tick(ctx,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,session);
-                self.media.poll(ctx,session,&self.social.rooms);
+                self.media.poll(ctx,session,&self.social.rooms,self.social.zone_status.unwrap_or(self.social.status));
                 if let Some(user)=self.matrix.user.clone().filter(|_|self.features.chat&&self.features.matrix){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
                 }

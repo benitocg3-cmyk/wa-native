@@ -27,6 +27,38 @@ pub(crate) enum Instruction{
     Disconnect(String)
 }
 impl Instruction{pub fn user(&self)->&str{match self{Self::Start{user,..}|Self::Signal{user,..}|Self::Disconnect(user)=>user}}}
+// A browser may send its SDP offer or early ICE candidates before our
+// WebRtcStart arrives. Keep only bounded, short-lived, connection-scoped data.
+#[derive(Default)]
+struct PendingSignals{
+    entries:std::collections::VecDeque<(Key,space::WebRtcSignal,Instant)>,bytes:usize,
+}
+impl PendingSignals{
+    fn prune(&mut self){
+        self.entries.retain(|(_,_,at)|at.elapsed()<Duration::from_secs(12));
+        self.bytes=self.entries.iter().map(|(_,m,_)|m.signal.len()).sum();
+    }
+    fn push(&mut self,key:Key,message:space::WebRtcSignal){
+        self.prune();
+        if key.0.is_empty()||key.0.len()>512||message.connection_id.is_empty()||message.connection_id.len()>512||message.signal.len()>256*1024{return;}
+        if self.entries.len()<96&&self.bytes.saturating_add(message.signal.len())<=1024*1024{
+            self.bytes+=message.signal.len();self.entries.push_back((key,message,Instant::now()));
+        }
+    }
+    fn take(&mut self,key:&Key,connection:&str)->Vec<space::WebRtcSignal>{
+        self.prune();
+        let mut result=Vec::new();let mut retained=std::collections::VecDeque::new();
+        while let Some((k,m,t))=self.entries.pop_front(){
+            if &k==key&&m.connection_id==connection{self.bytes=self.bytes.saturating_sub(m.signal.len());result.push(m);}
+            else{retained.push_back((k,m,t));}
+        }
+        self.entries=retained;result
+    }
+    fn discard(&mut self,user:&str,keep:Option<&str>){
+        self.entries.retain(|(k,m,_)|k.0!=user||keep.is_some_and(|id|m.connection_id==id));
+        self.bytes=self.entries.iter().map(|(_,m,_)|m.signal.len()).sum();
+    }
+}
 enum Callback{Ice(Key,Uuid,Value),Video(Key,Uuid,livekit::webrtc::video_track::RtcVideoTrack),Channel(Key,Uuid,DataChannel),Closed(Key,Uuid),ScreenStopped(Key,Uuid)}
 fn stopped_message(data:&[u8])->bool{
     data.len()<=4096&&serde_json::from_slice::<Value>(data).ok().and_then(|v|v.get("type").and_then(Value::as_str).map(str::to_owned)).as_deref()==Some("stream_stopped")
@@ -230,6 +262,28 @@ async fn add_screen(device:&Device,config:&RtcConfiguration,key:Key,connection:S
         if offer(&mut p,&key,tx,ctx).await.is_ok(){peers.insert(key,p);}
     }
 }
+async fn receive_signal(device:&Device,config:&RtcConfiguration,key:Key,msg:space::WebRtcSignal,sharing:bool,peers:&mut BTreeMap<Key,Peer>,videos:&mut BTreeMap<Key,VideoTask>,pending:&mut PendingSignals,frames:&Frames,callback:&mpsc::Sender<Callback>,tx:&mpsc::Sender<Update>,ctx:&egui::Context){
+    if key.1{
+        // A browser reuses the conversation connectionId on every share.
+        // The SDP origin identifies a newly created peer, not a renegotiation.
+        if let Some(origin)=new_offer_session(&msg){
+            let base=peers.get(&(key.0.clone(),false)).filter(|p|p.connection==msg.connection_id).map(|p|p.name.clone());
+            if let Some(name)=base{
+                let replace=peers.get(&key).is_some_and(|p|p.remote_session.as_ref().is_some_and(|old|old!=&origin)||p.connection!=msg.connection_id);
+                if replace{remove(&key,peers,videos,frames,tx,ctx);}
+                if !peers.contains_key(&key)&&peers.keys().filter(|k|k.1).count()<MAX_SCREEN_PEERS{
+                    if let Ok(p)=peer(device,config,&key,msg.connection_id.clone(),name,false,sharing,callback){peers.insert(key.clone(),p);}
+                }
+            }
+        }
+    }
+    if let Some(p)=peers.get_mut(&key).filter(|p|p.connection==msg.connection_id){
+        if let Err(e)=signal(p,&key,msg,tx,ctx).await{media::emit(tx,ctx,Update::Error(e));}
+        // Screen ICE may have arrived ahead of the offer which created this peer.
+        if key.1{for early in pending.take(&key,&p.connection){if let Err(e)=signal(p,&key,early,tx,ctx).await{media::emit(tx,ctx,Update::Error(e));}}}
+    }else{pending.push(key,msg);}
+}
+
 pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Command>,mut cancel:watch::Receiver<bool>,frames:Frames,focus:Focus,tx:mpsc::Sender<Update>,ctx:egui::Context)->Result<()>{
     let device=Device::new(media::quality(&focus))?;let config=ice_config(ice);
     let inputs=(0..device.factory.recording_devices().max(0) as u16).map(|i|device.factory.recording_device_name(i)).collect();
@@ -237,6 +291,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
     media::emit(&tx,&ctx,Update::Ready(inputs,outputs));
     let (callback,mut events)=mpsc::channel(256);
     let mut peers=BTreeMap::<Key,Peer>::new();
+    let mut pending=PendingSignals::default();
     let mut videos=BTreeMap::<Key,VideoTask>::new();
     let mut camera:Option<capture::Capture>=None;let mut screen:Option<capture::Capture>=None;
     let mut retries=BTreeMap::<String,Instant>::new();
@@ -247,7 +302,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
             _=tick.tick()=>{
                 if camera.as_ref().is_some_and(|c|!c.alive.load(Ordering::Acquire)){camera=None;device.camera.set_enabled(false);state.camera=false;media::emit(&tx,&ctx,Update::State(state));}
                 if screen.as_ref().is_some_and(|c|!c.alive.load(Ordering::Acquire)){screen=None;stop_screens(&device,&mut peers,&mut videos,&frames,&tx,&ctx).await;state.screen=false;media::emit(&tx,&ctx,Update::State(state));}
-                videos.retain(|_,task|!task.is_finished());
+                videos.retain(|_,task|!task.is_finished());pending.prune();
                 for (key,peer) in &peers{report(peer,media::receive_resolution(&focus,&frame_key(key),key.1));}
             }
             command=commands.recv()=>{
@@ -263,32 +318,25 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                         match peer(&device,&config,&key,connection.clone(),name.clone(),initiator,false,&callback){
                             Ok(mut p)=>{
                                 if initiator{if let Err(e)=offer(&mut p,&key,&tx,&ctx).await{media::emit(&tx,&ctx,Update::Error(e));continue;}}
-                                peers.insert(key,p);
+                                peers.insert(key.clone(),p);
+                                pending.discard(&user,Some(&connection));
+                                for msg in pending.take(&key,&connection){
+                                    receive_signal(&device,&config,key.clone(),msg,state.screen,&mut peers,&mut videos,&mut pending,&frames,&callback,&tx,&ctx).await;
+                                }
+                                let screen_key=(user.clone(),true);
+                                for msg in pending.take(&screen_key,&connection){
+                                    receive_signal(&device,&config,screen_key.clone(),msg,state.screen,&mut peers,&mut videos,&mut pending,&frames,&callback,&tx,&ctx).await;
+                                }
                                 if state.screen{add_screen(&device,&config,(user,true),connection,name,&mut peers,&callback,&tx,&ctx).await;}
                             }
                             Err(e)=>media::emit(&tx,&ctx,Update::Error(e)),
                         }
                     }
                     Command::Peer(Instruction::Signal{user,signal:msg,screen:is_screen})=>{
-                        let key=(user.clone(),is_screen);
-                        if is_screen{
-                            // A browser reuses the conversation connectionId on every share.
-                            // The SDP origin identifies a newly created peer, not a renegotiation.
-                            if let Some(origin)=new_offer_session(&msg){
-                                let base=peers.get(&(user.clone(),false)).filter(|p|p.connection==msg.connection_id).map(|p|p.name.clone());
-                                if let Some(name)=base{
-                                    let replace=peers.get(&key).is_some_and(|p|p.remote_session.as_ref().is_some_and(|old|old!=&origin)||p.connection!=msg.connection_id);
-                                    if replace{remove(&key,&mut peers,&mut videos,&frames,&tx,&ctx);}
-                                    if !peers.contains_key(&key)&&peers.keys().filter(|k|k.1).count()<MAX_SCREEN_PEERS{
-                                        if let Ok(p)=peer(&device,&config,&key,msg.connection_id.clone(),name,false,state.screen,&callback){peers.insert(key.clone(),p);}
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(p)=peers.get_mut(&key){if let Err(e)=signal(p,&key,msg,&tx,&ctx).await{media::emit(&tx,&ctx,Update::Error(e));}}
+                        receive_signal(&device,&config,(user,is_screen),msg,state.screen,&mut peers,&mut videos,&mut pending,&frames,&callback,&tx,&ctx).await;
                     }
                     Command::Peer(Instruction::Disconnect(user))=>{
-                        retries.remove(&user);for kind in [false,true]{remove(&(user.clone(),kind),&mut peers,&mut videos,&frames,&tx,&ctx);}
+                        pending.discard(&user,None);retries.remove(&user);for kind in [false,true]{remove(&(user.clone(),kind),&mut peers,&mut videos,&frames,&tx,&ctx);}
                     }
                     Command::Mic(on)=>{state.mic=device.microphone(on);if on&&!state.mic{media::emit(&tx,&ctx,Update::Error("Microphone indisponible.".into()));}}
                     Command::Camera(Some(index)) if camera.is_none()=>{
@@ -354,6 +402,14 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
 }
 #[cfg(test)]
 mod tests{
+    #[test]fn early_signals_are_replayed_only_for_matching_connection(){
+        let mut pending=super::PendingSignals::default();let key=("alice".into(),false);
+        for id in ["old","new","new"]{pending.push(key.clone(),crate::space::WebRtcSignal{signal:"{}".into(),connection_id:id.into()});}
+        pending.discard("alice",Some("new"));
+        assert!(pending.take(&key,"old").is_empty());
+        assert_eq!(pending.take(&key,"new").len(),2);
+        assert!(pending.entries.is_empty());assert_eq!(pending.bytes,0);
+    }
     #[test]fn stopped_message_only_accepts_actual_stop(){assert!(super::stopped_message(br#"{"type":"stream_stopped"}"#));assert!(!super::stopped_message(br#"{"type":"resolution"}"#));assert!(!super::stopped_message(b"invalid"));}
     #[test]fn sdp_session_distinguishes_restarts_not_renegotiation(){
         assert_eq!(super::sdp_session("v=0\r\no=- 100 2 IN IP4 127.0.0.1\r\n"),Some("100"));

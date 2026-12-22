@@ -336,6 +336,9 @@ pub struct MediaUi{
     desired:BTreeMap<String,Transport>,
     consent:Option<String>,
     auto_listen:bool,
+    auto_bubbles:bool,
+    ice_failed:bool,
+    retry_at:Option<Instant>,retry_count:u8,
     declined:BTreeSet<String>,
     closing:bool,
     restore:Option<State>,
@@ -476,7 +479,17 @@ impl MediaUi{
             _=>{}
         }
     }
-    pub fn ice(&mut self,ice:space::IceServers){self.ice=Some(ice);}
+    pub fn ice(&mut self,ice:space::IceServers){self.ice=Some(ice);self.ice_failed=false;}
+    pub fn ice_failed(&mut self){self.ice_failed=true;self.status="Configuration WebRTC indisponible. Réessaie depuis le bouton d’écoute.".into();}
+    pub fn preferred_output(&self)->Option<&str>{self.preferred_output.as_deref()}
+    fn auto_target(&self,rooms:&BTreeMap<String,space::Conversation>,status:i32)->Option<String>{
+        // Respect the server's availability state, particularly Busy (manual consent),
+        // DND and silent zones. Other spaces retain their existing opt-in setting.
+        let mut options=self.desired.keys().filter(|r|!self.declined.contains(*r)&&self.available(r).is_some()&&rooms.contains_key(*r))
+            .filter(|r|rooms.get(*r).is_some_and(|room|if room.bubble{self.auto_bubbles&&matches!(status,1|14)}else{self.auto_listen}));
+        let only=options.next()?.clone();
+        if options.next().is_none(){Some(only)}else{None}
+    }
     fn peer_event(&mut self,room:String,event:p2p::Instruction){
         if !matches!(&event,p2p::Instruction::Disconnect(_))&&self.blocked.get(&room).is_some_and(|ids|ids.contains(event.user())){return;}
         if self.direct && self.active.as_ref()==Some(&room)&&!self.closing{self.command(Command::Peer(event));return;}
@@ -487,26 +500,28 @@ impl MediaUi{
     }
     pub fn leave(&mut self,room:&str){
         self.declined.remove(room);
+        if self.consent.as_deref()==Some(room)||self.active.as_deref()==Some(room){self.retry_at=None;self.retry_count=0;}
         self.peers.remove(room);self.known.remove(room);
         self.invitations.remove(room);self.desired.remove(room);self.blocked.remove(room);
         if self.consent.as_deref()==Some(room){self.consent=None;self.restore=None;}
         if self.active.as_deref()==Some(room){self.begin_close(false);}
     }
     pub fn clear(&mut self){
-        let input=self.preferred_input.clone();let output=self.preferred_output.clone();let camera=self.camera_index;let auto=self.auto_listen;let quality=self.quality;
-        *self=Self::default();self.quality=quality;self.preferred_input=input;self.preferred_output=output;self.camera_index=camera;self.auto_listen=auto;
+        let input=self.preferred_input.clone();let output=self.preferred_output.clone();let camera=self.camera_index;let auto=self.auto_listen;let bubbles=self.auto_bubbles;let quality=self.quality;
+        *self=Self::default();self.quality=quality;self.preferred_input=input;self.preferred_output=output;self.camera_index=camera;self.auto_listen=auto;self.auto_bubbles=bubbles;
     }
     pub fn restore_preferences(&mut self,p:&crate::preferences::Settings){
-        self.preferred_input=p.mic.clone();self.preferred_output=p.speaker.clone();self.camera_index=p.camera;self.auto_listen=p.auto_listen;self.quality=p.video;
+        self.preferred_input=p.mic.clone();self.preferred_output=p.speaker.clone();self.camera_index=p.camera;self.auto_listen=p.auto_listen;self.auto_bubbles=p.auto_bubbles;self.quality=p.video;
     }
     pub fn preferences(&self,p:&mut crate::preferences::Settings){
-        p.mic=self.preferred_input.clone();p.speaker=self.preferred_output.clone();p.camera=self.camera_index;p.auto_listen=self.auto_listen;p.video=self.quality;
+        p.mic=self.preferred_input.clone();p.speaker=self.preferred_output.clone();p.camera=self.camera_index;p.auto_listen=self.auto_listen;p.auto_bubbles=self.auto_bubbles;p.video=self.quality;
     }
     pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
     fn finish_stop(&mut self){
         self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.remote_screens.clear();self.stopped_screens.clear();self.focused_screen=None;self.active=None;self.sources.clear();
     }
     fn stop_report(&mut self,session:&live::Session){
+        self.retry_at=None;self.retry_count=0;
         if let Some(room)=self.active.clone().or_else(||self.consent.clone()){self.declined.insert(room);}
         if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
         self.reported=State::default();self.consent=None;self.begin_close(false);
@@ -514,7 +529,7 @@ impl MediaUi{
     fn command(&mut self,c:Command){
         if let Some(w)=&self.worker{if self.closing{return;}if let Ok(mut focus)=w.focus.lock(){focus.quality=self.quality;}if w.send.try_send(c).is_err(){self.status="Commande média indisponible.".into();}}
     }
-    pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session,rooms:&BTreeMap<String,space::Conversation>){
+    pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session,rooms:&BTreeMap<String,space::Conversation>,status:i32){
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{
             if let Ok(mut focus)=worker.focus.lock(){if focus.selected!=self.focused_screen{focus.selected=self.focused_screen.clone();}focus.quality=self.quality;}
@@ -562,15 +577,27 @@ impl MediaUi{
         let done=self.worker.as_ref().is_some_and(|w|w.done.load(Ordering::Acquire));
         if done{
             if let Some(room)=self.active.clone(){let _=session.command(live::Command::MediaState{room,mic:false,camera:false,screen:false});}
-            if !self.closing{if let Some(room)=self.active.clone(){self.declined.insert(room);}self.consent=None;self.restore=None;}
+            if !self.closing{
+                // Retry a failed initial transport automatically, with no reactivation
+                // of previously used camera/mic. A user hang-up never retries.
+                let can_retry=self.retry_count<2&&self.active.as_ref().is_some_and(|room|self.consent.as_ref()==Some(room)&&rooms.contains_key(room)&&self.available(room).is_some());
+                self.restore=None;
+                if can_retry{
+                    self.retry_count+=1;let delay=Duration::from_secs(u64::from(self.retry_count));self.retry_at=Some(Instant::now()+delay);
+                    self.status=format!("Connexion média interrompue · nouvelle tentative {}/2",self.retry_count);
+                    ctx.request_repaint_after(delay);
+                }else{if let Some(room)=self.active.clone(){self.declined.insert(room);}self.consent=None;self.retry_at=None;}
+            }
             self.reported=State::default();self.finish_stop();
         }
         if self.worker.is_none(){
-            if self.consent.is_none()&&self.auto_listen{
-                let options:Vec<_>=self.desired.keys().filter(|r|!self.declined.contains(*r)&&self.available(r).is_some()).cloned().collect();
-                if options.len()==1{self.consent=Some(options[0].clone());self.restore=None;}
+            if self.consent.is_none(){
+                if let Some(room)=self.auto_target(rooms,status){self.consent=Some(room);self.restore=None;self.retry_count=0;}
             }
-            if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}
+            if let Some(at)=self.retry_at{
+                if Instant::now()>=at{self.retry_at=None;}else{ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));}
+            }
+            if self.retry_at.is_none(){if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}}
         }
         if !self.state.screen{self.textures.remove("local-screen");}
         if !self.state.camera{self.textures.remove("local-camera");}
@@ -616,16 +643,20 @@ impl MediaUi{
             if self.worker.is_none(){
                 let options:Vec<_>=self.desired.keys().filter(|room|self.available(room).is_some()).cloned().collect();
                 if self.consent.is_some(){
-                    ui.spinner();if crate::icons::compact(ui,crate::icons::Icon::Hangup,false,true,"Annuler la connexion média"){if let Some(room)=self.consent.take(){self.declined.insert(room);}self.restore=None;}
+                    ui.spinner();if crate::icons::compact(ui,crate::icons::Icon::Hangup,false,true,"Annuler la connexion média"){if let Some(room)=self.consent.take(){self.declined.insert(room);}self.restore=None;self.retry_at=None;self.retry_count=0;}
+                }else if self.ice_failed&&self.desired.values().any(|t|*t==Transport::Direct)&&self.ice.is_none(){
+                    if crate::icons::compact(ui,crate::icons::Icon::Listen,false,true,"Réessayer la connexion WebRTC"){
+                        if session.command(live::Command::RequestIce).is_ok(){self.ice_failed=false;self.status="Nouvelle tentative WebRTC…".into();}
+                    }
                 }else if options.len()==1{
                     if crate::icons::compact(ui,crate::icons::Icon::Listen,false,true,"Rejoindre la conversation, micro et caméra coupés"){
-                        let room=options[0].clone();self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
+                        let room=options[0].clone();self.declined.remove(&room);self.retry_at=None;self.retry_count=0;self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
                     }
                 }else if !options.is_empty(){
                     crate::icons::menu(ui,crate::icons::Icon::Listen,false,"Rejoindre une conversation",|ui|{
                         for room in options{
                             if ui.button(room.chars().take(80).collect::<String>()).clicked(){
-                                self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
+                                self.declined.remove(&room);self.retry_at=None;self.retry_count=0;self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
                             }
                         }
                     });
@@ -678,7 +709,8 @@ impl MediaUi{
     }
     pub fn settings(&mut self,ui:&mut egui::Ui){
         self.quality_settings(ui);ui.separator();
-        if ui.checkbox(&mut self.auto_listen,"Écouter automatiquement les conversations").changed()&&self.auto_listen{self.declined.clear();}
+        if ui.checkbox(&mut self.auto_bubbles,"Rejoindre automatiquement les bulles de proximité").changed()&&self.auto_bubbles{self.declined.clear();}
+        if ui.checkbox(&mut self.auto_listen,"Écouter automatiquement les autres espaces").changed()&&self.auto_listen{self.declined.clear();}
         ui.small("Ce réglage est mémorisé. Le micro et la caméra restent coupés lors d’un nouvel appel.");
         if !self.status.is_empty(){ui.small(&self.status);}
         if !self.ready||self.closing{
@@ -795,6 +827,14 @@ fn media_badges(ui:&mut egui::Ui,mic:bool,cam:bool){
 #[cfg(test)]
 mod transition_tests{
     use super::*;
+    #[test]fn bubble_auto_listening_respects_status_and_manual_hangup(){
+        let mut ui=MediaUi::default();ui.restore_preferences(&crate::preferences::Settings::default());
+        let room="bubble".to_owned();ui.desired.insert(room.clone(),Transport::LiveKit);
+        ui.invitations.insert(room.clone(),space::LiveKitInvitation{token:"unused".into(),server_url:"https://example.test".into()});
+        let rooms=BTreeMap::from([(room.clone(),space::Conversation{bubble:true,..Default::default()})]);
+        assert_eq!(ui.auto_target(&rooms,1),Some(room.clone()));assert_eq!(ui.auto_target(&rooms,9),None);
+        assert_eq!(ui.auto_target(&rooms,8),None);ui.declined.insert(room);assert_eq!(ui.auto_target(&rooms,1),None);
+    }
     #[test]fn only_focused_video_uses_selected_resolution(){
         let mut policy=VideoPolicy::default();policy.quality.receive_screen=Resolution::P2160;policy.selected=Some("screen".into());
         assert_eq!(policy.receive("screen",true),Resolution::P2160);

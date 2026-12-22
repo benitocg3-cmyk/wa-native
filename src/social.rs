@@ -27,9 +27,9 @@ pub struct Social {
 }
 impl Social {
     pub fn reset(&mut self){*self=Self{status:1,visible:false,..Default::default()};}
-    pub fn open(&mut self,name:String,self_id:String){
+    pub fn open(&mut self,name:String,self_id:String,bubble:bool){
         if self.rooms.len()>=24 && !self.rooms.contains_key(&name){return;}
-        self.rooms.entry(name.clone()).or_default().self_id=self_id;
+        let room=self.rooms.entry(name.clone()).or_default();room.self_id=self_id;room.bubble=bubble;
         if self.selected.is_none(){self.selected=Some(name);}
     }
     pub fn close(&mut self,name:&str){

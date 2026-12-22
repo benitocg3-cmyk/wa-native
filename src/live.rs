@@ -24,10 +24,10 @@ pub enum Update {
     End(String), DuplicateSession,
     ProfileSaved{result:Result<(),String>,name:Option<String>},
     MeetingInvite(MeetingRequestReceived),MeetingInviteResponse(MeetingResponseReceived),MeetingInviteLimit,MeetingInviteClosed,
-    SpaceOpened(String,String), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
+    SpaceOpened(String,String,bool), SpaceClosed(String), MatrixAreaGranted(String), MapEdit(crate::mapedit::Edit), MapEdits(Vec<crate::mapedit::Edit>), AccessTags(Vec<String>), JoinReady(bool), AreaVariable(AreaVariable),
     Variable(crate::protocol::Variable), ScriptEvent(crate::protocol::ScriptEvent), ScriptReply(u64,bool),
     SpaceUsers(space::Users), SpaceUser(space::UserChange), SpaceUserLeft(space::UserLeft),
-    SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers),
+    SpaceEvent(space::PublicIn), SpacePrivate(space::PrivateIn), IceServers(space::IceServers), IceFailed,
     Details(PeerDetails), Emote(EmoteEvent), MoveTo(Position), Teleport(String), Notice(String),
 }
 
@@ -61,6 +61,7 @@ pub enum Command {
     ScriptEvent{request:u64,event:crate::protocol::SendScriptEvent},
     Say(String), Emote(String), Availability(i32), ChatId(String), Outline(Option<u32>),
     EnterArea(space::Request),EnterBroadcast{request:space::Request,filter:i32,global:bool},BroadcastState{room:String,speaker:bool,attendees:bool}, ExitArea(String), MatrixAreaEnter(String), MatrixAreaLeave(String),
+    RequestIce,
     MediaState{room:String,mic:bool,camera:bool,screen:bool},
     MediaSignal{room:String,receiver:String,signal:space::WebRtcSignal,screen:bool},
     MediaRestart{room:String,user:Option<String>,connection:Option<String>},
@@ -221,6 +222,66 @@ fn notify(tx: &SyncSender<Update>, ctx: &egui::Context, update: Update) -> Resul
     Ok(())
 }
 
+// A server can start sending peer signalling and roster changes while the join
+// query is still in flight. Retain only events for a server-authorized pending
+// join, and release them in wire order after the space has been opened.
+#[derive(Default)]
+struct EarlySpace {
+    events:std::collections::VecDeque<(String,Sub,usize)>,bytes:usize,
+}
+impl EarlySpace {
+    fn push(&mut self,name:String,event:Event){
+        let sub=Sub{event:Some(event)};let size=sub.encoded_len();
+        if self.events.len()<64&&self.bytes.saturating_add(size)<=1024*1024{
+            self.bytes+=size;self.events.push_back((name,sub,size));
+        }
+    }
+    fn take(&mut self,name:&str)->Vec<Event>{
+        let mut result=Vec::new();let mut rest=std::collections::VecDeque::new();
+        while let Some((n,sub,size))=self.events.pop_front(){
+            if n==name{self.bytes=self.bytes.saturating_sub(size);if let Some(event)=sub.event{result.push(event);}}
+            else{rest.push_back((n,sub,size));}
+        }
+        self.events=rest;result
+    }
+    fn discard(&mut self,name:&str){drop(self.take(name));}
+}
+fn space_event_name(event:&Event)->Option<&str>{
+    match event{
+        Event::Meeting(p)=>Some(&p.room),Event::SpaceUsers(u)=>Some(&u.name),
+        Event::SpaceUser(u)|Event::SpaceUpdate(u)=>Some(&u.name),Event::SpaceUserLeft(u)=>Some(&u.name),
+        Event::Public(e)=>Some(&e.name),Event::Private(e)=>Some(&e.name),_=>None,
+    }
+}
+/// Convert the private roster-sync form as well as regular watched-space events.
+/// The outer envelope carries the local room name even when the nested message
+/// contains an internal/world-prefixed space name.
+fn space_update(event:Event)->Option<Update>{
+    Some(match event{
+        Event::Meeting(mut p)=>{if p.patch.len()>1024*1024{p.patch.clear();}Update::MeetingPatch(p)},
+        Event::SpaceUsers(u)=>Update::SpaceUsers(u),
+        Event::SpaceUser(u)|Event::SpaceUpdate(u)=>Update::SpaceUser(u),
+        Event::SpaceUserLeft(u)=>Update::SpaceUserLeft(u),
+        Event::Public(e)=>Update::SpaceEvent(e),
+        Event::Private(mut e)=>{
+            match e.event.as_mut().and_then(|v|v.kind.take()){
+                Some(space::PrivateKind::RosterAdd(mut u))|Some(space::PrivateKind::RosterUpdate(mut u))=>{u.name=e.name;Update::SpaceUser(u)},
+                Some(space::PrivateKind::RosterRemove(mut u))=>{u.name=e.name;Update::SpaceUserLeft(u)},
+                Some(kind)=>{if let Some(v)=e.event.as_mut(){v.kind=Some(kind);}Update::SpacePrivate(e)},
+                None=>return None,
+            }
+        }
+        _=>return None,
+    })
+}
+fn needs_ice(event:&Update)->bool{
+    matches!(event,Update::SpacePrivate(e) if e.event.as_ref().and_then(|v|v.kind.as_ref()).is_some_and(|kind|match kind{
+        space::PrivateKind::WebRtcStart(_)=>true,
+        space::PrivateKind::Strategy(s)|space::PrivateKind::Switch(s)=>s.strategy=="WEBRTC",
+        _=>false,
+    }))
+}
+const ICE_QUERY:i32=1_000_000_000;
 pub fn start(identity:crate::auth::Identity, textures:Vec<String>, companion:Option<String>, profile_update:Option<crate::auth::ProfileUpdate>, name: String, initial: Position, view: View, ctx: egui::Context) -> Session {
     let (tx, inbox) = mpsc::sync_channel(256);
     let (moves, positions) = watch::channel(initial);
@@ -278,7 +339,10 @@ async fn run(
     let mut can_edit=false;let mut admin_confirmed=false;
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
-    let mut ice_requested=false;
+    let mut early=EarlySpace::default();
+    let mut ice_ready=false;let mut ice_needed=false;let mut ice_attempts=0u8;
+    let mut next_ice=tokio::time::Instant::now();
+
     let mut next_meeting_query=900_000_000i32;
     let mut record_query:Option<(i32,u64,std::time::Instant,crate::recordings::Request)>=None;
     let mut next_record_query=2_100_000_000i32;
@@ -301,6 +365,12 @@ async fn run(
     loop {
         tokio::select! {
             _ = cancel.changed() => { let _ = sink.send(Message::Close(None)).await; return Ok(()); }
+            _ = tokio::time::sleep_until(next_ice), if ice_needed&&!ice_ready=>{
+                if ice_attempts<3{
+                    ice_attempts+=1;next_ice=tokio::time::Instant::now()+Duration::from_secs(3);
+                    sink.send(next_out(Out::Query(space::Query{id:ICE_QUERY,kind:Some(space::QueryKind::Ice(Empty{}))}))).await.map_err(|_|"ICE indisponible.")?;
+                }else{ice_needed=false;notify(tx,ctx,Update::IceFailed)?;}
+            }
             _ = tokio::time::sleep_until(deadline) => return Err("Aucune réponse attendue du serveur.".into()),
             changed = positions.changed() => {
                 if changed.is_err() { return Ok(()); }
@@ -337,6 +407,7 @@ async fn run(
                 let mut echo=None;
                 let mut script_ack=None;
                 match command {
+                    Command::RequestIce if !ice_ready=>{ice_attempts=0;ice_needed=true;next_ice=tokio::time::Instant::now();}
                     Command::MeetingAction{room,request,action}=>{
                         meeting_queries.retain(|_,(_,_,at,timeout)|at.elapsed()<*timeout);
                         if spaces.active(&room).is_some()&&meeting_queries.len()<24&&!meeting_queries.values().any(|(r,_,_,_)|r==&room)&&crate::activities::valid_action(&action)&&crate::annotation::valid_action(&action)&&crate::meeting::valid_action(&action){
@@ -493,7 +564,7 @@ async fn run(
                             outgoing.push(Out::MediaState(space::UserChange{name:room,user:Some(space::User{id:id.to_owned(),megaphone:speaker,attendees,..Default::default()}),mask:Some(space::FieldMask{paths})}));
                         }}
                     }
-                    Command::ExitArea(name)=>{meeting_queries.retain(|_,(r,_,_,_)|r!=&name);outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
+                    Command::ExitArea(name)=>{early.discard(&name);meeting_queries.retain(|_,(r,_,_,_)|r!=&name);outgoing.extend(spaces.leave(&name));notify(tx,ctx,Update::SpaceClosed(name))?;}
                     _=>{}
                 }
                 for out in outgoing {sink.send(next_out(out)).await.map_err(|_|"Envoi interrompu.")?;}
@@ -539,9 +610,11 @@ async fn run(
                                 notify(tx, ctx, Update::Joined(user))?;
                             }
                             Some(In::JoinSpace(request)) if joined=>{
+                                if !ice_ready&&!ice_needed&&ice_attempts>=3{ice_attempts=0;}
                                 for out in spaces.request(request){sink.send(next_out(out)).await.map_err(|_|"Join espace interrompu.")?;}
                             }
                             Some(In::LeaveSpace(space)) if joined=>{
+                                early.discard(&space.name);
                                 meeting_queries.retain(|_,(r,_,_,_)|r!=&space.name);
                                 for out in spaces.leave(&space.name){sink.send(next_out(out)).await.map_err(|_|"Sortie espace interrompue.")?;}
                                 notify(tx,ctx,Update::SpaceClosed(space.name))?;
@@ -564,8 +637,8 @@ async fn run(
                                     notify(tx,ctx,Update::FileToken(request,token))?;continue;
                                 }
                                 if let Some((room,request,_,_))=meeting_queries.remove(&answer.id){if spaces.active(&room).is_some(){notify(tx,ctx,Update::MeetingResult(room,request,matches!(answer.kind,Some(space::AnswerKind::Meeting(_)))))?;}continue;}
-                                if answer.id==1_000_000_000{
-                                    if let Some(space::AnswerKind::Ice(servers))=answer.kind{notify(tx,ctx,Update::IceServers(servers))?;}
+                                if answer.id==ICE_QUERY{
+                                    if let Some(space::AnswerKind::Ice(servers))=answer.kind{ice_ready=true;ice_needed=false;notify(tx,ctx,Update::IceServers(servers))?;}
                                     continue;
                                 }
                                 if let Some((request,_))=script_queries.remove(&answer.id){notify(tx,ctx,Update::ScriptReply(request,matches!(answer.kind,Some(space::AnswerKind::ScriptEvent(_)))))?;continue;}
@@ -576,8 +649,14 @@ async fn run(
                                 }
                                 let transition=spaces.answer(answer);
                                 for out in transition.outgoing {sink.send(next_out(out)).await.map_err(|_|"Espace interrompu.")?;}
-                                if let Some((name,id))=transition.opened{notify(tx,ctx,Update::SpaceOpened(name,id))?;}
-                                if let Some(name)=transition.closed{notify(tx,ctx,Update::SpaceClosed(name))?;}
+                                if let Some((name,id,kind))=transition.opened{
+                                    notify(tx,ctx,Update::SpaceOpened(name.clone(),id,kind=="bubble"))?;
+                                    for event in early.take(&name){if let Some(update)=space_update(event){
+                                        if needs_ice(&update)&&!ice_ready&&!ice_needed&&ice_attempts<3{ice_needed=true;next_ice=tokio::time::Instant::now();}
+                                        notify(tx,ctx,update)?;
+                                    }}
+                                }
+                                if let Some(name)=transition.closed{early.discard(&name);notify(tx,ctx,Update::SpaceClosed(name))?;}
                                 if let Some(error)=transition.error{notify(tx,ctx,Update::Notice(error))?;}
                             }
                             Some(In::FollowRequest(msg)) if joined=>notify(tx,ctx,Update::FollowRequest(msg))?,
@@ -599,6 +678,15 @@ async fn run(
                             Some(In::Teleport(msg)) if joined=>notify(tx,ctx,Update::Teleport(msg.map))?,
                             Some(In::Batch(batch)) => {
                                 for event in batch.events.into_iter().filter_map(|s| s.event) {
+                                    if let Some(name)=space_event_name(&event).map(str::to_owned){
+                                        if spaces.active(&name).is_some(){
+                                            if let Some(update)=space_update(event){
+                                                if needs_ice(&update)&&!ice_ready&&!ice_needed&&ice_attempts<3{ice_needed=true;next_ice=tokio::time::Instant::now();}
+                                                notify(tx,ctx,update)?;
+                                            }
+                                        }else if spaces.joining(&name){early.push(name,event);}
+                                        continue;
+                                    }
                                     match event {
                                         Event::Duplicate(_)=>notify(tx,ctx,Update::DuplicateSession)?,
                                         Event::Ping(_) => {
@@ -617,19 +705,7 @@ async fn run(
                                         Event::MapEdit(mut edit) if joined=>{edit.strip_upload();notify(tx,ctx,Update::MapEdit(edit))?;},
                                         Event::AreaVariable(v) if joined=>notify(tx,ctx,Update::AreaVariable(v))?,
                                         Event::Emote(emote) if joined=>notify(tx,ctx,Update::Emote(emote))?,
-                                        Event::Meeting(mut patch) if spaces.active(&patch.room).is_some()=>{if patch.patch.len()>1024*1024{patch.patch.clear();}notify(tx,ctx,Update::MeetingPatch(patch))?;},
-                                        Event::SpaceUsers(users) if spaces.active(&users.name).is_some()=>notify(tx,ctx,Update::SpaceUsers(users))?,
-                                        Event::SpaceUser(user)|Event::SpaceUpdate(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUser(user))?,
-                                        Event::SpaceUserLeft(user) if spaces.active(&user.name).is_some()=>notify(tx,ctx,Update::SpaceUserLeft(user))?,
-                                        Event::SpaceDestroyed(space)=>{meeting_queries.retain(|_,(r,_,_,_)|r!=&space.name);spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
-                                        Event::Public(event) if spaces.active(&event.name).is_some()=>notify(tx,ctx,Update::SpaceEvent(event))?,
-                                        Event::Private(event) if spaces.active(&event.name).is_some()=>{
-                                            if !ice_requested && event.event.as_ref().and_then(|e|e.kind.as_ref()).is_some_and(|kind|matches!(kind,space::PrivateKind::WebRtcStart(_))){
-                                                ice_requested=true;
-                                                sink.send(next_out(Out::Query(space::Query{id:1_000_000_000,kind:Some(space::QueryKind::Ice(Empty{}))}))).await.map_err(|_|"ICE indisponible.")?;
-                                            }
-                                            notify(tx,ctx,Update::SpacePrivate(event))?;
-                                        }
+                                        Event::SpaceDestroyed(space)=>{early.discard(&space.name);meeting_queries.retain(|_,(r,_,_,_)|r!=&space.name);spaces.destroy(&space.name);notify(tx,ctx,Update::SpaceClosed(space.name))?;}
                                         _ => {}
                                     }
                                 }
@@ -786,19 +862,32 @@ mod tests {
             send(&mut socket,3,In::JoinSpace(space::Request{name:"bubble".into(),properties:vec!["name".into()]})).await;
             let Out::Query(query)=recv(&mut socket).await else{panic!("missing space query")};
             assert!(matches!(query.kind,Some(space::QueryKind::Join(space::Join{ref name,filter:0,..})) if name=="bubble"));
-            send(&mut socket,4,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Join(space::Joined{self_id:"me".into()}))})).await;
+            // The pusher can send private roster sync and SDP setup before its query answer.
+            let user=space::User{id:"peer".into(),name:"Alice".into(),..Default::default()};
+            let roster=space::PrivateIn{name:"bubble".into(),receiver:"me".into(),sender:Some(user.clone()),
+                event:Some(space::PrivateEvent{kind:Some(space::PrivateKind::RosterAdd(space::UserChange{name:"world.bubble".into(),user:Some(user.clone()),mask:None}))})};
+            let start=space::PrivateIn{name:"bubble".into(),receiver:"me".into(),sender:Some(user),
+                event:Some(space::PrivateEvent{kind:Some(space::PrivateKind::WebRtcStart(space::WebRtcStart{user_id:"peer".into(),initiator:false,connection_id:"call-1".into()}))})};
+            send(&mut socket,4,In::Batch(Batch{events:vec![Sub{event:Some(Event::Private(roster))},Sub{event:Some(Event::Private(start))}]})).await;
+            send(&mut socket,5,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Join(space::Joined{self_id:"me".into()}))})).await;
             assert!(matches!(recv(&mut socket).await,Out::AddFilter(_)));
             assert!(matches!(recv(&mut socket).await,Out::Query(space::Query{kind:Some(space::QueryKind::Meeting(_)),..})));
-            send(&mut socket,5,In::Batch(Batch{events:vec![Sub{event:Some(Event::SpaceUsers(space::Users{name:"bubble".into(),users:vec![space::User{id:"peer".into(),name:"Alice".into(),..Default::default()}]}))}]})).await;
-            let Out::Public(public)=recv(&mut socket).await else{panic!("missing chat")};
-            assert_eq!(public.name,"bubble");
-            assert!(matches!(public.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Bonjour"));
-            send(&mut socket,6,In::Batch(Batch{events:vec![Sub{event:Some(Event::Public(space::PublicIn{name:"bubble".into(),sender:"peer".into(),event:Some(space::PublicEvent{kind:Some(space::PublicKind::Chat(space::Chat{text:"Salut".into(),id:Some("reply".into()),..Default::default()}))})}))}]})).await;
-            send(&mut socket,7,In::LeaveSpace(space::Name{name:"bubble".into()})).await;
+            send(&mut socket,6,In::Batch(Batch{events:vec![Sub{event:Some(Event::SpaceUsers(space::Users{name:"bubble".into(),users:vec![space::User{id:"peer".into(),name:"Alice".into(),..Default::default()}]}))}]})).await;
+            let mut saw_chat=false;let mut saw_ice=false;
+            while !saw_chat||!saw_ice{match recv(&mut socket).await{
+                Out::Public(public)=>{assert_eq!(public.name,"bubble");assert!(matches!(public.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Bonjour"));saw_chat=true;}
+                Out::Query(query) if matches!(query.kind,Some(space::QueryKind::Ice(_)))=>{
+                    assert_eq!(query.id,ICE_QUERY);saw_ice=true;
+                    send(&mut socket,7,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Ice(space::IceServers::default()))})).await;
+                }
+                _=>panic!("unexpected command"),
+            }}
+            send(&mut socket,8,In::Batch(Batch{events:vec![Sub{event:Some(Event::Public(space::PublicIn{name:"bubble".into(),sender:"peer".into(),event:Some(space::PublicEvent{kind:Some(space::PublicKind::Chat(space::Chat{text:"Salut".into(),id:Some("reply".into()),..Default::default()}))})}))}]})).await;
+            send(&mut socket,9,In::LeaveSpace(space::Name{name:"bubble".into()})).await;
             assert!(matches!(recv(&mut socket).await,Out::RemoveFilter(_)));
             let Out::Query(query)=recv(&mut socket).await else{panic!("missing leave")};
             assert!(matches!(query.kind,Some(space::QueryKind::Leave(_))));
-            send(&mut socket,8,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Leave(Empty{}))})).await;
+            send(&mut socket,10,In::Answer(space::Answer{id:query.id,kind:Some(space::AnswerKind::Leave(Empty{}))})).await;
             socket.send(Message::Close(None)).await.unwrap();
         });
         let (tx,inbox)=mpsc::sync_channel(256);
@@ -810,13 +899,16 @@ mod tests {
         let ctx=egui::Context::default();
         let session=run(Connection{url:url::Url::parse(&format!("ws://{address}")).unwrap(),token:"fixture-token".into()},"Moi".into(),initial,View{left:0,top:0,right:100,bottom:100},positions,view_rx,cancel,commands,&tx,&ctx);
         let ui=async{
-            let mut received=false;
+            let mut received=false;let mut opened=false;let mut roster=false;let mut start=false;let mut ice=false;
             loop{
                 match inbox.try_recv(){
                     Ok(Update::JoinReady(_))=>cmd.send(Command::ReadyJoin(Some(initial))).await.unwrap(),
-                    Ok(Update::SpaceOpened(name,id))=>{assert_eq!(id,"me");cmd.send(Command::Chat{room:name,text:"Bonjour".into(),quote:None}).await.unwrap();}
+                    Ok(Update::SpaceOpened(name,id,bubble))=>{assert_eq!(id,"me");assert!(bubble);opened=true;cmd.send(Command::Chat{room:name,text:"Bonjour".into(),quote:None}).await.unwrap();}
+                    Ok(Update::SpaceUser(user))=>{assert!(opened);assert_eq!(user.name,"bubble");assert_eq!(user.user.unwrap().id,"peer");roster=true;}
+                    Ok(Update::SpacePrivate(event))=>{assert!(opened&&roster);assert!(matches!(event.event.unwrap().kind,Some(space::PrivateKind::WebRtcStart(_))));start=true;}
+                    Ok(Update::IceServers(_))=>{ice=true;}
                     Ok(Update::SpaceEvent(event)) if event.sender=="peer"=>{assert!(matches!(event.event.unwrap().kind,Some(space::PublicKind::Chat(chat)) if chat.text=="Salut"));received=true;}
-                    Ok(Update::SpaceClosed(name)) if name=="bubble"=>{assert!(received);break;}
+                    Ok(Update::SpaceClosed(name)) if name=="bubble"=>{assert!(received&&roster&&start&&ice);break;}
                     Ok(_)|Err(mpsc::TryRecvError::Empty)=>tokio::time::sleep(Duration::from_millis(5)).await,
                     Err(mpsc::TryRecvError::Disconnected)=>panic!("missing space close"),
                 }
