@@ -92,7 +92,7 @@ struct NativeApp {
     account_name:Option<String>,
     profile_caps:network::ProfileCapabilities,
     save_profile_on_join:bool,
-    profile_save_pending:Option<Receiver<Result<(),String>>>,
+    profile_save_pending:Option<Receiver<(Result<(),String>,Option<String>)>>,
     profile_notice:String,
     desks:personal::Desks,
     directory:directory::Directory,
@@ -308,6 +308,7 @@ impl NativeApp {
 
     fn accept_preview(&mut self,ctx: &egui::Context,preview: network::Preview) {
                 self.features=preview.features;
+                if self.features.force_name{if let Some(name)=&self.account_name{self.player_name=name.clone();}}
                 self.room=preview.room_url.clone();
                 self.map_url=preview.map_url;self.raw_map=preview.raw_map;
                 self.title = preview.name;
@@ -474,7 +475,7 @@ impl NativeApp {
                                 let ids:Vec<_>=self.textures.iter().map(|t|t.id.clone()).collect();
                                 let valid=auth::valid_texture_ids(&ids);
                                 let name=self.player_name.trim().to_owned();
-                                let changed_name=(explicit&&self.profile_caps.name&&self.account_name.as_ref()!=Some(&name)).then_some(name);
+                                let changed_name=(explicit&&self.profile_caps.name&&!self.features.force_name&&self.account_name.as_ref()!=Some(&name)).then_some(name);
                                 let changed_avatar=(explicit&&self.profile_caps.textures&&valid&&!self.use_account_avatar).then(||ids.clone());
                                 if valid{
                                     if let Some(uuid)=&self.account_uuid{
@@ -484,11 +485,14 @@ impl NativeApp {
                                 }
                                 if let Some(identity)=self.identity.as_ref().filter(|id|id.room==*room&&id.pusher==*pusher).cloned(){
                                     if changed_name.is_some()||changed_avatar.is_some(){
-                                        if let Some(name)=&changed_name{self.account_name=Some(name.clone());}
                                         let (tx,rx)=mpsc::channel();self.profile_save_pending=Some(rx);
                                         self.profile_notice="Synchronisation du profil avec le serveur…".into();
                                         let ui=ctx.clone();
-                                        std::thread::spawn(move||{let _=tx.send(auth::save_profile(identity,changed_name,changed_avatar,None));ui.request_repaint();});
+                                        std::thread::spawn(move||{
+                                            let saved_name=changed_name.clone();
+                                            let result=auth::save_profile(identity,changed_name,changed_avatar,None);
+                                            let _=tx.send((result,saved_name));ui.request_repaint();
+                                        });
                                     }else if explicit&&!self.profile_caps.textures&&valid{
                                         self.profile_notice=if self.preferences.remember{"Avatar mémorisé sur cet appareil.".into()}else{"Le serveur ne permet pas de sauvegarder l’avatar. Active la mémorisation locale dans les réglages.".into()};
                                     }
@@ -519,7 +523,13 @@ impl NativeApp {
                     Ok(live::Update::GroupMembers(group))=>self.presence.members(group),
                     Ok(live::Update::GroupGone(id))=>self.presence.group_gone(id),
                     Ok(live::Update::FollowRequest(request))=>self.presence.receive_invite(request,self.social.self_id,Instant::now()),
-                    Ok(live::Update::MeetingInvite(request))=>{if self.invitations.receive(request){self.shell.alert(ctx);}},
+                    Ok(live::Update::MeetingInvite(request))=>{
+                        if self.invitations.receive(request){
+                            let status=self.social.zone_status.unwrap_or(self.social.status);
+                            if status!=9{self.shell.alert(ctx);}
+                            if !matches!(status,2|9|13){self.shell.ring();}
+                        }
+                    },
                     Ok(live::Update::MeetingInviteResponse(response))=>self.invitations.result(response),
                     Ok(live::Update::MeetingInviteLimit)=>self.invitations.limit(),
                     Ok(live::Update::MeetingInviteClosed)=>self.invitations.close_incoming(),
@@ -850,7 +860,11 @@ impl NativeApp {
                             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(self.social.zone_status.unwrap_or(self.social.status)));ui.label("Disponibilité");});
                             if let Some(session)=&self.session{self.social.availability_ui(ui,session);}
                             ui.separator();
-                            if ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier le nom / avatar (reconnexion)")).clicked(){self.disconnect();self.choose_avatar(ctx);self.status="Choisis ton avatar puis rejoins la salle.".into();ui.close_menu();}
+                            if !self.features.force_name&&ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier le nom")).clicked(){
+                                self.disconnect();self.join_after_load=false;
+                                self.status="Modifie ton nom, sans changer l’avatar.".into();ui.close_menu();
+                            }
+                            if ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier l’avatar")).clicked(){self.disconnect();self.choose_avatar(ctx);self.status="Choisis ton avatar puis rejoins la salle.".into();ui.close_menu();}
                             if ui.add_enabled(self.profile_save_pending.is_none(),egui::Button::new("Modifier le compagnon (reconnexion)")).clicked(){
                                 self.disconnect();self.join_after_load=false;
                                 if let Some(identity)=&self.identity{self.companion_picker.open(identity,ctx);}
@@ -982,6 +996,7 @@ impl NativeApp {
                 ui.separator();
                 ui.heading("Préférences locales");
                 ui.checkbox(&mut self.shell.attention,"Signaler les nouveaux messages et invitations quand la fenêtre est inactive");
+                ui.checkbox(&mut self.shell.invite_sound,"Son des invitations de réunion");
                 let mut remember=self.preferences.remember;
                 if ui.checkbox(&mut remember,"Mémoriser les salles, le nom et les avatars sur cet appareil").changed(){
                     self.shell.preferences_notice.clear();
@@ -1327,8 +1342,8 @@ impl eframe::App for NativeApp {
         self.poll(ctx);
         self.poll_auth(ctx);
         match self.profile_save_pending.as_ref().map(Receiver::try_recv){
-            Some(Ok(result))=>{
-                self.profile_notice=match result{Ok(())=>"Profil sauvegardé sur le serveur.".into(),Err(e)=>{self.account_name=None;e}};
+            Some(Ok((result,name)))=>{
+                self.profile_notice=match result{Ok(())=>{if let Some(name)=name{self.account_name=Some(name);}"Profil sauvegardé sur le serveur.".into()},Err(e)=>e};
                 self.profile_save_pending=None;
             }
             Some(Err(mpsc::TryRecvError::Disconnected))=>{self.profile_save_pending=None;self.profile_notice="Synchronisation du profil interrompue.".into();}
@@ -1443,7 +1458,10 @@ impl eframe::App for NativeApp {
             if self.remote && self.loaded.is_some() && self.auth_pending.is_none() {
                 ui.separator();
                 ui.label("Nom public de ton avatar");
-                ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24));
+                if self.features.force_name{
+                    if let Some(name)=&self.account_name{self.player_name=name.clone();}
+                    ui.label(&self.player_name);ui.weak("Nom imposé par l’identité du compte.");
+                }else{ui.add(egui::TextEdit::singleline(&mut self.player_name).char_limit(24));}
                 if self.session.is_none() {
                     if self.catalogue_pending.is_some() {
                         ui.spinner();
@@ -1453,7 +1471,8 @@ impl eframe::App for NativeApp {
                         ui.label("✓ Avatar enregistré sur ton compte");
                         if ui.button("Modifier l’avatar").clicked(){self.choose_avatar(ctx);}
                     }else if let Some(catalogue)=&self.catalogue {
-                        self.avatar_picker.ui(ui,catalogue,&mut self.custom_avatar,&mut self.selection,&mut self.cache);
+                        if self.account_connected&&self.account_avatar.is_some()&&ui.button("Conserver l’avatar du compte").clicked(){self.use_account_avatar=true;}
+                        if !self.use_account_avatar{self.avatar_picker.ui(ui,catalogue,&mut self.custom_avatar,&mut self.selection,&mut self.cache);}
                     } else if self.catalogue_pending.is_none() {
                         if ui.button("Relancer le catalogue").clicked(){self.load_catalogue(ctx);}
                     }

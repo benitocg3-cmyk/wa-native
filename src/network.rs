@@ -16,6 +16,7 @@ struct RoomMetadata {
     redirect_url: Option<String>,
     authentication_mandatory: Option<bool>,
     room_name: Option<String>,
+    opid_woka_name_policy:Option<String>,
     recording:Option<RecordingMetadata>,
     enable_chat:Option<bool>, enable_matrix_chat:Option<bool>, enable_chat_online_list:Option<bool>, enable_say:Option<bool>, enable_chat_upload:Option<bool>,
     #[serde(default)] entity_collections_urls: Option<Vec<String>>,
@@ -341,7 +342,7 @@ fn discover_inner(client: &Client, mut room_url: Url, pusher: &str, token: Optio
             crate::wam::Scene{base_obstacles:world.obstacles.clone(),..Default::default()}
         };
         let raw_map=if !world.script_refs.is_empty()&&map_bytes.len()<=4*1024*1024{String::from_utf8(map_bytes).ok().map(std::sync::Arc::<str>::from)}else{None};
-        return Ok(Preview { features:crate::desktop::Features::from_server(meta.enable_chat,meta.enable_matrix_chat,meta.enable_chat_online_list,meta.enable_say).with_upload(meta.enable_chat_upload).with_recording(meta.recording.is_some_and(|r|r.button_state=="enabled")),raw_map,name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
+        return Ok(Preview { features:crate::desktop::Features::from_server(meta.enable_chat,meta.enable_matrix_chat,meta.enable_chat_online_list,meta.enable_say).with_upload(meta.enable_chat_upload).with_recording(meta.recording.is_some_and(|r|r.button_state=="enabled")).with_name_policy(meta.opid_woka_name_policy.as_deref()),raw_map,name: meta.room_name.unwrap_or_else(|| "Salon distant".into()), world,
             room_url: room_url.to_string(),map_url:map_url.to_string(), pusher_url: pusher.to_owned(), atlases, missing_atlases, scene });
     }
     Err("Trop de redirections internes.".into())

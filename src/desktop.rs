@@ -33,13 +33,14 @@ pub fn invitation(value:&str)->Option<String>{
     u.set_query(None);u.set_fragment(None);Some(u.to_string())
 }
 #[derive(Clone,Copy,Debug)]
-pub struct Features{pub chat:bool,pub matrix:bool,pub people:bool,pub say:bool,pub upload:bool,pub recording:bool}
+pub struct Features{pub chat:bool,pub matrix:bool,pub people:bool,pub say:bool,pub upload:bool,pub recording:bool,pub force_name:bool}
 impl Default for Features{fn default()->Self{Self::from_server(None,None,None,None)}}
 impl Features{
     pub fn with_recording(mut self,allowed:bool)->Self{self.recording=allowed;self}
+    pub fn with_name_policy(mut self,policy:Option<&str>)->Self{self.force_name=policy==Some("force_opid");self}
     pub fn with_upload(mut self,upload:Option<bool>)->Self{self.upload=upload.unwrap_or(true);self}
     pub fn from_server(chat:Option<bool>,matrix:Option<bool>,people:Option<bool>,say:Option<bool>)->Self{
-        Self{chat:chat.unwrap_or(true),matrix:matrix.unwrap_or(true),people:people.unwrap_or(true),say:say.unwrap_or(true),upload:true,recording:false}
+        Self{chat:chat.unwrap_or(true),matrix:matrix.unwrap_or(true),people:people.unwrap_or(true),say:say.unwrap_or(true),upload:true,recording:false,force_name:false}
     }
 }
 #[derive(Default)]
@@ -47,9 +48,42 @@ pub struct Shell{
     pub settings:bool,pub people:bool,pub people_query:String,pub peer:Option<i32>,pub fullscreen:bool,
     pub share_notice:Option<std::time::Instant>,pub show_advanced:bool,pub preferences_notice:String,
     pub attention:bool,last_attention:Option<std::time::Instant>,
+    pub invite_sound:bool,last_ring:Option<std::time::Instant>,
+    ring_busy:std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Shell{
+    pub fn new()->Self{Self{attention:true,invite_sound:true,..Default::default()}}
     pub fn leave(&mut self){self.people=false;self.peer=None;self.people_query.clear();self.share_notice=None;}
+    /// Request standard taskbar/dock attention only for a background window.
+    /// No message bodies or personal data are submitted to the OS.
+    pub fn alert(&mut self,ctx:&egui::Context){
+        let now=std::time::Instant::now();
+        if self.attention&&!ctx.input(|i|i.raw.focused)&&self.last_attention.is_none_or(|at|now.saturating_duration_since(at)>=std::time::Duration::from_secs(5)){
+            self.last_attention=Some(now);ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
+    }
+    /// A short original two-tone alert. The native output exists only during
+    /// playback, with at most one worker; no microphone or network fetch.
+    pub fn ring(&mut self){
+        use std::{sync::atomic::Ordering,time::{Duration,Instant}};
+        use rodio::{OutputStreamBuilder,Sink,Source,source::SineWave};
+        let now=Instant::now();
+        if !self.invite_sound||self.last_ring.is_some_and(|at|now.saturating_duration_since(at)<Duration::from_secs(5)){return;}
+        if self.ring_busy.swap(true,Ordering::AcqRel){return;}
+        self.last_ring=Some(now);
+        let busy=self.ring_busy.clone();
+        std::thread::spawn(move||{
+            struct Done(std::sync::Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for Done{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
+            let _done=Done(busy);
+            if let Ok(stream)=OutputStreamBuilder::open_default_stream(){
+                let sink=Sink::connect_new(stream.mixer());
+                sink.append(SineWave::new(660.).take_duration(Duration::from_millis(115)).amplify(0.08));
+                sink.append(SineWave::new(880.).take_duration(Duration::from_millis(145)).amplify(0.07));
+                std::thread::sleep(Duration::from_millis(380));
+            }
+        });
+    }
 }
 #[cfg(test)]
 mod tests{
@@ -61,5 +95,7 @@ mod tests{
     #[test]fn feature_defaults_and_explicit_restrictions(){
         let f=Features::from_server(Some(false),None,Some(false),Some(true));
         assert!(!f.chat&&f.matrix&&!f.people&&f.say);
+        assert!(f.with_name_policy(Some("force_opid")).force_name);
+        assert!(!f.with_name_policy(Some("user_input")).force_name);
     }
 }

@@ -107,3 +107,5 @@ Les compagnons associés au compte sont restaurés eux aussi. Le profil et l’�
 ### Invitations de réunion et attention du bureau
 
 Depuis la fiche d’un participant, tu peux lui demander de te rejoindre. Le destinataire dispose d’une notification native avec acceptation/refus ; l’acceptation envoie une demande de position au serveur, sans activer les périphériques média. Les réponses et limites du serveur sont affichées. L’annuaire propose aussi la demande si le contact est présent dans la salle (les invitations inter-salons dépendent du serveur). La barre des tâches ou le dock peut signaler les nouvelles invitations et les nouveaux non-lus quand la fenêtre est inactive, sans envoyer le texte des conversations au système. Ce signal est désactivable.
+
+Le nom et l’avatar disposent de commandes distinctes : modifier le nom ne force pas la sélection d’un autre avatar, et le client respecte la politique de nom imposé par l’OpenID. Une sonnerie originale courte et native signale les nouvelles invitations, sauf en mode silencieux/ne pas déranger/son bloqué ; l’option peut être coupée indépendamment. Aucun périphérique de capture n’est ouvert pour cette sonnerie.
