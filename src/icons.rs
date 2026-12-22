@@ -2,7 +2,7 @@
 //! No font download, SVG renderer, or external UI assets.
 use eframe::egui;
 #[derive(Clone,Copy,Debug,Hash)]
-pub enum Icon{Chat,People,Search,Edit,Settings,Invite,Mic,MicOff,Camera,CameraOff,Listen,Hangup}
+pub enum Icon{Chat,People,Search,Edit,Settings,Invite,Mic,MicOff,Camera,CameraOff,Listen,Hangup,Expand,Screen,ScreenOff}
 const SIZE:usize=32;
 type Point=(f32,f32);
 fn line(p:&mut [u8],a:Point,b:Point){
@@ -42,21 +42,38 @@ fn raster(icon:Icon)->Vec<u8>{
             if matches!(icon,Icon::CameraOff){line(p,(3.,3.),(29.,29.));}
         }
         Icon::Listen=>{path(p,&[(4.,20.),(4.,12.),(7.,6.),(13.,3.),(19.,3.),(25.,6.),(28.,12.),(28.,20.)]);path(p,&[(4.,17.),(9.,17.),(9.,27.),(4.,27.),(4.,17.)]);path(p,&[(28.,17.),(23.,17.),(23.,27.),(28.,27.),(28.,17.)]);}
+        Icon::Expand=>{path(p,&[(4.,12.),(4.,4.),(12.,4.)]);path(p,&[(20.,4.),(28.,4.),(28.,12.)]);path(p,&[(28.,20.),(28.,28.),(20.,28.)]);path(p,&[(12.,28.),(4.,28.),(4.,20.)]);}
+        Icon::Screen|Icon::ScreenOff=>{path(p,&[(3.,5.),(29.,5.),(29.,23.),(3.,23.),(3.,5.)]);line(p,(16.,23.),(16.,28.));line(p,(10.,28.),(22.,28.));if matches!(icon,Icon::ScreenOff){line(p,(3.,3.),(29.,29.));}}
         Icon::Hangup=>{path(p,&[(3.,20.),(3.,15.),(8.,11.),(24.,11.),(29.,15.),(29.,20.),(22.,20.),(22.,16.),(10.,16.),(10.,20.),(3.,20.)]);}
     }
     rgba
 }
-pub fn button(ui:&mut egui::Ui,icon:Icon,label:impl Into<egui::WidgetText>,active:bool,enabled:bool,tip:&str)->bool{
+fn texture(ui:&egui::Ui,icon:Icon)->egui::TextureHandle{
     let id=egui::Id::new(("wa-native-ui-icon",icon));
     let existing=ui.ctx().data_mut(|data|data.get_temp::<egui::TextureHandle>(id));
-    let texture=existing.unwrap_or_else(||{
+    existing.unwrap_or_else(||{
         let texture=ui.ctx().load_texture(format!("ui-icon-{icon:?}"),egui::ColorImage::from_rgba_unmultiplied([SIZE,SIZE],&raster(icon)),egui::TextureOptions::LINEAR);
         ui.ctx().data_mut(|data|data.insert_temp(id,texture.clone()));
         texture
-    });
+    })
+}
+pub fn button(ui:&mut egui::Ui,icon:Icon,label:impl Into<egui::WidgetText>,active:bool,enabled:bool,tip:&str)->bool{
+    let texture=texture(ui,icon);
     let image=egui::Image::new(&texture).fit_to_exact_size(egui::vec2(16.,16.));
     let button=egui::Button::image_and_text(image,label).image_tint_follows_text_color(true).selected(active).corner_radius(6).min_size(egui::vec2(36.,32.));
     ui.add_enabled(enabled,button).on_disabled_hover_text(tip).on_hover_text(tip).clicked()
+}
+pub fn compact(ui:&mut egui::Ui,icon:Icon,active:bool,enabled:bool,tip:&str)->bool{
+    let texture=texture(ui,icon);
+    let muted=matches!(icon,Icon::MicOff|Icon::CameraOff|Icon::Hangup|Icon::ScreenOff);
+    let fill=if muted{egui::Color32::from_rgb(112,49,56)}else if active{crate::desktop::ACTIVE}else{ui.visuals().widgets.inactive.bg_fill};
+    let image=egui::Image::new(&texture).fit_to_exact_size(egui::vec2(19.,19.));
+    let button=egui::Button::image(image).fill(fill).corner_radius(10).min_size(egui::vec2(38.,36.));
+    ui.add_enabled(enabled,button).on_disabled_hover_text(tip).on_hover_text(tip).clicked()
+}
+pub fn indicator(ui:&mut egui::Ui,icon:Icon,active:bool,tip:&str){
+    let texture=texture(ui,icon);let tint=if active{crate::desktop::ACCENT}else{egui::Color32::from_rgb(255,136,135)};
+    ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(15.,15.)).tint(tint)).on_hover_text(tip);
 }
 #[cfg(test)]
 mod tests{

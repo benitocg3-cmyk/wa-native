@@ -142,7 +142,7 @@ impl Canvas{
             }else{ui.small("Le présentateur n’autorise pas les annotations.");}
         });
         if pending{ui.spinner();}
-        let size=texture.size_vec2();let factor=(ui.available_width()/size.x).min(600./size.y).min(2.).max(0.1);
+        let size=texture.size_vec2();let factor=(ui.available_width()/size.x).min(ui.available_height().max(100.)/size.y).max(0.1);
         let response=ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor).sense(if self.drawing&&!pending{egui::Sense::click_and_drag()}else{egui::Sense::hover()}));
         let rect=response.rect;
         let send=|operation|{let _=session.command(crate::live::Command::AnnotationDraft{room:room.into(),event:Event{target_user_id:target.into(),operation:Some(operation)}});};

@@ -56,6 +56,7 @@ struct State{own:String,data:Option<Value>,activities:Option<Value>,annotations:
 #[derive(Default)]
 pub struct Meetings{rooms:BTreeMap<String,State>,next_request:u64,activity_ui:activities::Ui,canvas:annotation::Canvas}
 impl Meetings{
+    pub fn has_room(&self,room:&str)->bool{self.rooms.contains_key(room)}
     pub fn open(&mut self,room:String,own:String){
         if self.rooms.len()<24||self.rooms.contains_key(&room){self.rooms.insert(room,State{own,..Default::default()});}
     }
@@ -143,7 +144,7 @@ impl Meetings{
         let Some(state)=self.rooms.get(room)else{return;};
         let Some(data)=&state.annotations else{
             ui.small("Annotations non synchronisées.");
-            let size=texture.size_vec2();ui.image((texture.id(),size*(ui.available_width()/size.x).min(600./size.y).min(2.)));
+            let size=texture.size_vec2();ui.image((texture.id(),size*(ui.available_width()/size.x).min(ui.available_height().max(100.)/size.y)));
             return;
         };
         let action=self.canvas.ui(ui,texture,room,target,&state.own,data,&state.drafts,state.pending.is_some(),session);

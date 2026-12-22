@@ -1267,14 +1267,14 @@ impl NativeApp {
             if let Some(p) = peer.position {
                 let (p,interpolating)=self.presence.position(peer.id,p,now);
                 if interpolating&&rect.expand(tile*2.).contains(point(p.x as f32,p.y as f32)){ui.ctx().request_repaint_after(Duration::from_millis(16));}
-                avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id,peer.has_outline.then_some(peer.outline),peer.companion.as_ref()));
+                avatars.push((p, &peer.textures[..], peer.name.as_str(), false, peer.id,peer.has_outline.then_some(peer.outline),peer.companion.as_ref(),peer.availability));
             }
         }
         if !self.remote || self.joined {
-            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id,self.outline,self.companion_texture.as_ref()));
+            avatars.push((self.location(self.direction), &self.textures[..], self.player_name.as_str(), true,self.social.self_id,self.outline,self.companion_texture.as_ref(),self.social.zone_status.unwrap_or(self.social.status)));
         }
         let mut clicked_peer:Option<(i32,i32)>=None;
-        for (position, textures, name, local, id,outline,companion) in avatars {
+        for (position, textures, name, local, id,outline,companion,availability) in avatars {
             let p = point(position.x as f32, position.y as f32);
             if !rect.expand(tile*2.).contains(p) { continue; }
             let target = Rect::from_center_size(p,Vec2::new(32.*scale.x,32.*scale.y));
@@ -1316,7 +1316,7 @@ impl NativeApp {
                 draws.push((position.y as f32+16.,egui::Shape::circle_filled(p,(tile*0.28).max(2.),if local {Color32::from_rgb(93,220,184)} else {Color32::from_rgb(241,174,85)})));
             }
             if position.moving { ui.ctx().request_repaint_after(Duration::from_millis(100)); }
-            if tile >= 12. && !local { labels.push((p,name)); }
+            if tile >= 12. { labels.push((p,name,availability)); }
             if let Some((text,_))=self.social.speech.get(&id){
                 let galley=painter.layout(text.clone(),egui::FontId::proportional(12.),Color32::WHITE,180.);
                 let at=p-Vec2::new(galley.size().x/2.,tile*0.9+galley.size().y);
@@ -1345,7 +1345,19 @@ impl NativeApp {
             }
         }
         if animated{ui.ctx().request_repaint_after(Duration::from_millis(32));}
-        for (p,name) in labels { painter.text(p+Vec2::new(0.,-tile*0.6),egui::Align2::CENTER_BOTTOM,name,egui::FontId::proportional(11.),Color32::WHITE); }
+        for (p,name,status) in labels {
+            let at=p+Vec2::new(0.,tile*0.62);
+            let name=name.chars().take(40).collect::<String>();
+            let galley=painter.layout_no_wrap(name,egui::FontId::proportional(12.),Color32::WHITE);
+            let bounds=Rect::from_center_size(at+Vec2::new(0.,8.),Vec2::new(galley.size().x+27.,galley.size().y+8.));
+            painter.rect_filled(bounds,5.,Color32::from_rgba_unmultiplied(19,27,38,235));
+            painter.rect_stroke(bounds,5.,egui::Stroke::new(1.,Color32::from_rgba_unmultiplied(255,255,255,40)),egui::StrokeKind::Inside);
+            painter.circle_filled(bounds.left_center()+Vec2::new(9.,0.),4.5,desktop::status_color(status));
+            painter.galley(bounds.left_center()+Vec2::new(18.,-galley.size().y/2.),galley,Color32::WHITE);
+            if response.hover_pos().is_some_and(|p|bounds.contains(p)){
+                painter.text(bounds.center_bottom()+Vec2::new(0.,5.),egui::Align2::CENTER_TOP,social::availability(status),egui::FontId::proportional(11.),Color32::WHITE);
+            }
+        }
     }
 }
 
@@ -1533,7 +1545,7 @@ impl eframe::App for NativeApp {
                             if ui.small_button("Fermer").clicked(){self.presence.announcements.pop_front();}
                         });
                     }
-                    self.media.video_strip(ui,&self.meetings);
+                    self.media.video_strip(ui,&self.meetings,&self.social.rooms);
                     // Current-zone actions are bounded and scroll instead of covering the map.
                     egui::ScrollArea::vertical().id_salt("context-actions").min_scrolled_height(0.).max_height(136.).show(ui,|ui|{
                     let pos = self.location(self.direction);

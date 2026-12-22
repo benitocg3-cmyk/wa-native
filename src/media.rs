@@ -12,7 +12,7 @@ use tokio::task::JoinHandle;
 
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub struct State{pub mic:bool,pub camera:bool,pub screen:bool}
-pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String,pub(crate) screen_target:Option<String>}
+pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String,pub(crate) owner:Option<String>,pub(crate) screen_target:Option<String>}
 pub(crate) type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
 pub(crate) enum Command{Peer(p2p::Instruction),Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
 pub(crate) enum Update{Ended,Restart{user:String,connection:Option<String>},Signal{receiver:String,signal:space::WebRtcSignal,screen:bool},Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
@@ -151,7 +151,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         state.mic=false;
                     }
                     Command::Camera(Some(index)) if camera.is_none()=>{
-                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Camera(index),false,None)=>result};
+                        let result=tokio::select!{_=cancel.changed()=>break,result=publish_video(&room,capture::Kind::Camera(index),false,Some((frames.clone(),ctx.clone())))=>result};
                         match result{
                             Ok(p)=>{camera=Some(p);state.camera=true;}
                             Err(e)=>emit(&tx,&ctx,Update::Error(e)),
@@ -184,7 +184,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         let key=publication.sid().to_string();
                         if remote.len()>=4 || remote.contains_key(&key){continue;}
                         let output=frames.clone();let ctx=ctx.clone();let key2=key.clone();let name=participant.name();
-                        let screen_target=(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string());
+                        let owner=Some(participant.identity().to_string());let screen_target=(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string());
                         let task=tokio::spawn(async move{
                             let mut stream=NativeVideoStream::new(track.rtc_track());
                             let mut last=Instant::now()-Duration::from_secs(1);
@@ -193,7 +193,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                                 let owned;
                                 let i420=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
                                 if let Some((size,rgb))=render_frame(i420,frame.rotation){
-                                    if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone(),screen_target:screen_target.clone()});}
+                                    if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone(),owner:owner.clone(),screen_target:screen_target.clone()});}
                                     ctx.request_repaint();last=Instant::now();
                                 }
                             }
@@ -269,8 +269,9 @@ pub struct MediaUi{
     status:String,
     inputs:Vec<String>,outputs:Vec<String>,input:usize,output:usize,camera_index:u32,
     sources:Vec<capture::SourceInfo>,
-    textures:BTreeMap<String,(String,egui::TextureHandle,Option<String>)>,
+    textures:BTreeMap<String,(String,egui::TextureHandle,Option<String>,Option<String>)>,
     focused_screen:Option<String>,
+    enlarged:bool,
     publish_permissions:Option<(bool,bool,bool)>,
     last_permission_enforce:Option<Instant>,
 }
@@ -427,11 +428,11 @@ impl MediaUi{
             let frames=worker.frames.lock().ok().map(|mut frames|std::mem::take(&mut *frames)).unwrap_or_default();
             for (id,frame) in frames{
                 if self.closing{continue;}
+                if (id=="local-screen"&&!self.state.screen)||(id=="local-camera"&&!self.state.camera){continue;}
                 let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
-                if id=="local-screen"&&!self.state.screen{continue;}
-                if let Some((name,texture,target))=self.textures.get_mut(&id){*name=frame.name;*target=frame.screen_target;texture.set(image,egui::TextureOptions::LINEAR);}
-                else if id=="local-screen"||self.textures.keys().filter(|k|k.as_str()!="local-screen").count()<4{
-                    self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR),frame.screen_target));
+                if let Some((name,texture,target,owner))=self.textures.get_mut(&id){*name=frame.name;*target=frame.screen_target;*owner=frame.owner;texture.set(image,egui::TextureOptions::LINEAR);}
+                else if id=="local-screen"||id=="local-camera"||self.textures.keys().filter(|k|!k.starts_with("local-")).count()<4{
+                    self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR),frame.screen_target,frame.owner));
                 }
             }
         }
@@ -472,6 +473,7 @@ impl MediaUi{
             if let Some(room)=self.consent.clone(){self.activate(room,ctx,session);}
         }
         if !self.state.screen{self.textures.remove("local-screen");}
+        if !self.state.camera{self.textures.remove("local-camera");}
         if self.reported!=self.state&&!self.closing{
             if let Some(room)=self.active.clone(){
                 if session.command(live::Command::MediaState{room,mic:self.state.mic,camera:self.state.camera,screen:self.state.screen}).is_ok(){self.reported=self.state;}
@@ -513,24 +515,25 @@ impl MediaUi{
                     });
                 }
             }else if self.ready&&!self.closing{
-                if crate::icons::button(ui,crate::icons::Icon::Hangup,"Quitter l’appel",false,true,"Arrêter le média et couper tous les périphériques"){self.stop_report(session);}
+                if crate::icons::compact(ui,crate::icons::Icon::Hangup,false,true,"Arrêter le média et couper tous les périphériques"){self.stop_report(session);}
             }else{
                 ui.spinner();if ui.button("Annuler l’appel").clicked(){self.stop_report(session);}
             }
             let ready=self.ready&&!self.closing;
             let (mic_allowed,cam_allowed,screen_allowed)=self.publish_permissions.unwrap_or((true,true,true));
-            let availability=if ready{"Basculer le microphone"}else{"Rejoins une conversation pour utiliser le microphone"};
-            if crate::icons::button(ui,if self.state.mic{crate::icons::Icon::Mic}else{crate::icons::Icon::MicOff},if self.state.mic{"Micro actif"}else{"Micro coupé"},self.state.mic,ready&&(mic_allowed||self.state.mic),if mic_allowed{availability}else{"Le présentateur doit donner la parole"}){
+            let availability=if ready{if self.state.mic{"Couper le microphone"}else{"Activer le microphone"}}else{"Rejoins une conversation pour utiliser le microphone"};
+            if crate::icons::compact(ui,if self.state.mic{crate::icons::Icon::Mic}else{crate::icons::Icon::MicOff},self.state.mic,ready&&(mic_allowed||self.state.mic),if mic_allowed{availability}else{"Le présentateur doit donner la parole"}){
                 self.command(Command::Mic(!self.state.mic));
             }
-            if crate::icons::button(ui,if self.state.camera{crate::icons::Icon::Camera}else{crate::icons::Icon::CameraOff},if self.state.camera{"Caméra active"}else{"Caméra coupée"},self.state.camera,ready&&(cam_allowed||self.state.camera),if ready&&cam_allowed{"Basculer la caméra"}else{"Rejoins une conversation pour utiliser la caméra"}){
+            if crate::icons::compact(ui,if self.state.camera{crate::icons::Icon::Camera}else{crate::icons::Icon::CameraOff},self.state.camera,ready&&(cam_allowed||self.state.camera),if ready&&cam_allowed{if self.state.camera{"Couper la caméra"}else{"Activer la caméra"}}else{"Rejoins une conversation pour utiliser la caméra"}){
                 self.command(Command::Camera(if self.state.camera{None}else{Some(self.camera_index)}));
             }
             if self.state.screen{
-                if crate::desktop::button(ui,"Arrêter l’écran",true,"Arrêter le partage d’écran"){self.command(Command::Screen(None));}
+                if crate::icons::compact(ui,crate::icons::Icon::Screen,true,true,"Arrêter le partage d’écran"){self.command(Command::Screen(None));}
             }else{
                 ui.add_enabled_ui(ready&&screen_allowed,|ui|{
-                    ui.menu_button("Partager",|ui|{
+                    crate::icons::indicator(ui,crate::icons::Icon::ScreenOff,false,"Partage d’écran arrêté");
+                    ui.menu_button("Partager l’écran",|ui|{
                         if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
                         if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
                         let sources=self.sources.clone();
@@ -569,42 +572,79 @@ impl MediaUi{
         }
     }
     pub fn sharing_screen(&self)->bool{self.state.screen&&!self.closing}
-    pub fn video_strip(&mut self,ui:&mut egui::Ui,meetings:&crate::meeting::Meetings){
-        if !self.textures.is_empty(){
-            let room=self.active_room().map(str::to_owned);
-            let mut focus=None;
-            egui::ScrollArea::horizontal().max_height(142.).show(ui,|ui|{
-                ui.horizontal(|ui|{
-                    for (id,(name,texture,target)) in &self.textures{
+    pub fn video_strip(&mut self,ui:&mut egui::Ui,meetings:&crate::meeting::Meetings,rooms:&BTreeMap<String,space::Conversation>){
+        let room=self.active_room().map(str::to_owned);
+        let roster=room.as_deref().and_then(|r|rooms.get(r));
+        if self.textures.is_empty()&&roster.is_none(){return;}
+        let mut focus=None;let mut displayed=BTreeSet::new();
+        egui::ScrollArea::horizontal().id_salt("call-videos").max_height(155.).show(ui,|ui|{
+            ui.horizontal(|ui|{
+                for (id,(name,texture,target,owner)) in &self.textures{
+                    let local=id=="local-camera"||id=="local-screen";
+                    let user=roster.and_then(|r|if local{r.users.get(&r.self_id)}else{owner.as_ref().and_then(|o|r.users.get(o).or_else(||r.users.values().find(|u|&u.uuid==o&&!u.uuid.is_empty())))});
+                    if !local&&target.is_none()&&user.is_some_and(|u|!u.camera){continue;}
+                    if let Some(user)=user{if target.is_none(){displayed.insert(user.id.clone());}}
+                    ui.vertical(|ui|{
+                        let size=texture.size_vec2();let factor=(180./size.x).min(106./size.y);
+                        let response=ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor).sense(egui::Sense::click())).on_hover_text("Cliquer pour agrandir");
+                        if let (Some(room),Some(target))=(room.as_deref(),target.as_deref()){
+                            let target=if target.is_empty(){meetings.own(room).unwrap_or("")}else{target};
+                            if !target.is_empty(){meetings.paint_annotations(ui,response.rect,room,target);}
+                        }
+                        if response.clicked(){focus=Some(id.clone());}
+                        ui.horizontal(|ui|{
+                            ui.small(name.chars().take(24).collect::<String>());
+                            if local{media_badges(ui,self.state.mic,self.state.camera);}else if let Some(u)=user{media_badges(ui,u.microphone,u.camera);}
+                            if crate::icons::compact(ui,crate::icons::Icon::Expand,false,true,"Agrandir cette vidéo"){focus=Some(id.clone());}
+                        });
+                    });
+                }
+                if let Some(roster)=roster{
+                    for user in roster.users.values().filter(|u|!displayed.contains(&u.id)).take(24){
+                        let own=user.id==roster.self_id;
+                        let (mic,cam)=if own{(self.state.mic,self.state.camera)}else{(user.microphone,user.camera)};
                         ui.vertical(|ui|{
-                            let size=texture.size_vec2();let factor=(180./size.x).min(110./size.y);
-                            let response=ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor).sense(egui::Sense::click()));
-                            if let (Some(room),Some(target))=(room.as_deref(),target.as_deref()){
-                                let target=if target.is_empty(){meetings.own(room).unwrap_or("")}else{target};
-                                if !target.is_empty(){meetings.paint_annotations(ui,response.rect,room,target);}
-                                if response.clicked(){focus=Some(id.clone());}
-                            }
-                            ui.small(name);
+                            let (r,p)=ui.allocate_painter(egui::vec2(136.,106.),egui::Sense::hover());
+                            p.rect_filled(r.rect,8.,egui::Color32::from_rgb(39,51,64));
+                            let initial=user.name.chars().next().unwrap_or('?').to_uppercase().collect::<String>();
+                            p.circle_filled(r.rect.center()-egui::vec2(0.,8.),23.,crate::desktop::status_color(user.availability));
+                            p.text(r.rect.center()-egui::vec2(0.,8.),egui::Align2::CENTER_CENTER,initial,egui::FontId::proportional(24.),egui::Color32::from_rgb(20,29,39));
+                            p.text(r.rect.center()+egui::vec2(0.,28.),egui::Align2::CENTER_CENTER,if cam{"Vidéo en attente"}else{"Caméra coupée"},egui::FontId::proportional(11.),egui::Color32::LIGHT_GRAY);
+                            ui.horizontal(|ui|{ui.small(if own{"Moi".into()}else{user.name.chars().take(20).collect::<String>()});media_badges(ui,mic,cam);});
                         });
                     }
-                });
+                }
             });
-            if focus.is_some(){self.focused_screen=focus;}
-        }
+        });
+        if let Some(id)=focus{self.focused_screen=Some(id);self.enlarged=false;}
     }
     pub fn screen_window(&mut self,ctx:&egui::Context,meetings:&mut crate::meeting::Meetings,session:&live::Session){
         let Some(id)=self.focused_screen.clone()else{return;};
-        let Some(room)=self.active_room().map(str::to_owned)else{self.focused_screen=None;meetings.reset_canvas();return;};
-        let Some((name,texture,Some(target)))=self.textures.get(&id)else{self.focused_screen=None;meetings.reset_canvas();return;};
-        let target=if target.is_empty(){meetings.own(&room).unwrap_or("").to_owned()}else{target.clone()};
-        if target.is_empty(){return;}
-        let mut open=true;
-        egui::Window::new(format!("Partage d’écran · {name}")).id(egui::Id::new("native-screen-share")).open(&mut open).default_width(700.).show(ctx,|ui|{
-            meetings.annotation_canvas(ui,texture,&room,&target,session);
+        let Some((name,texture,target,_))=self.textures.get(&id)else{self.focused_screen=None;self.enlarged=false;meetings.reset_canvas();return;};
+        let room=self.active_room().map(str::to_owned);
+        let target=target.as_deref().map(|t|if t.is_empty(){room.as_deref().and_then(|r|meetings.own(r)).unwrap_or("").to_owned()}else{t.to_owned()});
+        let mut open=true;let mut enlarged=self.enlarged;
+        let mut window=egui::Window::new(format!("{} · {name}",if target.is_some(){"Partage d’écran"}else{"Caméra"})).id(egui::Id::new("native-focused-video")).open(&mut open).default_size(egui::vec2(760.,500.)).collapsible(false).resizable(!enlarged);
+        if enlarged{window=window.fixed_rect(ctx.screen_rect().shrink(12.));}
+        window.show(ctx,|ui|{
+            ui.horizontal(|ui|{if ui.button(if enlarged{"Restaurer"}else{"Agrandir"}).clicked(){enlarged=!enlarged;}ui.weak("Échap pour fermer");});
+            if let (Some(room),Some(target))=(room.as_deref(),target.as_deref().filter(|t|!t.is_empty())){
+                if meetings.has_room(room){meetings.annotation_canvas(ui,texture,room,target,session);return;}
+            }
+            let size=texture.size_vec2();let avail=ui.available_size();
+            let factor=(avail.x.max(1.)/size.x).min(avail.y.max(1.)/size.y);
+            ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor));
         });
-        if !open{self.focused_screen=None;meetings.reset_canvas();}
+        self.enlarged=enlarged;
+        if !open||ctx.input(|i|i.key_pressed(egui::Key::Escape)){self.focused_screen=None;self.enlarged=false;meetings.reset_canvas();}
     }
 
+}
+
+fn media_badges(ui:&mut egui::Ui,mic:bool,cam:bool){
+    use crate::icons::{self,Icon};
+    icons::indicator(ui,if mic{Icon::Mic}else{Icon::MicOff},mic,if mic{"Micro actif"}else{"Micro coupé"});
+    icons::indicator(ui,if cam{Icon::Camera}else{Icon::CameraOff},cam,if cam{"Caméra active"}else{"Caméra coupée"});
 }
 
 #[cfg(test)]

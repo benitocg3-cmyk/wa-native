@@ -222,7 +222,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                     }
                     Command::Mic(on)=>{state.mic=device.microphone(on);if on&&!state.mic{media::emit(&tx,&ctx,Update::Error("Microphone indisponible.".into()));}}
                     Command::Camera(Some(index)) if camera.is_none()=>{
-                        let result=tokio::select!{_=cancel.changed()=>break,r=capture::Capture::start_with_source(capture::Kind::Camera(index),device.camera_source.clone())=>r};
+                        let result=tokio::select!{_=cancel.changed()=>break,r=capture::Capture::start_with_source_preview(capture::Kind::Camera(index),device.camera_source.clone(),Some((frames.clone(),ctx.clone())))=>r};
                         match result{Ok(c)=>{device.camera.set_enabled(true);camera=Some(c);state.camera=true;},Err(e)=>media::emit(&tx,&ctx,Update::Error(e))}
                     }
                     Command::Camera(None)=>{device.camera.set_enabled(false);camera=None;state.camera=false;}
@@ -257,7 +257,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                         if videos.len()>=4||videos.contains_key(&key){continue;}
                         if let Some(p)=peers.get(&key).filter(|p|p.connection==id){
                             let name=if key.1{format!("{} · écran",p.name)}else{p.name.clone()};
-                            let screen_target=key.1.then(||key.0.clone());
+                            let owner=Some(key.0.clone());let screen_target=key.1.then(||key.0.clone());
                             let frame_id=frame_key(&key);let output=frames.clone();let ui=ctx.clone();
                             let task=tokio::spawn(async move{
                                 let mut stream=NativeVideoStream::new(video);
@@ -267,7 +267,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                                     let owned;
                                     let buffer=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
                                     if let Some((size,rgb))=media::render_frame(buffer,frame.rotation){
-                                        if let Ok(mut map)=output.lock(){map.insert(frame_id.clone(),Frame{size,rgb,name:name.clone(),screen_target:screen_target.clone()});}
+                                        if let Ok(mut map)=output.lock(){map.insert(frame_id.clone(),Frame{size,rgb,name:name.clone(),owner:owner.clone(),screen_target:screen_target.clone()});}
                                         ui.request_repaint();last=Instant::now();
                                     }
                                 }
