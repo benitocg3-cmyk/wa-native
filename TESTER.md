@@ -25,3 +25,9 @@ Remplacer 1234 par le PID réel. Refaire le test avec le client officiel, son PI
 Ne pas comparer le RSS intégré du seul processus natif au Working Set d'un seul renderer Electron : mesurer tout l'arbre. Le cumul peut doubler des pages partagées, et le commit privé n'est pas le RSS. Utiliser le même script et la même métrique pour chaque client. Ne pas modifier les réglages de sécurité de Windows pour lancer le script ou l'application.
 
 Le relevé intégré ne mesure pas la VRAM. Aucune télémétrie n'est envoyée.
+
+## Couleurs du partage d’écran
+
+Le partage et son aperçu utilisent le même profil de capture, sélectionnable dans les réglages vidéo, le menu de partage ou l’aperçu agrandi de son propre écran. Le profil est mémorisé et modifiable pendant le partage. **Standard (sRGB)** préserve les valeurs du bureau capturées. Si les tons moyens sont trop sombres, essayer **Tons moyens plus clairs**. **Source linéaire → sRGB** est réservé à une source dont les valeurs sont effectivement linéaires ; il risque de surexposer une source déjà sRGB.
+
+La transmission reste en SDR I420. Une source HDR écrêtée avant l’entrée dans le client ne peut pas être restaurée par ces profils. Comparer les couleurs de l’aperçu agrandi et celles reçues dans le client web, puis relever l’état HDR de l’écran si le problème persiste.

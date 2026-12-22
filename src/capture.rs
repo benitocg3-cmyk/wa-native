@@ -6,7 +6,7 @@ use livekit::webrtc::{
     video_source::{VideoResolution,native::NativeVideoSource},
 };
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
-use crate::preferences::Resolution as Quality;
+use crate::preferences::{Resolution as Quality,ScreenColors};
 use nokhwa::{Camera,pixel_format::RgbFormat,utils::{CameraIndex,CameraFormat,FrameFormat,RequestedFormat,RequestedFormatType,Resolution}};
 
 #[derive(Clone,Debug)]
@@ -107,15 +107,25 @@ fn screen_capture(selection:Option<SourceInfo>,quality:Quality,source:NativeVide
     let callback_stop=stop.clone();
     let mut ready=Some(ready);
     let mut last_preview=Instant::now()-Duration::from_secs(1);
+    let mut colors=ScreenColors::Standard;
+    let mut lut=colors.lookup();
     capturer.start_capture(selected,move|result|{
         if callback_stop.load(Ordering::Acquire){return;}
         match result{
             Ok(frame)=>{
                 if frame.width()<=0 || frame.height()<=0{return;}
-                if let Some(buffer)=rgb_to_i420(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true,max_w as usize,max_h as usize){
+                // Read the saved profile once per frame (the UI can change it live).
+                // The LUT is rebuilt only when the setting changes, not per pixel.
+                let requested=preview.as_ref().map(|(_,focus,_)|crate::media::quality(focus).screen_colors).unwrap_or_default();
+                if requested!=colors{colors=requested;lut=colors.lookup();}
+                let Some(raw)=RgbFrame::new(frame.data(),frame.width() as usize,frame.height() as usize,frame.stride() as usize,4,true)else{return;};
+                if let Some(buffer)=raw.to_i420(max_w as usize,max_h as usize,Some(&lut)){
                     if last_preview.elapsed()>Duration::from_millis(180){
                         if let Some((frames,focus,ctx))=&preview{
-                            if let Some((size,rgb))=crate::media::render_frame_at(&buffer,VideoRotation::VideoRotation0,crate::media::preview_resolution(focus,"local-screen",true)){
+                            // Preview the same corrected source RGB directly, not the
+                            // transmitted 4:2:0 buffer (which loses chroma detail).
+                            let (pw,ph)=crate::media::preview_resolution(focus,"local-screen",true).dimensions();
+                            if let Some((size,rgb))=raw.preview(pw.min(max_w) as usize,ph.min(max_h) as usize,&lut){
                                 if let Ok(mut map)=frames.lock(){if !callback_stop.load(Ordering::Acquire){map.insert("local-screen".into(),Some(crate::media::Frame{size,rgb,name:"Mon écran".into(),owner:None,screen_target:Some(String::new())}));}}
                                 ctx.request_repaint();last_preview=Instant::now();
                             }
@@ -142,28 +152,97 @@ fn publish(source:&NativeVideoSource,buffer:I420Buffer){
     frame.timestamp_us=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros().min(i64::MAX as u128) as i64;
     source.capture_frame(&frame);
 }
+/// RGB/BGRA views borrow the native frame. The unused desktop alpha byte
+/// is deliberately ignored; WebRTC desktop frames need not have opaque alpha.
+struct RgbFrame<'a>{data:&'a [u8],w:usize,h:usize,stride:usize,bpp:usize,bgra:bool}
+impl<'a> RgbFrame<'a>{
+    fn new(data:&'a [u8],w:usize,h:usize,stride:usize,bpp:usize,bgra:bool)->Option<Self>{
+        if w<2||h<2||w>8192||h>8192||bpp<3||stride<w.checked_mul(bpp)?||data.len()<stride.checked_mul(h-1)?.checked_add(w.checked_mul(bpp)?)?{return None;}
+        Some(Self{data,w,h,stride,bpp,bgra})
+    }
+    fn dimensions(&self,max_w:usize,max_h:usize,even:bool)->Option<(usize,usize)>{
+        if max_w<2||max_h<2{return None;}
+        let factor=(max_w as f64/self.w as f64).min(max_h as f64/self.h as f64).min(1.0);
+        let (w,h)=((self.w as f64*factor) as usize,(self.h as f64*factor) as usize);
+        Some(if even{((w&!1).max(2),(h&!1).max(2))}else{(w.max(1),h.max(1))})
+    }
+    #[inline]
+    fn pixel(&self,x:usize,y:usize,dw:usize,dh:usize,lut:Option<&[u8;256]>)->[i32;3]{
+        let i=(y*self.h/dh)*self.stride+(x*self.w/dw)*self.bpp;
+        let p=&self.data[i..i+3];
+        let rgb=if self.bgra{[p[2],p[1],p[0]]}else{[p[0],p[1],p[2]]};
+        rgb.map(|c|lut.map_or(c,|t|t[c as usize]) as i32)
+    }
+    fn preview(&self,max_w:usize,max_h:usize,lut:&[u8;256])->Option<([usize;2],Vec<u8>)>{
+        let (dw,dh)=self.dimensions(max_w,max_h,false)?;
+        let mut pixels=vec![0;dw*dh*3];
+        for y in 0..dh{for x in 0..dw{
+            let i=(y*dw+x)*3;
+            let rgb=self.pixel(x,y,dw,dh,Some(lut));
+            pixels[i..i+3].copy_from_slice(&rgb.map(|c|c as u8));
+        }}
+        Some(([dw,dh],pixels))
+    }
+    fn to_i420(&self,max_w:usize,max_h:usize,lut:Option<&[u8;256]>)->Option<I420Buffer>{
+        let (dw,dh)=self.dimensions(max_w,max_h,true)?;
+        let mut output=I420Buffer::new(dw as u32,dh as u32);
+        let (ys,us,vs)=output.strides();
+        let (yp,up,vp)=output.data_mut();
+        // BT.601 limited-range I420 is also the conventional libyuv desktop
+        // capture format in WebRTC. Do not mix full-range and limited-range.
+        // Process a 2×2 block once rather than reading each source pixel twice.
+        for y in 0..dh/2{for x in 0..dw/2{
+            let mut r=0;let mut g=0;let mut b=0;
+            for dy in 0..2{for dx in 0..2{
+                let (px,py)=(x*2+dx,y*2+dy);
+                let [rr,gg,bb]=self.pixel(px,py,dw,dh,lut);
+                yp[py*ys as usize+px]=(((66*rr+129*gg+25*bb+128)>>8)+16).clamp(16,235) as u8;
+                r+=rr;g+=gg;b+=bb;
+            }}
+            // Average chroma before quantizing; use the full sum to avoid
+            // introducing an extra quantization bias in saturated details.
+            up[y*us as usize+x]=(((-38*r-74*g+112*b+512)>>10)+128).clamp(16,240) as u8;
+            vp[y*vs as usize+x]=(((112*r-94*g-18*b+512)>>10)+128).clamp(16,240) as u8;
+        }}
+        Some(output)
+    }
+}
 pub fn rgb_to_i420(data:&[u8],w:usize,h:usize,stride:usize,bpp:usize,bgra:bool,max_w:usize,max_h:usize)->Option<I420Buffer>{
-    if w<2 || h<2 || w>8192 || h>8192 || bpp<3 || stride<w.checked_mul(bpp)? || data.len()<stride.checked_mul(h)?{return None;}
-    let factor=(max_w as f64/w as f64).min(max_h as f64/h as f64).min(1.0);
-    let dw=((w as f64*factor) as usize & !1).max(2);let dh=((h as f64*factor) as usize & !1).max(2);
-    let mut output=I420Buffer::new(dw as u32,dh as u32);
-    let (ys,us,vs)=output.strides();
-    let (yp,up,vp)=output.data_mut();
-    let rgb=|x:usize,y:usize|{let i=(y*h/dh)*stride+(x*w/dw)*bpp;let p=&data[i..i+3];if bgra{(p[2] as i32,p[1] as i32,p[0] as i32)}else{(p[0] as i32,p[1] as i32,p[2] as i32)}};
-    for y in 0..dh{for x in 0..dw{
-        let (r,g,b)=rgb(x,y);
-        yp[y*ys as usize+x]=(((66*r+129*g+25*b+128)>>8)+16).clamp(0,255) as u8;
-    }}
-    for y in 0..dh/2{for x in 0..dw/2{
-        let mut r=0;let mut g=0;let mut b=0;
-        for dy in 0..2{for dx in 0..2{let (rr,gg,bb)=rgb(x*2+dx,y*2+dy);r+=rr;g+=gg;b+=bb;}}
-        r/=4;g/=4;b/=4;
-        up[y*us as usize+x]=(((-38*r-74*g+112*b+128)>>8)+128).clamp(0,255) as u8;
-        vp[y*vs as usize+x]=(((112*r-94*g-18*b+128)>>8)+128).clamp(0,255) as u8;
-    }}
-    Some(output)
+    RgbFrame::new(data,w,h,stride,bpp,bgra)?.to_i420(max_w,max_h,None)
 }
 #[cfg(test)]
 mod tests{
-    #[test]fn rejects_short_camera_buffer(){assert!(super::rgb_to_i420(&[0;2],16,16,48,3,false,640,480).is_none());}
+    use super::*;
+    #[test]fn rejects_short_camera_buffer(){assert!(rgb_to_i420(&[0;2],16,16,48,3,false,640,480).is_none());}
+    #[test]fn desktop_preview_preserves_srgb_and_ignores_alpha_and_padding(){
+        let raw=[0,0,255,0,0,255,0,33,99,99,255,0,0,128,64,64,64,255];
+        let frame=RgbFrame::new(&raw,2,2,10,4,true).unwrap();
+        let (size,pixels)=frame.preview(640,360,&ScreenColors::Standard.lookup()).unwrap();
+        assert_eq!(size,[2,2]);assert_eq!(pixels,[255,0,0,0,255,0,0,0,255,64,64,64]);
+    }
+    #[test]fn desktop_limited_range_and_color_roundtrip(){
+        for color in [[0,0,0],[255,255,255],[128,128,128],[255,0,0],[0,255,0],[0,0,255],[20,110,220]]{
+            let raw=[color[2],color[1],color[0],0].repeat(4);
+            let frame=RgbFrame::new(&raw,2,2,8,4,true).unwrap();
+            let buffer=frame.to_i420(640,360,Some(&ScreenColors::Standard.lookup())).unwrap();
+            let (y,u,v)=buffer.data();
+            if color==[0,0,0]{assert_eq!((y[0],u[0],v[0]),(16,128,128));}
+            if color==[255,255,255]{assert_eq!((y[0],u[0],v[0]),(235,128,128));}
+            let (_,output)=crate::media::render_frame_at(&buffer,VideoRotation::VideoRotation0,Quality::P360).unwrap();
+            for (actual,expected) in output[..3].iter().zip(color){assert!(actual.abs_diff(expected)<=2,"{color:?} -> {output:?}");}
+        }
+    }
+    #[test]fn screen_transfer_applies_to_sent_and_preview_pixels(){
+        // Own the backing storage for both paths.
+        let raw=[64,64,64,0].repeat(4);let frame=RgbFrame::new(&raw,2,2,8,4,true).unwrap();
+        for profile in ScreenColors::ALL{
+            let lut=profile.lookup();assert_eq!(lut[0],0);assert_eq!(lut[255],255);assert!(lut.windows(2).all(|p|p[0]<=p[1]));
+            let (_,preview)=frame.preview(640,360,&lut).unwrap();
+            let sent=frame.to_i420(640,360,Some(&lut)).unwrap();
+            let (_,decoded)=crate::media::render_frame_at(&sent,VideoRotation::VideoRotation0,Quality::P360).unwrap();
+            assert!(preview[0].abs_diff(decoded[0])<=1);
+        }
+        assert!(ScreenColors::Lighten.lookup()[64]>64);
+        assert_eq!(ScreenColors::LinearSrgb.lookup()[64],137);
+    }
 }
