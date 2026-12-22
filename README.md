@@ -91,3 +91,5 @@ Récupération Matrix native par clé/phrase de récupération existante et réc
 Vérification de la session Matrix depuis un autre appareil du même compte par comparaison SAS (chiffres ou emojis), sans validation automatique.
 
 Compteurs de messages et mentions Matrix, et synchronisation privée du marqueur de lecture lorsque les messages récents sont affichés.
+
+Édition d'objets dans les bureaux personnels et zones à droits d'écriture, sans accès à l'édition globale ni aux objets hors de ces zones.

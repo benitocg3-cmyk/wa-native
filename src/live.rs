@@ -52,6 +52,7 @@ pub enum Command {
     Typing{room:String,typing:bool},
     Edit(crate::mapedit::Edit),
     PersonalDesk(crate::personal::Change),
+    ScopedObject(crate::mapedit::ScopedObjectEdit),
     ScriptVariable{request:u64,variable:crate::protocol::Variable,player:Option<crate::protocol::PlayerVariable>},
     ScriptEvent{request:u64,event:crate::protocol::SendScriptEvent},
     Say(String), Emote(String), Availability(i32), ChatId(String), Outline(Option<u32>),
@@ -429,6 +430,7 @@ async fn run(
                         }else{script_ack=Some((request,false));}
                     }
                     Command::Edit(edit) if can_edit&&edit.encoded_len()<=(if edit.uploads_file(){crate::mapedit::UPLOAD_LIMIT+4096}else{128*1024})=>outgoing.push(Out::MapEdit(edit)),
+                    Command::ScopedObject(change)=>{let edit=change.into_edit();if edit.encoded_len()<=128*1024&&matches!(edit.message.as_ref().and_then(|m|m.action.as_ref()),Some(crate::mapedit::Action::ObjectCreate(_)|crate::mapedit::Action::ObjectUpdate(_)|crate::mapedit::Action::ObjectDelete(_))){outgoing.push(Out::MapEdit(edit));}}
                     Command::PersonalDesk(change)=>{let edit=change.into_edit();if edit.encoded_len()<=128*1024{outgoing.push(Out::MapEdit(edit));}}
                     Command::EnterArea(request)=>outgoing.extend(spaces.request_with(request,0,"area")),
                     Command::EnterBroadcast{request,filter,global}=>outgoing.extend(spaces.request_with(request,filter,if global{"megaphone"}else{"speaker_zone"})),

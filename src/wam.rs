@@ -260,6 +260,21 @@ impl Scene{
             }
         }
     }
+    fn writable_area(&self,area:&Area,uuid:Option<&str>)->bool{
+        area.properties.iter().any(|p|match p.get("type").and_then(serde_json::Value::as_str){
+            Some("personalAreaPropertyData")=>uuid.is_some_and(|id|!id.is_empty()&&p.get("ownerId").and_then(serde_json::Value::as_str)==Some(id)),
+            Some("restrictedRightsPropertyData")=>p.get("writeTags").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).any(|tag|self.tags.iter().any(|t|t==tag)),
+            _=>false,
+        })
+    }
+    pub fn has_object_write_access(&self,uuid:Option<&str>)->bool{
+        self.access_editor||self.areas.iter().any(|a|self.writable_area(a,uuid))
+    }
+    pub fn can_write_rect(&self,x:f32,y:f32,w:f32,h:f32,uuid:Option<&str>)->bool{
+        if ![x,y,w,h].iter().all(|n|n.is_finite())||w<=0.||h<=0.{return false;}
+        self.access_editor||self.areas.iter().any(|a|self.writable_area(a,uuid)&&x>=a.x&&y>=a.y&&x+w<=a.x+a.width&&y+h<=a.y+a.height)
+    }
+    pub fn can_write_object(&self,o:&Object,uuid:Option<&str>)->bool{self.can_write_rect(o.x,o.y,o.size.0,o.size.1,uuid)}
     /// Entity access is evaluated separately from collision and occupancy state.
     pub fn can_read_object(&self,object:&Object)->bool{
         self.access_editor||self.areas.iter().filter(|a|a.contains(object.x+object.size.0/2.,object.y+object.size.1/2.)).all(|a|a.permitted(&self.tags))

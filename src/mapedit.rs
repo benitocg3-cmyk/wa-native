@@ -305,9 +305,23 @@ fn still_matches(action:&Action,scene:&wam::Scene)->bool{
     }
 }
 type Catalogue=std::collections::BTreeMap<(String,String),(wam::PreparedPrefab,String)>;
+// Only this module creates scoped commands after verifying the source and
+// destination rectangles. Map-storage repeats the actual authorization.
+pub struct ScopedObjectEdit(Edit);
+impl ScopedObjectEdit{pub(crate) fn into_edit(self)->Edit{self.0}}
+fn scoped_action_allowed(action:&Action,scene:&wam::Scene,uuid:Option<&str>)->bool{
+    let existing=|id:&str|scene.objects.iter().find(|o|o.id==id).is_some_and(|o|scene.can_write_object(o,uuid));
+    match action{
+        Action::ObjectCreate(a)=>scene.can_write_rect(a.x as f32,a.y as f32,a.width as f32,a.height as f32,uuid),
+        Action::ObjectUpdate(a)=>existing(&a.id)&&scene.can_write_rect(a.x as f32,a.y as f32,a.width as f32,a.height as f32,uuid),
+        Action::ObjectDelete(a)=>existing(&a.id),
+        _=>false,
+    }
+}
 #[derive(Default)]
 pub struct Editor{
     pub allowed:bool,pub visible:bool,
+    scoped:bool,account_uuid:Option<String>,
     tab:Tab,form:Option<Form>,pending:Option<Pending>,status:String,
     search:String,catalogue_search:String,placing:bool,
     custom_loaded:bool,custom:Option<std::sync::mpsc::Receiver<Result<Catalogue,String>>>,
@@ -316,6 +330,13 @@ pub struct Editor{
     upload_property:String,upload_path:String,
 }
 impl Editor{
+    pub fn update_access(&mut self,scene:&wam::Scene,uuid:Option<&str>){
+        if self.account_uuid.as_deref()!=uuid{self.account_uuid=uuid.map(str::to_owned);}
+        self.scoped=!self.allowed&&scene.has_object_write_access(uuid);
+        if !self.allowed&&self.tab==Tab::Areas{self.tab=Tab::Objects;self.form=None;self.placing=false;}
+        if !self.allowed&&!self.scoped{self.visible=false;self.form=None;self.placing=false;}
+    }
+    pub fn available(&self)->bool{self.allowed||self.scoped}
     pub fn incoming(&mut self,edit:Edit,scene:&mut wam::Scene,world:&mut World){
         if self.seen.iter().any(|id|id==&edit.id){return;}
         if !edit.id.is_empty(){self.seen.push_back(edit.id.clone());while self.seen.len()>256{self.seen.pop_front();}}
@@ -350,11 +371,15 @@ impl Editor{
         }else if own{self.status="Commande confirmée mais élément non résolu localement.".into();}
     }
     fn send(&mut self,session:&live::Session,scene:&wam::Scene,action:Action,mode:HistoryMode){
-        if !self.allowed||self.pending.is_some(){return;}
+        if !self.available()||self.pending.is_some(){return;}
+        if !self.allowed&&!scoped_action_allowed(&action,scene,self.account_uuid.as_deref()){
+            self.status="Objet hors de votre zone d’écriture autorisée.".into();return;
+        }
         let history=if matches!(mode,HistoryMode::Normal){geometry_inverse(&action,scene).map(|before|History{before,after:action.clone()})}else{None};
         let id=uuid::Uuid::new_v4().to_string();
         let data=Edit{id:id.clone(),message:Some(EditMessage{action:Some(action)})};
-        if session.command(live::Command::Edit(data)).is_ok(){self.pending=Some(Pending{id,at:Instant::now(),mode,history,upload:None});self.status="En attente du serveur…".into();}
+        let command=if self.allowed{live::Command::Edit(data)}else{live::Command::ScopedObject(ScopedObjectEdit(data))};
+        if session.command(command).is_ok(){self.pending=Some(Pending{id,at:Instant::now(),mode,history,upload:None});self.status="En attente du serveur…".into();}
         else{self.status="Commande non envoyée.".into();}
     }
     fn upload(&mut self,session:&live::Session,scene:&wam::Scene){
@@ -382,11 +407,11 @@ impl Editor{
         }else{self.status="Fichier non envoyé.".into();}
     }
     pub fn select_object(&mut self,scene:&wam::Scene,id:&str){
-        if !self.visible||!self.allowed||self.pending.is_some(){return;}
-        if let Some(object)=scene.objects.iter().find(|o|o.id==id){self.tab=Tab::Objects;self.form=Some(Form::object(object));self.placing=false;}
+        if !self.visible||!self.available()||self.pending.is_some(){return;}
+        if let Some(object)=scene.objects.iter().find(|o|o.id==id&&(self.allowed||scene.can_write_object(o,self.account_uuid.as_deref()))){self.tab=Tab::Objects;self.form=Some(Form::object(object));self.placing=false;}
     }
     pub fn select_area(&mut self,scene:&wam::Scene,x:f32,y:f32){
-        if self.tab!=Tab::Areas||self.pending.is_some(){return;}
+        if !self.allowed||self.tab!=Tab::Areas||self.pending.is_some(){return;}
         if let Some(a)=scene.areas.iter().filter(|a|a.contains(x,y)&&valid(&a.id)).min_by(|a,b|(a.width*a.height).total_cmp(&(b.width*b.height))){self.form=Some(Form::area(a));}
     }
     pub fn place_at(&mut self,x:f32,y:f32)->bool{
@@ -399,7 +424,7 @@ impl Editor{
     }
     pub fn areas_tab(&self)->bool{self.tab==Tab::Areas}
     pub fn ui(&mut self,ctx:&egui::Context,scene:&mut wam::Scene,world:&World,cache:&mut crate::sprites::Cache,session:&live::Session,x:i32,y:i32){
-        if !self.allowed||!self.visible||!scene.editable{return;}
+        if !self.available()||!self.visible||!scene.editable{return;}
         if self.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(if p.upload.is_some(){60}else{20})){self.pending=None;self.status="Aucune confirmation du serveur.".into();}
         if self.pending.is_some(){ctx.request_repaint_after(Duration::from_secs(1));}
         if let Some(result)=self.custom.as_ref().map(|r|r.try_recv()){
@@ -422,10 +447,11 @@ impl Editor{
             }
         }
         egui::SidePanel::left("map_editor").default_width(310.).resizable(true).show(ctx,|ui|{
-            ui.heading("Éditeur de carte");ui.small(&self.status);
+            ui.heading(if self.allowed{"Éditeur de carte"}else{"Décorer mon espace"});ui.small(&self.status);
             ui.add_enabled_ui(self.pending.is_none(),|ui|{
                 ui.horizontal(|ui|{
                     for (tab,label) in [(Tab::Areas,"Zones"),(Tab::Objects,"Objets")]{
+                        if tab==Tab::Areas&&!self.allowed{continue;}
                         if ui.selectable_label(self.tab==tab,label).clicked()&&self.tab!=tab{self.tab=tab;self.form=None;self.search.clear();self.placing=false;}
                     }
                 });
@@ -450,7 +476,7 @@ impl Editor{
                             if ui.selectable_label(self.form.as_ref().is_some_and(|f|f.id==a.id),a.name.as_str()).clicked(){self.form=Some(Form::area(a));self.placing=false;}
                         }
                     }else{
-                        for o in scene.objects.iter().filter(|o|o.name.to_lowercase().contains(&filter)||o.prefab.1.to_lowercase().contains(&filter)||scene.prefabs.get(&o.prefab).is_some_and(|(p,_)|p.label.to_lowercase().contains(&filter))).take(250){
+                        for o in scene.objects.iter().filter(|o|self.allowed||scene.can_write_object(o,self.account_uuid.as_deref())).filter(|o|o.name.to_lowercase().contains(&filter)||o.prefab.1.to_lowercase().contains(&filter)||scene.prefabs.get(&o.prefab).is_some_and(|(p,_)|p.label.to_lowercase().contains(&filter))).take(250){
                             let label=if o.name.is_empty(){scene.prefabs.get(&o.prefab).map(|(p,_)|p.label.as_str()).unwrap_or(o.prefab.1.as_str())}else{o.name.as_str()};
                             if ui.selectable_label(self.form.as_ref().is_some_and(|f|f.id==o.id),label).clicked(){self.form=Some(Form::object(o));self.placing=false;}
                         }
@@ -490,7 +516,7 @@ impl Editor{
                         if ui.button(if self.placing{"Clique sur la carte…"}else{"Positionner sur la carte"}).clicked(){self.placing=!self.placing;}
                         if form.properties_complete{crate::property_edit::ui(ui,&mut form.properties,form.tab==Tab::Objects);}
                         else{ui.small("Propriétés non modifiables : l’intégralité de leurs données n’est pas disponible.");}
-                        if form.properties_complete&&scene.document_root.is_some(){
+                        if self.allowed&&form.properties_complete&&scene.document_root.is_some(){
                             let files=form.properties.iter().filter_map(|p|{
                                 let kind=p.get("type")?.as_str()?;
                                 if !matches!(kind,"openFile"|"playAudio"){return None;}
@@ -523,6 +549,16 @@ impl Editor{
 }
 #[cfg(test)]
 mod tests{
+    #[test]fn restricted_object_changes_stay_in_authorized_rectangle(){
+        let mut scene=crate::wam::Scene::default();
+        scene.areas.push(serde_json::from_str(r#"{"id":"desk","x":0,"y":0,"width":100,"height":100,"properties":[{"type":"personalAreaPropertyData","ownerId":"owner"}]}"#).unwrap());
+        let action=super::Action::ObjectCreate(super::ObjectCreate{x:10,y:10,width:32,height:32,..Default::default()});
+        assert!(super::scoped_action_allowed(&action,&scene,Some("owner")));
+        assert!(!super::scoped_action_allowed(&action,&scene,Some("other")));
+        let outside=super::Action::ObjectCreate(super::ObjectCreate{x:90,y:90,width:32,height:32,..Default::default()});
+        assert!(!super::scoped_action_allowed(&outside,&scene,Some("owner")));
+        assert!(!super::scoped_action_allowed(&super::Action::AreaDelete(super::Id{id:"desk".into()}),&scene,Some("owner")));
+    }
     #[test]fn file_upload_wire_and_path(){
         use prost::Message;
         let root=url::Url::parse("https://storage.example/map-storage/").unwrap();

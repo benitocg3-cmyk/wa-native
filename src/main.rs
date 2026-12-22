@@ -769,6 +769,7 @@ impl NativeApp {
         });
     }
     fn desktop_dock(&mut self,ctx:&egui::Context){
+        self.editor.update_access(&self.scene,self.account_uuid.as_deref());
         egui::TopBottomPanel::bottom("desktop_dock").show(ctx,|ui|{
             ui.horizontal_wrapped(|ui|{
                 if self.features.chat{
@@ -786,7 +787,7 @@ impl NativeApp {
                 if ui.button("Salons").clicked(){self.directory.open_rooms();}
                 if icons::button(ui,icons::Icon::Search,"Rechercher",self.zone_controls.search_visible,true,"Rechercher un lieu ou un objet (F3)"){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
                 if let Some(session)=&self.session{self.social.reaction_ui(ui,session,self.features.say);}
-                if self.editor.allowed&&self.scene.editable&&icons::button(ui,icons::Icon::Edit,if self.editor.visible{"Fermer l’édition"}else{"Éditer"},self.editor.visible,true,"Créer ou modifier la carte"){
+                if self.editor.available()&&self.scene.editable&&icons::button(ui,icons::Icon::Edit,if self.editor.visible{"Fermer l’édition"}else if self.editor.allowed{"Éditer"}else{"Décorer"},self.editor.visible,true,"Créer ou modifier la carte"){
                     self.editor.visible=!self.editor.visible;
                     if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;self.shell.peer=None;}
                 }
