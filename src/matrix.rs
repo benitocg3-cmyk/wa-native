@@ -4,17 +4,19 @@ use crate::{auth::MatrixLogin,matrix_media::{self,Attachment,Download},matrix_re
 use eframe::egui;
 use matrix_sdk::{Client, Room, RoomState, config::SyncSettings, room::MessagesOptions,
     ruma::{RoomId, UserId, EventId, events::{AnySyncTimelineEvent,AnySyncEphemeralRoomEvent},serde::Raw}};
-use std::{collections::{BTreeMap,VecDeque},time::{Duration,Instant}};
+use std::{collections::{BTreeMap,BTreeSet,VecDeque},time::{Duration,Instant}};
+use zeroize::Zeroizing;
+use crate::matrix_verify::{self,View as VerifyView};
 
 #[derive(Clone,PartialEq,Eq)]
 pub struct RoomInfo{pub id:String,pub name:String,pub invited:bool}
 #[derive(Clone)]
-pub struct Line{pub id:String,pub sender:String,pub text:String,pub timestamp:u64,pub attachment:Option<Attachment>,pub reply:Option<String>,pub editable:bool,pub encrypted:bool,pub redacted:bool}
+pub struct Line{pub id:String,pub sender:String,pub text:String,pub timestamp:u64,pub attachment:Option<Attachment>,pub reply:Option<String>,pub editable:bool,pub encrypted:bool,pub redacted:bool,pub session:Option<String>}
 const ROOM_HISTORY_BYTES:usize=384*1024;
 const TOTAL_HISTORY_BYTES:usize=8*1024*1024;
 impl Line{
     fn retained_bytes(&self)->usize{
-        std::mem::size_of::<Self>()+self.id.capacity()+self.sender.capacity()+self.text.capacity()+self.reply.as_ref().map_or(0,String::capacity)+self.attachment.as_ref().map_or(0,Attachment::retained_bytes)
+        std::mem::size_of::<Self>()+self.id.capacity()+self.sender.capacity()+self.text.capacity()+self.reply.as_ref().map_or(0,String::capacity)+self.attachment.as_ref().map_or(0,Attachment::retained_bytes)+self.session.as_ref().map_or(0,String::capacity)
     }
 }
 fn trim_lines(lines:&mut VecDeque<Line>,oldest:bool){
@@ -30,8 +32,10 @@ enum Update{
     LoggedIn(String),Rooms(Vec<RoomInfo>),Message(String,Event),Typing(String,Vec<String>),
     History(String,Vec<Event>,Option<String>),Select(String),Error(String),
     Transfer(Result<Option<Download>,String>),
+    Recovered(Result<(),String>),Keys(Result<(usize,usize),String>),
+    Verify(VerifyView),
 }
-enum Command{Post(String,serde_json::Value),React(String,String,String),Redact(String,String),Typing(String,bool),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool),Upload(String,String),Download(String,Attachment)}
+enum Command{Verify(matrix_verify::Action),Recover(Zeroizing<String>),RestoreKeys(String,Vec<String>),Post(String,serde_json::Value),React(String,String,String),Redact(String,String),Typing(String,bool),History(String,Option<String>),Join(String),Leave(String),Direct(String),Area(String,bool),Upload(String,String),Download(String,Attachment)}
 struct Worker{
     send:tokio::sync::mpsc::Sender<Command>,
     recv:tokio::sync::mpsc::Receiver<Update>,
@@ -117,11 +121,37 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
             }
         }
     });
+    let mut verification:Option<matrix_verify::Flow>=None;
+    let mut verify_tick=tokio::time::interval(Duration::from_millis(300));verify_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop{
         tokio::select!{
             _=cancel.changed()=>break,
+            _=verify_tick.tick(),if verification.is_some()=>{
+                if let Some(flow)=verification.as_mut(){if let Some(view)=flow.step().await{
+                    let finished=!view.active();notify(&tx,&ctx,Update::Verify(view));if finished{verification=None;}
+                }}
+            },
             command=commands.recv()=>{
                 let Some(command)=command else{break;};
+                if let Command::Verify(action)=command{
+                    match action{
+                        matrix_verify::Action::Start if verification.is_none()=>{
+                            let result=tokio::time::timeout(Duration::from_secs(20),matrix_verify::Flow::start(&client)).await;
+                            match result{Ok(Ok(flow))=>{verification=Some(flow);notify(&tx,&ctx,Update::Verify(VerifyView::Waiting));}
+                                Ok(Err(e))=>notify(&tx,&ctx,Update::Verify(VerifyView::Failed(e))),
+                                Err(_)=>notify(&tx,&ctx,Update::Verify(VerifyView::Failed("Demande expirée.".into()))),
+                            }
+                        }
+                        matrix_verify::Action::Confirm=>{if let Some(flow)=verification.as_mut(){
+                            match flow.confirm().await{Ok(())=>notify(&tx,&ctx,Update::Verify(VerifyView::Confirming)),Err(e)=>{
+                                flow.cancel().await;verification=None;notify(&tx,&ctx,Update::Verify(VerifyView::Failed(e)));
+                            }}
+                        }}
+                        matrix_verify::Action::Cancel=>{if let Some(flow)=verification.take(){flow.cancel().await;}notify(&tx,&ctx,Update::Verify(VerifyView::Failed("Vérification annulée.".into())));}
+                        _=>{}
+                    }
+                    continue;
+                }
                 tokio::select!{
                     _=cancel.changed()=>break,
                     result=handle(&client,command,&tx,&ctx)=>{
@@ -131,6 +161,7 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
             }
         }
     }
+    if let Some(flow)=verification.take(){flow.cancel().await;}
     sync.abort();
     // In-memory device only: revoke its access token when the UI is explicitly closed.
     let _=tokio::time::timeout(Duration::from_secs(5),client.logout()).await;
@@ -151,6 +182,34 @@ fn find(client:&Client,id:&str)->Result<Room,String>{
 }
 async fn handle(client:&Client,command:Command,tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context)->Result<(),String>{
     match command{
+        Command::Verify(_)=>{},
+        Command::Recover(key)=>{
+            let result=if key.trim().is_empty()||key.len()>1024{Err("Clé de récupération invalide.".into())}else{
+                let encryption=client.encryption();
+                let recovery=encryption.recovery();
+                match tokio::time::timeout(Duration::from_secs(60),recovery.recover(key.as_str())).await{
+                    Ok(Ok(()))=>Ok(()),
+                    _=>Err("Récupération refusée ou indisponible. Vérifie la clé de récupération Matrix.".into()),
+                }
+            };
+            drop(key);
+            let _=tx.send(Update::Recovered(result)).await;ctx.request_repaint();
+        }
+        Command::RestoreKeys(id,sessions)=>{
+            let result=async{
+                let room=find(client,&id)?;
+                if room.state()!=RoomState::Joined{return Err("Salon non rejoint.".into());}
+                let encryption=client.encryption();let backup=encryption.backups();
+                let mut found=0;let mut total=0;
+                for session in sessions.into_iter().filter(|s|matrix_relations::valid_session(s)).take(24){
+                    total+=1;
+                    if matches!(tokio::time::timeout(Duration::from_secs(8),backup.download_room_key(room.room_id(),&session)).await,Ok(Ok(true))){found+=1;}
+                }
+                Ok((found,total))
+            };
+            let result=tokio::time::timeout(Duration::from_secs(60),result).await.unwrap_or_else(|_|Err("Récupération des clés interrompue ; réessaie si nécessaire.".into()));
+            let _=tx.send(Update::Keys(result)).await;ctx.request_repaint();
+        }
         Command::Upload(id,path)=>{
             let result=async{
                 let room=find(client,&id)?;
@@ -250,6 +309,8 @@ pub struct MatrixUi{
     pub visible:bool,
     pending_history:bool,
     transfer_pending:bool, upload_open:bool, upload_path:String,
+    recovery_open:bool,recovery_key:Zeroizing<String>,recovery_pending:bool,
+    verification:Option<VerifyView>,
     downloaded:Option<(String,Vec<u8>)>,download_texture:Option<egui::TextureHandle>,download_path:String,
 }
 impl MatrixUi{
@@ -260,7 +321,7 @@ impl MatrixUi{
     pub fn connected(&self)->bool{self.worker.is_some()}
     pub fn note(&mut self,note:String){self.status=note;}
     pub fn poll(&mut self,ctx:&egui::Context){
-        if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.stop_typing();}
+        if !self.visible{self.downloaded=None;self.download_texture=None;self.download_path.clear();self.recovery_open=false;self.recovery_key=Zeroizing::default();self.stop_typing();}
         if self.last_typed.is_some_and(|t|t.elapsed()>Duration::from_secs(4)){self.stop_typing();}
         self.typing.retain(|_,(_,at)|at.elapsed()<Duration::from_secs(10));
         if self.last_typed.is_some()||!self.typing.is_empty(){ctx.request_repaint_after(Duration::from_millis(250));}
@@ -296,6 +357,21 @@ impl MatrixUi{
                 }
                 Update::Select(id)=>{self.stop_typing();self.compose=None;self.draft.clear();self.selected=Some(id);self.visible=true;}
                 Update::Error(error)=>{self.status=error;self.pending_history=false;}
+                Update::Verify(view)=>self.verification=Some(view),
+                Update::Recovered(result)=>{
+                    self.recovery_pending=false;
+                    match result{
+                        Ok(())=>{self.recovery_open=false;self.status="Secrets Matrix récupérés. Les clés des messages anciens peuvent être restaurées depuis la sauvegarde.".into();}
+                        Err(error)=>self.status=error,
+                    }
+                }
+                Update::Keys(result)=>{
+                    self.recovery_pending=false;
+                    self.status=match result{
+                        Ok((n,total))=>format!("{n}/{total} clés récupérées. Recharge les messages récents ou les pages d’historique concernées."),
+                        Err(error)=>error,
+                    };
+                }
                 Update::Transfer(result)=>{
                     self.transfer_pending=false;
                     match result{
@@ -343,14 +419,14 @@ impl MatrixUi{
                 let _=self.room_buffer(id.clone());
                 if let Relation::Redact{target}=&relation{
                     if let Some(line)=self.messages.get_mut(&id).and_then(|room|room.iter_mut().find(|line|&line.id==target)){
-                        line.text=String::new();line.attachment=None;line.redacted=true;
+                        line.text=String::new();line.attachment=None;line.session=None;line.redacted=true;
                     }
                     if self.selected.as_ref()==Some(&id)&&self.compose.as_ref().is_some_and(|c|c.target()==target){self.compose=None;self.draft.clear();}
                 }
                 self.relations.entry(id).or_default().insert(relation);
             }
             Event::Line(mut line)=>{
-                if self.relations.get(&id).is_some_and(|r|r.is_redacted(&line.id)){line.text=String::new();line.attachment=None;line.redacted=true;}
+                if self.relations.get(&id).is_some_and(|r|r.is_redacted(&line.id)){line.text=String::new();line.attachment=None;line.session=None;line.redacted=true;}
                 let room=self.room_buffer(id);
                 if let Some(old)=room.iter_mut().find(|m|m.id==line.id){
                     if !old.redacted&&(!line.encrypted||old.encrypted){*old=line;}
@@ -391,6 +467,43 @@ impl MatrixUi{
             ui.horizontal(|ui|{ui.heading("Messagerie");if ui.button("Fermer").clicked(){self.visible=false;}});
             ui.small(&self.status);
             if self.user.is_none(){return;}
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(!self.recovery_pending,egui::Button::new(if self.recovery_open{"Annuler la récupération"}else{"Récupération du chiffrement"})).clicked(){
+                    self.recovery_open=!self.recovery_open;self.recovery_key=Zeroizing::default();
+                }
+                if self.recovery_pending{ui.spinner();}
+            });
+            let verifying=self.verification.as_ref().is_some_and(VerifyView::active);
+            if ui.add_enabled(!verifying&&!self.recovery_pending,egui::Button::new("Vérifier cet appareil")).clicked(){
+                if self.send(Command::Verify(matrix_verify::Action::Start)){self.verification=Some(VerifyView::Waiting);}
+            }
+            if let Some(view)=self.verification.clone(){
+                match view{
+                    VerifyView::Waiting=>{ui.small("Accepte la demande de vérification sur un autre appareil Matrix de ton compte.");}
+                    VerifyView::Code{decimal,emoji}=>{
+                        ui.group(|ui|{
+                            ui.strong("Compare les codes sur les deux appareils.");
+                            if let Some((a,b,c))=decimal{ui.heading(format!("{a}   {b}   {c}"));}
+                            if let Some(emoji)=emoji{ui.label(emoji);}
+                            if ui.button("Les codes correspondent exactement").clicked(){
+                                if self.send(Command::Verify(matrix_verify::Action::Confirm)){self.verification=Some(VerifyView::Confirming);}
+                            }
+                        });
+                    }
+                    VerifyView::Confirming=>{ui.small("Attente de la confirmation de l’autre appareil.");}
+                    VerifyView::Done=>{ui.colored_label(egui::Color32::LIGHT_GREEN,"Appareil vérifié par Matrix.");}
+                    VerifyView::Failed(e)=>{ui.small(e);}
+                }
+                if verifying&&ui.button("Annuler la vérification").clicked(){if self.send(Command::Verify(matrix_verify::Action::Cancel)){self.verification=None;}}
+            }
+            if self.recovery_open{
+                ui.small("Utilise ta clé ou phrase de récupération Matrix existante. Aucune réinitialisation de la sauvegarde.");
+                ui.add(egui::TextEdit::singleline(&mut *self.recovery_key).password(true).hint_text("Clé de récupération Matrix").char_limit(256).desired_width(f32::INFINITY));
+                if ui.add_enabled(!self.recovery_pending&&!self.recovery_key.trim().is_empty(),egui::Button::new("Restaurer la session")).clicked(){
+                    let key=std::mem::take(&mut self.recovery_key);
+                    if self.send(Command::Recover(key)){self.recovery_pending=true;self.status="Récupération des secrets Matrix…".into();}
+                }
+            }
             ui.horizontal(|ui|{
                 ui.add(egui::TextEdit::singleline(&mut self.recipient).hint_text("@utilisateur:serveur").desired_width(200.));
                 if ui.add_enabled(!self.recipient.trim().is_empty(),egui::Button::new("Message privé")).clicked(){
@@ -421,6 +534,12 @@ impl MatrixUi{
             if ui.add_enabled(!self.pending_history && self.pagination.get(&id).is_none_or(|token|token.is_some()),egui::Button::new("Messages précédents")).clicked(){
                 let from=self.pagination.get(&id).cloned().flatten();
                 self.pending_history=self.send(Command::History(id.clone(),from));
+            }
+            let sessions=self.messages.get(&id).into_iter().flatten().filter_map(|line|line.session.clone()).collect::<BTreeSet<_>>();
+            if !sessions.is_empty()&&ui.add_enabled(!self.recovery_pending,egui::Button::new("Récupérer les clés manquantes")).clicked(){
+                if self.send(Command::RestoreKeys(id.clone(),sessions.into_iter().take(24).collect())){
+                    self.recovery_pending=true;self.status="Récupération des clés de cette page depuis la sauvegarde…".into();
+                }
             }
             let mut download=None;let mut compose=None;let mut command=None;
             let height=(ui.available_height()-if self.upload_open{190.}else{130.}).max(60.);
@@ -543,7 +662,7 @@ mod tests{
 #[cfg(test)]
 mod budget_tests{
     use super::*;
-    fn line(id:usize)->Line{Line{id:id.to_string(),sender:"user".into(),text:"🧪".repeat(4000),timestamp:id as u64,attachment:None,reply:None,editable:true,encrypted:false,redacted:false}}
+    fn line(id:usize)->Line{Line{id:id.to_string(),sender:"user".into(),text:"🧪".repeat(4000),timestamp:id as u64,attachment:None,reply:None,editable:true,encrypted:false,redacted:false,session:None}}
     #[test]fn history_keeps_selected_and_caps_payload(){
         let mut ui=MatrixUi::default();ui.selected=Some("chosen".into());
         for i in 0..40{let id=if i==0{"chosen".into()}else{i.to_string()};for n in 0..100{ui.insert_event(id.clone(),Event::Line(line(n)),false);}}

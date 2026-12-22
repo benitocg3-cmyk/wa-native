@@ -30,7 +30,7 @@ fn base36(mut x:u32)->String{
 fn conference_name(room:&str,name:&str)->String{
     let hash=room.encode_utf16().fold(0i32,|h,c|h.wrapping_mul(31).wrapping_add(c as i32));
     let raw=format!("{}-{name}",if room.is_empty(){String::new()}else{base36(hash.unsigned_abs())});
-    let folded: String=raw.nfd().filter(|c|!matches!(c,'\u{0300}'..='\u{036f}')).flat_map(char::to_lowercase).collect();
+    let folded: String=raw.nfd().filter(|c|!matches!(*c,'\u{0300}'..='\u{036f}')).flat_map(char::to_lowercase).collect();
     let mut out=String::new();let mut space=false;
     for c in folded.trim().chars(){
         if c==' '{if !space{out.push('-');}space=true;continue;}

@@ -14,6 +14,7 @@ mod social;
 mod matrix;
 mod matrix_media;
 mod matrix_relations;
+mod matrix_verify;
 mod media;
 mod p2p;
 mod capture;

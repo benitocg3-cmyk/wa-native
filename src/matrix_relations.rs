@@ -13,6 +13,7 @@ pub enum Relation{
 }
 pub fn valid_id(s:&str)->bool{s.starts_with('$')&&s.len()>1&&s.len()<=512&&!s.chars().any(|c|c.is_control()||c.is_whitespace())}
 fn id(v:&Value,key:&str)->Option<String>{v.get(key)?.as_str().filter(|s|valid_id(s)).map(str::to_owned)}
+pub fn valid_session(s:&str)->bool{!s.is_empty()&&s.len()<=256&&s.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'+'|b'/'|b'='|b'-'|b'_'))}
 pub fn body(value:&Value)->Option<String>{value.get("body")?.as_str().map(|s|s.chars().take(4000).collect())}
 pub fn strip_fallback(text:&str)->String{
     if text.starts_with("> "){if let Some((quote,body))=text.split_once("\n\n"){if quote.lines().all(|l|l.starts_with("> ")){return body.to_owned();}}}
@@ -48,7 +49,10 @@ pub fn parse(v:&Value)->Option<Event>{
     let text=if reply.is_some(){strip_fallback(&text)}else{text};
     let attachment=if kind=="m.room.message"{crate::matrix_media::Attachment::from_content(content)}else{None};
     let editable=kind=="m.room.message"&&content.get("msgtype").and_then(Value::as_str)==Some("m.text");
-    Some(Event::Line(Line{id:idv,sender,text,timestamp,attachment,reply,editable,encrypted:kind=="m.room.encrypted",redacted:false}))
+    let session=if kind=="m.room.encrypted"&&content.get("algorithm").and_then(Value::as_str)==Some("m.megolm.v1.aes-sha2"){
+        content.get("session_id").and_then(Value::as_str).filter(|s|valid_session(s)).map(str::to_owned)
+    }else{None};
+    Some(Event::Line(Line{id:idv,sender,text,timestamp,attachment,reply,editable,encrypted:kind=="m.room.encrypted",redacted:false,session}))
 }
 impl Relation{
     fn id(&self)->Option<&str>{match self{Self::Edit{id,..}|Self::Reaction{id,..}=>Some(id),_=>None}}

@@ -85,3 +85,7 @@ Les bureaux personnels dynamiques WAM disposent également d'une attribution/lib
 Le menu Salons et la recherche de contacts du monde utilisent l'annuaire serveur à la demande ; accès aux fiches, cartes de visite et messages privés Matrix sans charger d'interface web.
 
 Les caches de discussion sont bornés par taille (8 Mio pour les lignes Matrix, 512 Kio par conversation de proximité), en préservant la conversation Matrix sélectionnée et le chargement à la demande de l'historique.
+
+Récupération Matrix native par clé/phrase de récupération existante et récupération ciblée des clés Megolm manquantes, sans stockage de la phrase ni réinitialisation de la sauvegarde.
+
+Vérification de la session Matrix depuis un autre appareil du même compte par comparaison SAS (chiffres ou emojis), sans validation automatique.
