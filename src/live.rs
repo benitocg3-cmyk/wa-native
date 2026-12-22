@@ -121,6 +121,23 @@ impl Catalogue {
         }
         selected
     }
+    /// Reconstruct an editable catalogue selection without quietly replacing
+    /// unknown saved IDs or required layers with a default avatar.
+    pub fn selection_from_ids(&self,ids:&[String])->Option<BTreeMap<String,String>>{
+        if ids.is_empty()||ids.len()>PARTS.len(){return None;}
+        if ids.len()==1&&self.choices("woka").any(|t|t.id==ids[0]){
+            return Some(BTreeMap::from([("woka".into(),ids[0].clone())]));
+        }
+        let mut selected=BTreeMap::new();
+        for id in ids{
+            let mut matching=PARTS.into_iter().filter(|part|self.choices(part).any(|t|&t.id==id));
+            let part=matching.next()?;
+            if matching.next().is_some()||selected.insert(part.to_owned(),id.clone()).is_some(){return None;}
+        }
+        let checked=self.selected_ids(&selected).ok()?;
+        if checked.len()!=ids.len()||!checked.iter().all(|id|ids.contains(id)){return None;}
+        Some(selected)
+    }
     pub fn selected_ids(&self, selected: &BTreeMap<String,String>) -> Result<Vec<String>,String> {
         if let Some(id)=selected.get("woka") {
             if self.choices("woka").any(|texture| &texture.id==id) { return Ok(vec![id.clone()]); }
@@ -613,6 +630,11 @@ mod tests {
         assert_eq!(catalogue.selected_ids(&catalogue.default_selection()).unwrap(),vec!["full-a"]);
         let selected=BTreeMap::from([("body".into(),"body-b".into()),("hat".into(),"hat-a".into()),("eyes".into(),"invalid".into())]);
         assert_eq!(catalogue.selected_ids(&selected).unwrap(),vec!["body-b","eyes-a","hat-a"]);
+        let saved=vec!["body-b".to_owned(),"eyes-a".to_owned(),"hat-a".to_owned()];
+        assert_eq!(catalogue.selected_ids(&catalogue.selection_from_ids(&saved).unwrap()).unwrap(),saved);
+        assert!(catalogue.selection_from_ids(&["body-b".into()]).is_none());
+        assert!(catalogue.selection_from_ids(&["private-full".into()]).is_none());
+        assert!(catalogue.selection_from_ids(&["full-a".into(),"body-b".into()]).is_none());
     }
 
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};

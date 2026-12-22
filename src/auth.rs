@@ -12,11 +12,40 @@ pub struct Identity { pub token: String, pub room: String, pub pusher: String }
 #[serde(rename_all = "camelCase")]
 struct Exchange { token: String, target_url: String }
 pub struct MatrixLogin { pub server:Url, pub token:String, pub expected_user:Option<String> }
-pub struct SignIn { pub identity:Identity,pub user_uuid:Option<String>,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String> }
+pub struct SignIn { pub identity:Identity,pub user_uuid:Option<String>,pub matrix:Option<MatrixLogin>,pub matrix_notice:Option<String>,
+    pub avatar:Option<Vec<String>>,pub username:Option<String> }
 #[derive(Deserialize)]
 #[serde(rename_all="camelCase")]
 struct Me {
     auth_token:Option<String>, user_uuid:Option<String>, matrix_server_url:Option<String>, matrix_user_id:Option<String>,
+    // Optional account metadata must not make an otherwise valid login fail if a
+    // custom admin backend returns a different schema.
+    character_textures:Option<serde_json::Value>,
+    is_character_textures_valid:Option<serde_json::Value>,
+    username:Option<serde_json::Value>,
+}
+impl Me {
+    fn avatar(&self)->Option<Vec<String>>{
+        // Admin's explicit rejection takes precedence over any supplied layers.
+        if self.is_character_textures_valid.as_ref().is_some_and(|v|v.as_bool()!=Some(true)){return None;}
+        let layers=self.character_textures.as_ref()?.as_array()?;
+        if layers.is_empty()||layers.len()>6{return None;}
+        let mut ids=Vec::with_capacity(layers.len());
+        for layer in layers{
+            let id=layer.get("id")?.as_str()?;
+            if !valid_texture_id(id)||ids.iter().any(|existing|existing==id){return None;}
+            ids.push(id.to_owned());
+        }
+        Some(ids)
+    }
+    fn name(&self)->Option<String>{
+        let name=self.username.as_ref()?.as_str()?.trim();
+        if name.is_empty()||name.chars().any(char::is_control){return None;}
+        Some(name.chars().take(24).collect())
+    }
+}
+pub(crate) fn valid_texture_id(id:&str)->bool{
+    !id.is_empty()&&id.len()<=256&&!id.chars().any(char::is_control)
 }
 struct Callback { code:String,matrix_token:Option<String> }
 
@@ -109,11 +138,13 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
     let mut matrix=None;
     let mut user_uuid=None;
     let mut matrix_notice=None;
+    let mut avatar=None;let mut username=None;
     // The account lookup resolves the trusted Matrix homeserver and refreshes the WA token.
     let mut me_url=network::endpoint(&identity.pusher,"me")?;
     me_url.query_pairs_mut().append_pair("token",&identity.token).append_pair("playUri",&identity.room);
     let me=client.get(me_url).send().ok().and_then(|r|network::bytes(r).ok()).and_then(|bytes|serde_json::from_slice::<Me>(&bytes).ok());
     if let Some(me)=me{
+        avatar=me.avatar();username=me.name();
         user_uuid=me.user_uuid.filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control));
         if let Some(token)=me.auth_token.filter(|s|!s.is_empty() && s.len()<=16384){identity.token=token;}
         if let Some(token)=callback.matrix_token{
@@ -126,11 +157,31 @@ pub fn sign_in(room: &str, supplied_pusher: &str, cancel: Arc<AtomicBool>) -> Re
             }
         }
     }else if callback.matrix_token.is_some(){matrix_notice=Some("Identité Matrix inaccessible.".into());}
-    Ok(SignIn{identity,user_uuid,matrix,matrix_notice})
+    Ok(SignIn{identity,user_uuid,matrix,matrix_notice,avatar,username})
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn account_avatar_keeps_private_layers_and_server_order(){
+        let me:Me=serde_json::from_str(r#"{"userUuid":"account","username":"Alice","characterTextures":[{"id":"private-body","url":"https://assets.example/body.png"},{"id":"private-hair"}],"isCharacterTexturesValid":true}"#).unwrap();
+        assert_eq!(me.avatar().unwrap(),vec!["private-body","private-hair"]);
+        assert_eq!(me.name().as_deref(),Some("Alice"));
+    }
+    #[test] fn missing_invalid_or_malformed_avatar_does_not_break_account_login(){
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"characterTextures":[]}),
+            serde_json::json!({"characterTextures":[{"id":"a"}],"isCharacterTexturesValid":false}),
+            serde_json::json!({"characterTextures":[{"id":"a"}],"isCharacterTexturesValid":"true"}),
+            serde_json::json!({"characterTextures":[{"id":"a"},{"id":"a"}]}),
+            serde_json::json!({"characterTextures":[{"id":""}]}),
+            serde_json::json!({"characterTextures":"invalid"})
+        ]{
+            let me:Me=serde_json::from_value(value).unwrap();assert!(me.avatar().is_none());
+        }
+        let me:Me=serde_json::from_str(r#"{"characterTextures":[{"id":"legacy-full"}]}"#).unwrap();
+        assert_eq!(me.avatar().unwrap(),vec!["legacy-full"]);
+    }
     #[test] fn callback_checks_state_and_origin() {
         let origin=Url::parse("https://pusher.example").unwrap();
         let q="/auth/callback/secret?state=nonce&origin=https%3A%2F%2Fpusher.example&code=ok";

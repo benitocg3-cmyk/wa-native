@@ -61,3 +61,7 @@ Les non-lus et mentions Matrix sont maintenant affichés dans les salons et le c
 La synchronisation Matrix utilise également un filtre de timeline de 20 événements et le chargement paresseux des membres, sans exclure les invitations, les événements de chiffrement ni la pagination explicite. Ceci limite la masse de messages chargés à la connexion, sans supprimer les historiques côté serveur.
 
 Les propriétaires de bureaux et les comptes disposant d'un tag d'écriture sur une zone peuvent également décorer leur espace sans droit global d'édition. Le panneau restreint sélectionne, insère, déplace, modifie et retire uniquement des objets entièrement compris dans leurs zones autorisées ; déplacements et annulation/rétablissement sont vérifiés sur les positions source et destination. Seul map-storage peut confirmer ces actions ; l'édition des zones et la téléversement direct de documents restent réservés au droit global.
+
+### Profil du compte
+
+Le contrat `/me` est désormais exploité pour restaurer les couches d’avatar et le nom du compte à la connexion desktop. Les identifiants privés et l’ordre serveur sont conservés sans dépendre de `woka/list`. Un jeu de textures absent, explicitement invalide ou refusé par le WebSocket ramène au sélecteur. La reconstruction d’une sélection éditable dans un catalogue est exacte : pas de remplacement silencieux d’un identifiant inconnu. Validation automatisée du décodage et de la reconstruction ; la compatibilité avec chaque back-office reste à vérifier en salle réelle.

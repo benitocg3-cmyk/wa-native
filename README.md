@@ -93,3 +93,7 @@ Vérification de la session Matrix depuis un autre appareil du même compte par 
 Compteurs de messages et mentions Matrix, et synchronisation privée du marqueur de lecture lorsque les messages récents sont affichés.
 
 Édition d'objets dans les bureaux personnels et zones à droits d'écriture, sans accès à l'édition globale ni aux objets hors de ces zones.
+
+### Avatar associé au compte
+
+La connexion au compte utilise les identifiants de textures renvoyés par `/me` (y compris les avatars privés). Si le serveur fournit un avatar utilisable, le client rejoint directement la salle sans télécharger le catalogue. Le nom public renvoyé par le pusher est également repris. Le sélecteur reste accessible via le profil et ne se déclenche automatiquement que si aucun avatar utilisable n’est déclaré ou si le serveur le refuse. Aucun identifiant de connexion n’est enregistré sur disque.
