@@ -32,6 +32,7 @@ mod desktop;
 mod avatar_ui;
 mod companion;
 mod invitations;
+mod moderation;
 mod icons;
 mod meeting;
 mod activities;
@@ -78,6 +79,7 @@ struct NativeApp {
     companion_dirty:bool,
     meetings:meeting::Meetings,
     invitations:invitations::Invitations,
+    moderation:moderation::Moderation,
     recordings:recordings::Library,
     preferences:preferences::Preferences,
     features:desktop::Features,
@@ -159,7 +161,7 @@ impl NativeApp {
         let initial_room=preferences.rooms.first().map(|r|r.url.clone()).unwrap_or_default();
         let initial_name=if preferences.name.is_empty(){"Visiteur".into()}else{preferences.name.clone()};
         Self {
-            shell:desktop::Shell::new(),avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),invitations:invitations::Invitations::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
+            shell:desktop::Shell::new(),avatar_picker:avatar_ui::Picker::default(),companion_picker:companion::Picker::default(),followers:companion::Followers::default(),companion_id:None,companion_texture:None,companion_dirty:false,meetings:meeting::Meetings::default(),invitations:invitations::Invitations::default(),moderation:moderation::Moderation::default(),recordings:recordings::Library::default(),preferences,features:desktop::Features::default(),
             world: World::demo(),script:script::Host::default(),map_audio:map_audio::AudioUi::default(),map_url:String::new(),raw_map:None,account_connected:false,account_uuid:None,account_avatar:None,use_account_avatar:false,account_name:None,profile_caps:network::ProfileCapabilities::default(),save_profile_on_join:false,profile_save_pending:None,profile_notice:String::new(),desks:personal::Desks::default(),directory:directory::Directory::default(),walk_path:None,presence:presence::Presence::default(),selected_object:None,files:files::Files::default(),last_view:None,last_follow_plan:None,outline:None, player: (2, 2),player_px:(80.,80.),motion_clock:Instant::now(), remote: false,
             room: initial_room, pusher: String::new(),
             title: "Atelier de démonstration".into(),
@@ -390,7 +392,7 @@ impl NativeApp {
     fn disconnect(&mut self) {
         self.save_profile_on_join=false;
         self.session = None;
-        self.shell.leave();self.invitations.clear();self.matrix.visible=false;self.meetings=meeting::Meetings::default();self.recordings.clear();
+        self.shell.leave();self.invitations.clear();self.moderation.clear();self.matrix.visible=false;self.meetings=meeting::Meetings::default();self.recordings.clear();
         self.reconnect_at=None;self.reconnect_attempt=0;self.joined_at=None;
         self.script.clear();self.walk_path=None;self.outline=None;self.map_audio.clear();self.files.clear();
         self.joined = false;
@@ -956,16 +958,23 @@ impl NativeApp {
             if let Some(id)=selected{self.shell.peer=Some(id);}
         });
     }
+    fn moderation_permissions(&self)->moderation::Permissions{
+        let admin=self.joined&&self.script.tags.iter().any(|tag|tag=="admin");
+        moderation::Permissions{report:self.joined&&self.features.report,kick:admin,ban:admin&&self.profile_caps.ban}
+    }
     fn peer_window(&mut self,ctx:&egui::Context){
         let Some(id)=self.shell.peer else{return;};
         let Some(peer)=self.peers.get(&id).filter(|_|self.features.people)else{self.shell.peer=None;return;};
         let name=peer.name.chars().take(80).collect::<String>();
         let availability=peer.availability;let position=peer.position;let chat=peer.chat_id.clone();let uuid=peer.user_uuid.clone();let card=peer.visit_card_url.clone();
-        let mut open=true;let mut go=false;let mut direct=false;let mut detail=false;let mut visit=false;let mut invite=false;
+        let mut open=true;let mut go=false;let mut direct=false;let mut detail=false;let mut visit=false;let mut invite=false;let mut moderate=false;
+        let permissions=self.moderation_permissions();let target_name=name.clone();
         egui::Window::new(name).id(egui::Id::new("participant-card")).open(&mut open).collapsible(false).default_width(240.).show(ctx,|ui|{
             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(availability));ui.label(social::availability(availability));});
             go=ui.add_enabled(position.is_some(),egui::Button::new("Aller vers cette personne")).clicked();
-            if invitations::valid_uuid(&uuid){invite=ui.button("Inviter à me rejoindre").clicked();}
+            if invitations::valid_uuid(&uuid){invite=ui.button("Inviter à me rejoindre").clicked();
+                if permissions.any()&&self.account_uuid.as_ref()!=Some(&uuid){moderate=ui.button("Modération…").clicked();}
+            }
             if !card.is_empty(){visit=ui.button("Carte de visite").clicked();}
             if self.account_connected&&!uuid.is_empty(){detail=ui.button("Fiche dans l’annuaire").clicked();}
             if self.features.chat&&self.features.matrix&&self.matrix.user.is_some()&&chat.is_some(){
@@ -973,6 +982,7 @@ impl NativeApp {
             }
         });
         if invite{if let Some(session)=&self.session{self.invitations.request(uuid.clone(),Some(id),session);}open=false;}
+        if moderate{self.moderation.open(uuid.clone(),target_name);open=false;}
         if visit{if let Ok(url)=network::validated_url(&card){if let Err(e)=auth::launch(&url){self.status=e;}}}
         if detail{self.directory.open_member(uuid);open=false;}
         if go{if let Some(p)=position{self.click_walk((p.x as f32,p.y as f32),ctx);}open=false;}
@@ -1595,7 +1605,8 @@ impl eframe::App for NativeApp {
         self.object_panel(ctx);
         if self.joined{
             self.peer_window(ctx);
-            if let Some(session)=&self.session{self.invitations.ui(ctx,session);}
+            let permissions=self.moderation_permissions();
+            if let Some(session)=&self.session{self.invitations.ui(ctx,session);self.moderation.ui(ctx,permissions,session);}
             self.files.ui(ctx);
             if let Some(target)=self.zone_controls.search(ctx,&self.scene,&self.world,self.player){self.click_walk(target,ctx);}
         }

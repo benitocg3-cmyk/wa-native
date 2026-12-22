@@ -113,3 +113,7 @@ Le nom et l’avatar disposent de commandes distinctes : modifier le nom ne forc
 ### Sélecteurs de fichiers natifs
 
 Les pièces jointes Matrix, les documents de carte, les fichiers de l’éditeur et les enregistrements proposent désormais **Parcourir…** avec la boîte de dialogue du système (Win32, AppKit ou portail XDG). Le choix du chemin n’effectue aucune transmission ; les limites et vérifications existantes s’appliquent après confirmation. La saisie directe et le glisser-déposer existants restent possibles, notamment lorsque le portail XDG n’est pas installé. Un seul dialogue peut être actif et aucun worker dédié n’est lancé tant qu’aucun utilisateur ne le demande.
+
+### Modération de participants
+
+La fiche d’un participant expose les actions permises par l’instance : signalement si autorisé par la salle, expulsion pour un administrateur confirmé, et bannissement de compte si l’API dédiée est déclarée. Un motif et une confirmation utilisateur sont requis ; une demande envoyée n’est pas assimilée à une confirmation serveur. Le bannissement d’adresse IP n’est pas proposé par ce portage.

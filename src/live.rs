@@ -43,6 +43,7 @@ pub enum Command {
     ReadyJoin(Option<Position>),
     LockGroup(bool), InviteFollow, ConfirmFollow(i32), StopFollow(Option<i32>),
     MeetingInvite(MeetingRequest),MeetingAnswer{accept:bool,request:MeetingRequestReceived},
+    ReportPlayer(ReportPlayer),BanPlayer(BanPlayer),
     EntitySound{id:String,url:String},
     FileToken(u64),
     Recording{request:u64,query:crate::recordings::Request},
@@ -266,7 +267,7 @@ async fn run(
     let mut joined = false;
     let mut local_id=0i32;
     let mut sent_view=None::<View>;
-    let mut can_edit=false;
+    let mut can_edit=false;let mut admin_confirmed=false;
     let mut spaces=space::Tracker::default();
     let mut local_textures=Vec::new();
     let mut ice_requested=false;
@@ -381,6 +382,15 @@ async fn run(
                     Command::StopFollow(leader) if local_id>0=>{
                         let (leader,follower)=match leader{Some(id) if id>0&&id!=local_id=>(id,local_id),None=>(local_id,0),_=>continue};
                         outgoing.push(Out::FollowAbort(FollowLink{leader,follower}));
+                    }
+                    Command::ReportPlayer(mut report) if local_id>0&&crate::invitations::valid_uuid(&report.reported_user_uuid)=>{
+                        report.report_comment=short_message(&report.report_comment,2000);
+                        if !report.report_comment.trim().is_empty(){outgoing.push(Out::ReportPlayer(report));}
+                    }
+                    Command::BanPlayer(mut ban) if local_id>0&&admin_confirmed&&crate::invitations::valid_uuid(&ban.ban_user_uuid)&&!ban.by_ip=>{
+                        ban.ban_user_name=short_message(&ban.ban_user_name,80);
+                        ban.reason=short_message(&ban.reason,2000);
+                        if !ban.reason.trim().is_empty(){outgoing.push(Out::BanPlayer(ban));}
                     }
                     Command::MeetingInvite(request) if local_id>0&&crate::invitations::valid_uuid(&request.receiver_user_uuid)&&request.receiver_user_id!=Some(local_id)=>{
                         outgoing.push(Out::MeetingRequest(request));
@@ -505,12 +515,14 @@ async fn run(
                             Some(In::Connected(connected)) if !connected_received => {
                                 connected_received=true;
                                 can_edit=connected.can_edit;
+                                admin_confirmed=connected.tags.iter().any(|tag|tag=="admin");
                                 notify(tx,ctx,Update::AccessTags(connected.tags))?;
                                 if let Some(mut changes)=connected.changes{changes.edits.truncate(10000);for edit in &mut changes.edits{edit.strip_upload();}notify(tx,ctx,Update::MapEdits(changes.edits))?;}
                                 notify(tx,ctx,Update::JoinReady(connected.can_edit))?;
                             }
                             Some(In::Joined(mut user)) if local_join_requested||legacy.get() => {
                                 if legacy.get(){
+                                    admin_confirmed=user.legacy_tags.iter().any(|tag|tag=="admin");
                                     notify(tx,ctx,Update::AccessTags(std::mem::take(&mut user.legacy_tags)))?;
                                     if let Some(mut changes)=user.legacy_changes.take(){changes.edits.truncate(10000);for edit in &mut changes.edits{edit.strip_upload();}notify(tx,ctx,Update::MapEdits(changes.edits))?;}
                                 }

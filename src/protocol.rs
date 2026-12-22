@@ -39,7 +39,7 @@ pub struct Outbound {
 }
 #[derive(Clone, PartialEq, Message)]
 pub struct Client {
-    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 13, 14, 15, 16, 17, 18, 20, 21, 23, 24, 25, 26, 30, 43, 44, 45, 46, 47, 48, 49, 53")] pub kind: Option<Out>,
+    #[prost(oneof = "Out", tags = "1, 2, 4, 6, 11, 13, 14, 15, 16, 17, 18, 20, 21, 23, 24, 25, 26, 30, 41, 43, 44, 45, 46, 47, 48, 49, 53")] pub kind: Option<Out>,
 }
 #[derive(Clone, PartialEq, prost::Oneof)]
 pub enum Out {
@@ -51,6 +51,7 @@ pub enum Out {
     #[prost(message, tag = "17")] FollowAbort(FollowLink),
     #[prost(message, tag = "18")] LockGroup(GroupLock),
     #[prost(message, tag = "6")] Details(Details),
+    #[prost(message,tag="11")] ReportPlayer(ReportPlayer),
     #[prost(message, tag = "13")] Emote(EmotePrompt),
     #[prost(message,tag="14")] Variable(Variable),
     #[prost(message, tag = "20")] Query(space::Query),
@@ -60,6 +61,7 @@ pub enum Out {
     #[prost(message, tag = "25")] AddFilter(space::Filter),
     #[prost(message, tag = "26")] RemoveFilter(space::Filter),
     #[prost(message,tag="30")] MediaState(space::UserChange),
+    #[prost(message,tag="41")] BanPlayer(BanPlayer),
     #[prost(message, tag = "43")] Public(space::PublicOut),
     #[prost(message,tag="44")] Private(space::PrivateOut),
     #[prost(message,tag="45")] MatrixLeave(space::Name),
@@ -106,6 +108,19 @@ pub enum In {
     #[prost(message,tag="40")] MeetingClosed(Empty),
     #[prost(message, tag = "41")] Duplicate(Empty),
     #[prost(message, tag = "42")] Closed(Empty),
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct ReportPlayer{
+    #[prost(string,tag="1")] pub reported_user_uuid:String,
+    #[prost(string,tag="2")] pub report_comment:String,
+}
+#[derive(Clone,PartialEq,Message)]
+pub struct BanPlayer{
+    #[prost(string,tag="1")] pub ban_user_uuid:String,
+    #[prost(string,tag="2")] pub ban_user_name:String,
+    #[prost(bool,tag="3")] pub kick:bool,
+    #[prost(string,tag="4")] pub reason:String,
+    #[prost(bool,tag="5")] pub by_ip:bool,
 }
 #[derive(Clone,PartialEq,Message)]
 pub struct AskPosition{
