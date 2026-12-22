@@ -13,10 +13,50 @@ use tokio::task::JoinHandle;
 #[derive(Clone,Copy,Default,PartialEq,Eq)]
 pub struct State{pub mic:bool,pub camera:bool,pub screen:bool}
 pub(crate) struct Frame{pub(crate) size:[usize;2],pub(crate) rgb:Vec<u8>,pub(crate) name:String,pub(crate) owner:Option<String>,pub(crate) screen_target:Option<String>}
-pub(crate) type Frames=Arc<Mutex<BTreeMap<String,Frame>>>;
+// A tombstone shares the same bounded mailbox as frames, so removal cannot be
+// lost even if the notification channel is full or a new share arrives quickly.
+pub(crate) type Frames=Arc<Mutex<BTreeMap<String,Option<Frame>>>>;
+pub(crate) fn clear_frame(frames:&Frames,id:&str,ctx:&egui::Context){
+    if let Ok(mut map)=frames.lock(){map.insert(id.to_owned(),None);}
+    ctx.request_repaint();
+}
+#[derive(Clone)]
+pub(crate) struct VideoMeta{pub(crate) name:String,pub(crate) owner:Option<String>,pub(crate) screen_target:Option<String>}
+pub(crate) struct VideoTask{task:JoinHandle<()>,valid:Arc<AtomicBool>,muted:Arc<AtomicBool>}
+impl VideoTask{
+    pub(crate) fn start(track:livekit::webrtc::video_track::RtcVideoTrack,id:String,meta:VideoMeta,frames:Frames,focus:Focus,ctx:egui::Context,initially_muted:bool)->Self{
+        let valid=Arc::new(AtomicBool::new(true));let alive=valid.clone();
+        let muted=Arc::new(AtomicBool::new(initially_muted));let paused=muted.clone();
+        let task=tokio::spawn(async move{
+            let mut stream=NativeVideoStream::new(track);
+            let mut last=Instant::now()-Duration::from_secs(1);
+            while let Some(frame)=stream.next().await{
+                if !alive.load(Ordering::Acquire){break;}
+                if paused.load(Ordering::Acquire)||last.elapsed()<Duration::from_millis(83){continue;}
+                let owned;
+                let buffer=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
+                if let Some((size,rgb))=render_frame_focused(buffer,frame.rotation,is_focused(&focus,&id)){
+                    if let Ok(mut map)=frames.lock(){
+                        // Check under the same lock as the writer of the tombstone.
+                        if alive.load(Ordering::Acquire)&&!paused.load(Ordering::Acquire){
+                            map.insert(id.clone(),Some(Frame{size,rgb,name:meta.name.clone(),owner:meta.owner.clone(),screen_target:meta.screen_target.clone()}));
+                        }
+                    }
+                    ctx.request_repaint();last=Instant::now();
+                }
+            }
+            if let Ok(mut map)=frames.lock(){if alive.load(Ordering::Acquire){map.insert(id,None);}}
+            ctx.request_repaint();
+        });
+        Self{task,valid,muted}
+    }
+    pub(crate) fn is_finished(&self)->bool{self.task.is_finished()}
+    pub(crate) fn mute(&self,on:bool){self.muted.store(on,Ordering::Release);}
+}
+impl Drop for VideoTask{fn drop(&mut self){self.valid.store(false,Ordering::Release);self.task.abort();}}
 pub(crate) type Focus=Arc<Mutex<Option<String>>>;
 pub(crate) enum Command{Peer(p2p::Instruction),Mic(bool),Camera(Option<u32>),Screen(Option<Option<capture::SourceInfo>>),Scan(bool),Input(usize),Output(usize)}
-pub(crate) enum Update{Ended,Restart{user:String,connection:Option<String>},Signal{receiver:String,signal:space::WebRtcSignal,screen:bool},Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>),RemoveVideo(String)}
+pub(crate) enum Update{Ended,Restart{user:String,connection:Option<String>},Signal{receiver:String,signal:space::WebRtcSignal,screen:bool},Ready(Vec<String>,Vec<String>),State(State),MicPublished(String),Error(String),Sources(Vec<capture::SourceInfo>)}
 struct Worker{
     send:tokio::sync::mpsc::Sender<Command>,
     recv:tokio::sync::mpsc::Receiver<Update>,
@@ -108,9 +148,9 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
     let mut mic:Option<LocalAudioTrack>=None;
     let mut camera:Option<VideoPublication>=None;
     let mut screen:Option<VideoPublication>=None;
-    let mut remote=BTreeMap::<String,JoinHandle<()>>::new();
+    let mut remote=BTreeMap::<String,VideoTask>::new();
     let mut subscriptions=BTreeMap::<String,TrackKind>::new();
-    let mut videos=BTreeMap::<String,RemoteTrackPublication>::new();
+    let mut videos=BTreeMap::<String,(RemoteTrackPublication,VideoMeta)>::new();
     let mut selected:Option<String>=None;
     let mut tick=tokio::time::interval(Duration::from_millis(500));
     fn subscribe(publi:&RemoteTrackPublication,subscriptions:&mut BTreeMap<String,TrackKind>){
@@ -129,10 +169,11 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
             _=tick.tick()=>{
                 let wanted=focus.lock().ok().and_then(|f|f.clone());
                 if wanted!=selected{
-                    if let Some(old)=selected.as_ref().and_then(|id|videos.get(id)){old.set_video_quality(VideoQuality::Low);}
-                    if let Some(new)=wanted.as_ref().and_then(|id|videos.get(id)){new.set_video_quality(VideoQuality::High);}
+                    if let Some(old)=selected.as_ref().and_then(|id|videos.get(id)){old.0.set_video_quality(VideoQuality::Low);}
+                    if let Some(new)=wanted.as_ref().and_then(|id|videos.get(id)){new.0.set_video_quality(VideoQuality::High);}
                     selected=wanted;
                 }
+                remote.retain(|_,task|!task.is_finished());
                 if camera.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
                     stop_video(&room,&mut camera).await;state.camera=false;emit(&tx,&ctx,Update::State(state));
                 }
@@ -192,33 +233,36 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                     RoomEvent::TrackPublished{publication,..}=>subscribe(&publication,&mut subscriptions),
                     RoomEvent::TrackSubscribed{track:RemoteTrack::Video(track),publication,participant}=>{
                         let key=publication.sid().to_string();
-                        if remote.len()>=4 || remote.contains_key(&key){continue;}
-                        let output=frames.clone();let ctx=ctx.clone();let key2=key.clone();let name=participant.name();
-                        let selected_focus=focus.clone();
+                        if remote.len()>=4&&!remote.contains_key(&key){continue;}
+                        if let Some(old)=remote.remove(&key){drop(old);clear_frame(&frames,&key,&ctx);}
                         if selected.as_ref()==Some(&key){publication.set_video_quality(VideoQuality::High);}
-                        videos.insert(key.clone(),publication.clone());
-                        let owner=Some(participant.identity().to_string());let screen_target=(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string());
-                        let task=tokio::spawn(async move{
-                            let mut stream=NativeVideoStream::new(track.rtc_track());
-                            let mut last=Instant::now()-Duration::from_secs(1);
-                            while let Some(frame)=stream.next().await{
-                                if last.elapsed()<Duration::from_millis(83){continue;}
-                                let owned;
-                                let i420=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
-                                if let Some((size,rgb))=render_frame_focused(i420,frame.rotation,is_focused(&selected_focus,&key2)){
-                                    if let Ok(mut map)=output.lock(){map.insert(key2.clone(),Frame{size,rgb,name:name.clone(),owner:owner.clone(),screen_target:screen_target.clone()});}
-                                    ctx.request_repaint();last=Instant::now();
-                                }
+                        let owner=Some(participant.identity().to_string());
+                        let meta=VideoMeta{name:participant.name(),owner,screen_target:(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string())};
+                        let task=VideoTask::start(track.rtc_track(),key.clone(),meta.clone(),frames.clone(),focus.clone(),ctx.clone(),publication.is_muted());
+                        remote.insert(key.clone(),task);videos.insert(key,(publication,meta));
+                    }
+                    RoomEvent::TrackMuted{publication,..}=>{
+                        let key=publication.sid().to_string();
+                        if let Some(task)=remote.get(&key){task.mute(true);clear_frame(&frames,&key,&ctx);}
+                    }
+                    RoomEvent::TrackUnmuted{publication,..}=>{
+                        let key=publication.sid().to_string();
+                        if remote.get(&key).is_some_and(VideoTask::is_finished){remote.remove(&key);}
+                        if let Some(task)=remote.get(&key){task.mute(false);}
+                        else if remote.len()<4{if let Some((p,meta))=videos.get(&key){
+                            if let Some(RemoteTrack::Video(track))=p.track(){
+                                remote.insert(key.clone(),VideoTask::start(track.rtc_track(),key,meta.clone(),frames.clone(),focus.clone(),ctx.clone(),false));
                             }
-                        });
-                        remote.insert(key,task);
+                        }}
                     }
                     RoomEvent::TrackUnsubscribed{publication,..}|RoomEvent::TrackUnpublished{publication,..}=>{
                         let key=publication.sid().to_string();
-                        if let Some(task)=remote.remove(&key){task.abort();}
-                        subscriptions.remove(&key);videos.remove(&key);
-                        if let Ok(mut map)=frames.lock(){map.remove(&key);}
-                        emit(&tx,&ctx,Update::RemoveVideo(key));
+                        remote.remove(&key);subscriptions.remove(&key);videos.remove(&key);clear_frame(&frames,&key,&ctx);
+                    }
+                    RoomEvent::ParticipantDisconnected(participant)=>{
+                        let owner=participant.identity().to_string();
+                        let gone=videos.iter().filter(|(_,(_,meta))|meta.owner.as_deref()==Some(owner.as_str())).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+                        for key in gone{remote.remove(&key);subscriptions.remove(&key);videos.remove(&key);clear_frame(&frames,&key,&ctx);}
                     }
                     RoomEvent::LocalTrackRepublished{track:LocalTrack::Audio(_),publication,..}=>emit(&tx,&ctx,Update::MicPublished(publication.sid().to_string())),
                     RoomEvent::Disconnected{..}=>break,
@@ -230,7 +274,7 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
     }
     if let Some(track)=mic.take(){track.mute();let _=audio.stop_recording();let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&track.sid())).await;}
     stop_video(&room,&mut camera).await;stop_video(&room,&mut screen).await;
-    for (_,task) in remote{task.abort();}
+    drop(remote);
     let _=tokio::time::timeout(Duration::from_secs(4),room.close()).await;
     Ok(())
 }
@@ -290,6 +334,8 @@ pub struct MediaUi{
     sources:Vec<capture::SourceInfo>,
     textures:BTreeMap<String,(String,egui::TextureHandle,Option<String>,Option<String>)>,
     focused_screen:Option<String>,
+    remote_screens:BTreeSet<String>,
+    stopped_screens:BTreeSet<String>,
     enlarged:bool,
     publish_permissions:Option<(bool,bool,bool)>,
     last_permission_enforce:Option<Instant>,
@@ -439,7 +485,7 @@ impl MediaUi{
     }
     pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
     fn finish_stop(&mut self){
-        self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.active=None;self.sources.clear();
+        self.worker=None;self.closing=false;self.direct=false;self.ready=false;self.state=State::default();self.textures.clear();self.remote_screens.clear();self.stopped_screens.clear();self.focused_screen=None;self.active=None;self.sources.clear();
     }
     fn stop_report(&mut self,session:&live::Session){
         if let Some(room)=self.active.clone().or_else(||self.consent.clone()){self.declined.insert(room);}
@@ -449,7 +495,7 @@ impl MediaUi{
     fn command(&mut self,c:Command){
         if let Some(w)=&self.worker{if self.closing{return;}if w.send.try_send(c).is_err(){self.status="Commande média indisponible.".into();}}
     }
-    pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session){
+    pub fn poll(&mut self,ctx:&egui::Context,session:&live::Session,rooms:&BTreeMap<String,space::Conversation>){
         let mut updates=Vec::new();
         if let Some(worker)=&mut self.worker{
             if let Ok(mut focus)=worker.focus.lock(){if *focus!=self.focused_screen{*focus=self.focused_screen.clone();}}
@@ -457,6 +503,11 @@ impl MediaUi{
             let frames=worker.frames.lock().ok().map(|mut frames|std::mem::take(&mut *frames)).unwrap_or_default();
             for (id,frame) in frames{
                 if self.closing{continue;}
+                let Some(frame)=frame else{
+                    self.textures.remove(&id);
+                    if self.focused_screen.as_ref()==Some(&id){self.focused_screen=None;self.enlarged=false;}
+                    continue;
+                };
                 if (id=="local-screen"&&!self.state.screen)||(id=="local-camera"&&!self.state.camera){continue;}
                 let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
                 if let Some((name,texture,target,owner))=self.textures.get_mut(&id){*name=frame.name;*target=frame.screen_target;*owner=frame.owner;texture.set(image,egui::TextureOptions::LINEAR);}
@@ -486,7 +537,6 @@ impl MediaUi{
                 Update::State(state)=>{if !self.closing{self.state=state;}},
                 Update::Error(error)=>self.status=error,
                 Update::Sources(sources)=>self.sources=sources,
-                Update::RemoveVideo(id)=>{self.textures.remove(&id);}
                 Update::MicPublished(sid)=>{if self.closing{continue;}if let Some(room)=self.active.clone(){let _=session.command(live::Command::MicrophonePublished{room,sid});}}
             }
         }
@@ -505,6 +555,23 @@ impl MediaUi{
         }
         if !self.state.screen{self.textures.remove("local-screen");}
         if !self.state.camera{self.textures.remove("local-camera");}
+        // The Space roster independently tells us when screen sharing stopped.
+        // This is a fallback if a peer is gone before its data-channel message arrives.
+        if let Some(roster)=self.active.as_deref().and_then(|room|rooms.get(room)){
+            let current=roster.users.values().filter(|u|u.id!=roster.self_id&&u.screen).map(|u|u.id.clone()).collect::<BTreeSet<_>>();
+            self.stopped_screens.extend(self.remote_screens.difference(&current).cloned());
+            self.stopped_screens.retain(|id|!current.contains(id)&&roster.users.contains_key(id));
+            self.remote_screens=current;
+            // Do not tear down the new peer from an asynchronously delivered roster patch.
+            // Only its own data channel or SDP generation can change the transport.
+            self.textures.retain(|id,(_,_,target,owner)|{
+                if id.starts_with("local-")||target.is_none(){return true;}
+                let user=owner.as_deref().and_then(|id|roster.users.get(id).or_else(||roster.users.values().find(|u|!u.uuid.is_empty()&&u.uuid==id)));
+                user.is_none_or(|u|!self.stopped_screens.contains(&u.id))
+            });
+        }
+        if self.focused_screen.as_ref().is_some_and(|id|!self.textures.contains_key(id)){self.focused_screen=None;self.enlarged=false;}
+
         if self.reported!=self.state&&!self.closing{
             if let Some(room)=self.active.clone(){
                 if session.command(live::Command::MediaState{room,mic:self.state.mic,camera:self.state.camera,screen:self.state.screen}).is_ok(){self.reported=self.state;}

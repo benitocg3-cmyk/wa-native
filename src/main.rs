@@ -1462,7 +1462,7 @@ impl eframe::App for NativeApp {
             if self.joined{
                 self.social.update(ctx,session);
                 self.presence.update(ctx,Instant::now());
-                self.media.poll(ctx,session);
+                self.media.poll(ctx,session,&self.social.rooms);
                 if let Some(user)=self.matrix.user.clone().filter(|_|self.features.chat&&self.features.matrix){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
                 }

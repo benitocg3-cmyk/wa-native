@@ -77,7 +77,7 @@ fn camera(index:u32,source:NativeVideoSource,stop:Arc<AtomicBool>,ready:tokio::s
                         if let Some((size,mut rgb))=crate::media::render_frame(&buffer,VideoRotation::VideoRotation0){
                             // Mirror only the local preview, never the published camera.
                             for row in rgb.chunks_exact_mut(size[0]*3){for x in 0..size[0]/2{for channel in 0..3{row.swap(x*3+channel,(size[0]-1-x)*3+channel);}}}
-                            if let Ok(mut map)=frames.lock(){map.insert("local-camera".into(),crate::media::Frame{size,rgb,name:"Moi".into(),owner:None,screen_target:None});}
+                            if let Ok(mut map)=frames.lock(){if !stop.load(Ordering::Acquire){map.insert("local-camera".into(),Some(crate::media::Frame{size,rgb,name:"Moi".into(),owner:None,screen_target:None}));}}
                             ctx.request_repaint();
                         }
                     }
@@ -112,7 +112,7 @@ fn screen_capture(selection:Option<SourceInfo>,source:NativeVideoSource,stop:Arc
                     if last_preview.elapsed()>Duration::from_millis(180){
                         if let Some((frames,ctx))=&preview{
                             if let Some((size,rgb))=crate::media::render_frame(&buffer,VideoRotation::VideoRotation0){
-                                if let Ok(mut map)=frames.lock(){map.insert("local-screen".into(),crate::media::Frame{size,rgb,name:"Mon écran".into(),owner:None,screen_target:Some(String::new())});}
+                                if let Ok(mut map)=frames.lock(){if !callback_stop.load(Ordering::Acquire){map.insert("local-screen".into(),Some(crate::media::Frame{size,rgb,name:"Mon écran".into(),owner:None,screen_target:Some(String::new())}));}}
                                 ctx.request_repaint();last_preview=Instant::now();
                             }
                         }
