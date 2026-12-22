@@ -172,7 +172,8 @@ async fn run(login:MatrixLogin,mut commands:tokio::sync::mpsc::Receiver<Command>
     Ok(())
 }
 fn sync_filter()->Option<matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter>{
-    serde_json::from_value(serde_json::json!({"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true,"include_redundant_members":false}}})).ok()
+    use matrix_sdk::ruma::api::client::{filter::FilterDefinition,sync::sync_events::v3::Filter};
+    serde_json::from_value::<FilterDefinition>(serde_json::json!({"room":{"timeline":{"limit":20},"state":{"lazy_load_members":true,"include_redundant_members":false}}})).ok().map(Filter::FilterDefinition)
 }
 fn room_list(client:&Client)->Vec<RoomInfo>{
     let mut rooms:Vec<_>=client.rooms().into_iter().filter(|room|matches!(room.state(),RoomState::Joined|RoomState::Invited)&&!room.is_space())
@@ -713,7 +714,7 @@ mod tests{
 mod budget_tests{
     use super::*;
     fn line(id:usize)->Line{Line{id:id.to_string(),sender:"user".into(),text:"🧪".repeat(4000),timestamp:id as u64,attachment:None,reply:None,editable:true,encrypted:false,redacted:false,session:None}}
-    #[test]fn valid_sync_filter(){assert!(sync_filter().is_some());}
+    #[test]fn valid_sync_filter(){let filter=sync_filter().unwrap();let value=serde_json::to_value(filter).unwrap();let json:serde_json::Value=serde_json::from_str(value.as_str().unwrap()).unwrap();assert_eq!(json.pointer("/room/timeline/limit").and_then(|v|v.as_u64()),Some(20));assert_eq!(json.pointer("/room/state/lazy_load_members").and_then(|v|v.as_bool()),Some(true));}
     #[test]fn history_keeps_selected_and_caps_payload(){
         let mut ui=MatrixUi::default();ui.selected=Some("chosen".into());
         for i in 0..40{let id=if i==0{"chosen".into()}else{i.to_string()};for n in 0..100{ui.insert_event(id.clone(),Event::Line(line(n)),false);}}
