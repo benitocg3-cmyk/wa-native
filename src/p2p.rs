@@ -327,7 +327,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                     Callback::Video(key,epoch,video)=>{
                         if let Some(p)=peers.get_mut(&key).filter(|p|p.epoch==epoch){
                             if key.1{p.remote_receiving=true;}
-                            if videos.len()>=4&&!videos.contains_key(&key){continue;}
+                            if videos.keys().filter(|k|k.1==key.1).count()>=4&&!videos.contains_key(&key){continue;}
                             // A new track on the same connection replaces the previous decoder.
                             if videos.contains_key(&key){remove_video(&key,&mut videos,&frames,&ctx);}
                             let name=if key.1{format!("{} · écran",p.name)}else{p.name.clone()};

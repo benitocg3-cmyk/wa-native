@@ -70,11 +70,13 @@ impl Controls{
             self.status=if serde_json::from_str::<bool>(&v.value).ok()==wanted{String::new()}else{"Le serveur n’a pas confirmé le verrou demandé.".into()};
         }
     }
-    pub fn ui(&mut self,ui:&mut egui::Ui,scene:&wam::Scene,position:(f32,f32),session:&live::Session){
+    pub fn tick(&mut self,ctx:&egui::Context){
         if self.pending.as_ref().is_some_and(|(_,_,_,t)|t.elapsed()>Duration::from_secs(8)){
             self.pending=None;self.status="Aucune confirmation du verrou par le serveur.".into();
         }
-        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(250));}
+        if self.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
+    }
+    pub fn ui(&mut self,ui:&mut egui::Ui,scene:&wam::Scene,position:(f32,f32),session:&live::Session){
         let mut count=0;
         for area in scene.areas.iter().filter(|a|a.contains(position.0,position.1)&&scene.can_enter(a)).take(64){
             for p in area.properties.iter().filter(|p|p.get("type").and_then(|v|v.as_str())==Some("lockableAreaPropertyData")){

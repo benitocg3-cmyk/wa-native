@@ -127,6 +127,7 @@ impl Presence{
     fn send(&mut self,session:&live::Session,c:live::Command)->bool{
         match session.command(c){Ok(())=>true,Err(e)=>{self.error=e;false}}
     }
+    pub fn has_invites(&self)->bool{!self.invites.is_empty()}
     pub fn controls(&mut self,ui:&mut egui::Ui,session:&live::Session,peers:&BTreeMap<i32,protocol::Peer>,own:i32){
         let group=self.local_group(own).map(|(_,g)|(g.members.len(),g.locked));
         ui.horizontal_wrapped(|ui|{

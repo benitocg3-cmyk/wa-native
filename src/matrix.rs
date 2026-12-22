@@ -507,7 +507,7 @@ impl MatrixUi{
             }
         }
         self.download_window(ctx);
-        egui::SidePanel::right("matrix_chat").default_width(345.).min_width(230.).resizable(true).show(ctx,|ui|{
+        egui::SidePanel::left("matrix_chat").default_width(345.).min_width(230.).resizable(true).show(ctx,|ui|{
             ui.horizontal(|ui|{ui.heading("Messagerie");if ui.button("Fermer").clicked(){self.visible=false;}});
             ui.small(&self.status);
             if self.user.is_none(){return;}

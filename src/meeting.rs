@@ -184,6 +184,9 @@ impl Meetings{
         self.activity_ui.visible=open;
         if let (Some(room),Some((a,kind)))=(target,action){self.send(&room,a,kind,session);}
     }
+    pub fn recording_active(&self,room:Option<&str>)->bool{
+        room.and_then(|r|self.rooms.get(r)).and_then(|s|s.data.as_ref()).is_some_and(|d|d.pointer("/recording/recording").and_then(Value::as_bool)==Some(true)||d.pointer("/recording/status").and_then(Value::as_str)==Some("starting"))
+    }
     pub fn ui(&mut self,ui:&mut egui::Ui,room:Option<&str>,allow:bool,host:bool,admin:bool,can_record:bool,session:&crate::live::Session){
         let Some(room)=room else{return;};let Some(state)=self.rooms.get(room)else{return;};
         let Some(data)=state.data.as_ref()else{return;};

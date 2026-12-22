@@ -168,19 +168,20 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
     let mut camera:Option<VideoPublication>=None;
     let mut screen:Option<VideoPublication>=None;
     let mut remote=BTreeMap::<String,VideoTask>::new();
-    let mut subscriptions=BTreeMap::<String,TrackKind>::new();
+    let mut subscriptions=BTreeMap::<String,(TrackKind,bool)>::new();
     let mut videos=BTreeMap::<String,(RemoteTrackPublication,VideoMeta)>::new();
     let mut selected=VideoPolicy::default();
     let mut tick=tokio::time::interval(Duration::from_millis(500));
-    fn subscribe(publi:&RemoteTrackPublication,subscriptions:&mut BTreeMap<String,TrackKind>){
+    fn subscribe(publi:&RemoteTrackPublication,subscriptions:&mut BTreeMap<String,(TrackKind,bool)>){
         let key=publi.sid().to_string();let kind=publi.kind();
         if subscriptions.contains_key(&key){return;}
-        let count=subscriptions.values().filter(|k|**k==kind).count();
+        let screen=publi.source()==TrackSource::Screenshare;
+        let count=subscriptions.values().filter(|(k,s)|*k==kind&&*s==screen).count();
         let cap=if kind==TrackKind::Video{4}else{12};
         if count>=cap{return;}
         if kind==TrackKind::Video{publi.set_video_quality(VideoQuality::Low);}
         publi.set_subscribed(true);
-        subscriptions.insert(key,kind);
+        subscriptions.insert(key,(kind,screen));
     }
     loop{
         tokio::select!{
@@ -251,7 +252,8 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                     RoomEvent::TrackPublished{publication,..}=>subscribe(&publication,&mut subscriptions),
                     RoomEvent::TrackSubscribed{track:RemoteTrack::Video(track),publication,participant}=>{
                         let key=publication.sid().to_string();
-                        if remote.len()>=4&&!remote.contains_key(&key){continue;}
+                        let screen=publication.source()==TrackSource::Screenshare;
+                        if videos.values().filter(|(_,m)|m.screen_target.is_some()==screen).count()>=4&&!videos.contains_key(&key){continue;}
                         if let Some(old)=remote.remove(&key){drop(old);clear_frame(&frames,&key,&ctx);}
                         publication.set_video_quality(selected.layer(&key,publication.source()==TrackSource::Screenshare));
                         let owner=Some(participant.identity().to_string());
@@ -267,11 +269,11 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                         let key=publication.sid().to_string();
                         if remote.get(&key).is_some_and(VideoTask::is_finished){remote.remove(&key);}
                         if let Some(task)=remote.get(&key){task.mute(false);}
-                        else if remote.len()<4{if let Some((p,meta))=videos.get(&key){
+                        else if let Some((p,meta))=videos.get(&key){
                             if let Some(RemoteTrack::Video(track))=p.track(){
                                 remote.insert(key.clone(),VideoTask::start(track.rtc_track(),key,meta.clone(),frames.clone(),focus.clone(),ctx.clone(),false));
                             }
-                        }}
+                        }
                     }
                     RoomEvent::TrackUnsubscribed{publication,..}|RoomEvent::TrackUnpublished{publication,..}=>{
                         let key=publication.sid().to_string();
@@ -528,7 +530,7 @@ impl MediaUi{
                 if (id=="local-screen"&&!self.state.screen)||(id=="local-camera"&&!self.state.camera){continue;}
                 let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
                 if let Some((name,texture,target,owner))=self.textures.get_mut(&id){*name=frame.name;*target=frame.screen_target;*owner=frame.owner;texture.set(image,egui::TextureOptions::LINEAR);}
-                else if id=="local-screen"||id=="local-camera"||self.textures.keys().filter(|k|!k.starts_with("local-")).count()<4{
+                else if id=="local-screen"||id=="local-camera"||self.textures.iter().filter(|(k,(_,_,target,_))|!k.starts_with("local-")&&target.is_some()==frame.screen_target.is_some()).count()<4{
                     self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR),frame.screen_target,frame.owner));
                 }
             }
@@ -611,17 +613,16 @@ impl MediaUi{
         }
     }
     pub fn controls(&mut self,ui:&mut egui::Ui,session:&live::Session){
-        ui.horizontal_wrapped(|ui|{
             if self.worker.is_none(){
                 let options:Vec<_>=self.desired.keys().filter(|room|self.available(room).is_some()).cloned().collect();
                 if self.consent.is_some(){
                     ui.spinner();if ui.button("Annuler").clicked(){if let Some(room)=self.consent.take(){self.declined.insert(room);}self.restore=None;}
                 }else if options.len()==1{
-                    if crate::icons::button(ui,crate::icons::Icon::Listen,"Écouter",false,true,"Rejoindre la conversation, micro et caméra coupés"){
+                    if crate::icons::compact(ui,crate::icons::Icon::Listen,false,true,"Rejoindre la conversation, micro et caméra coupés"){
                         let room=options[0].clone();self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);
                     }
                 }else if !options.is_empty(){
-                    ui.menu_button("Écouter",|ui|{
+                    crate::icons::menu(ui,crate::icons::Icon::Listen,false,"Rejoindre une conversation",|ui|{
                         for room in options{
                             if ui.button(room.chars().take(80).collect::<String>()).clicked(){
                                 self.declined.remove(&room);self.consent=Some(room.clone());self.activate(room,ui.ctx(),session);ui.close_menu();
@@ -647,8 +648,9 @@ impl MediaUi{
                 if crate::icons::compact(ui,crate::icons::Icon::Screen,true,true,"Arrêter le partage d’écran"){self.command(Command::Screen(None));}
             }else{
                 ui.add_enabled_ui(ready&&screen_allowed,|ui|{
-                    crate::icons::indicator(ui,crate::icons::Icon::ScreenOff,false,"Partage d’écran arrêté");
-                    ui.menu_button("Partager l’écran",|ui|{
+                    crate::icons::menu(ui,crate::icons::Icon::ScreenOff,false,"Partager l’écran",|ui|{
+                        quality_picker(ui,"share-quality","Qualité de mon partage",&mut self.quality.send_screen);
+                        ui.separator();
                         if ui.button("Lister les écrans").clicked(){self.command(Command::Scan(false));}
                         if ui.button("Lister les fenêtres").clicked(){self.command(Command::Scan(true));}
                         let sources=self.sources.clone();
@@ -662,7 +664,6 @@ impl MediaUi{
                     });
                 });
             }
-        });
     }
     pub fn active_room(&self)->Option<&str>{if self.ready&&!self.closing{self.active.as_deref()}else{None}}
     pub fn control_notice(&self,ui:&mut egui::Ui){
@@ -701,6 +702,12 @@ impl MediaUi{
         }
     }
     pub fn sharing_screen(&self)->bool{self.state.screen&&!self.closing}
+    pub fn overlay_width(&self,rooms:&BTreeMap<String,space::Conversation>,available:f32)->Option<f32>{
+        let roster=self.active_room().and_then(|r|rooms.get(r));
+        let count=self.textures.len().max(roster.map_or(0,|r|r.users.len()));
+        if count==0{return None;}
+        Some((count.min(4) as f32*188.+16.).min((available-16.).max(80.)).min(768.))
+    }
     pub fn video_strip(&mut self,ui:&mut egui::Ui,meetings:&crate::meeting::Meetings,rooms:&BTreeMap<String,space::Conversation>){
         let room=self.active_room().map(str::to_owned);
         let roster=room.as_deref().and_then(|r|rooms.get(r));

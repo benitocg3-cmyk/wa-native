@@ -146,7 +146,7 @@ impl Social {
             self.stop_typing(session);self.draft.clear();self.quote=None;
             self.selected=self.rooms.keys().find(|r|!self.blocked_chat.contains(*r)).cloned();
         }
-        egui::SidePanel::right("proximity_chat").default_width(300.).min_width(230.).resizable(true).show(ctx,|ui|{
+        egui::SidePanel::left("proximity_chat").default_width(300.).min_width(230.).resizable(true).show(ctx,|ui|{
             ui.horizontal(|ui|{ui.heading("À proximité");if ui.button("Fermer").clicked(){self.visible=false;}});
             if self.rooms.keys().all(|r|self.blocked_chat.contains(r)){
                 ui.label("Approche-toi d'un participant pour ouvrir une conversation de proximité.");

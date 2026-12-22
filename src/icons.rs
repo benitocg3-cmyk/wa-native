@@ -2,7 +2,7 @@
 //! No font download, SVG renderer, or external UI assets.
 use eframe::egui;
 #[derive(Clone,Copy,Debug,Hash)]
-pub enum Icon{Chat,People,Search,Edit,Settings,Invite,Mic,MicOff,Camera,CameraOff,Listen,Hangup,Expand,Screen,ScreenOff}
+pub enum Icon{Chat,People,Search,Edit,Settings,Invite,Mic,MicOff,Camera,CameraOff,Listen,Hangup,Expand,Screen,ScreenOff,Map,More,Profile,Smile}
 const SIZE:usize=32;
 type Point=(f32,f32);
 fn line(p:&mut [u8],a:Point,b:Point){
@@ -26,6 +26,10 @@ fn raster(icon:Icon)->Vec<u8>{
     match icon{
         Icon::Chat=>{path(p,&[(4.,5.),(28.,5.),(28.,22.),(13.,22.),(5.,28.),(7.,22.),(4.,22.),(4.,5.)]);line(p,(10.,11.),(22.,11.));line(p,(10.,16.),(19.,16.));}
         Icon::People=>{circle(p,(12.,10.),5.);circle(p,(24.,12.),3.8);path(p,&[(3.,27.),(3.,22.),(7.,18.),(17.,18.),(21.,22.),(21.,27.)]);path(p,&[(22.,19.),(27.,20.),(30.,24.),(30.,27.)]);}
+        Icon::Map=>{path(p,&[(3.,7.),(12.,3.),(21.,7.),(29.,3.),(29.,25.),(21.,29.),(12.,25.),(3.,29.),(3.,7.)]);line(p,(12.,3.),(12.,25.));line(p,(21.,7.),(21.,29.));}
+        Icon::More=>{for x in [6.,16.,26.]{circle(p,(x,16.),1.8);}}
+        Icon::Profile=>{circle(p,(16.,10.),6.);path(p,&[(4.,29.),(4.,24.),(9.,19.),(23.,19.),(28.,24.),(28.,29.)]);}
+        Icon::Smile=>{circle(p,(16.,16.),13.);circle(p,(11.,12.),1.);circle(p,(21.,12.),1.);path(p,&[(10.,19.),(13.,22.),(19.,22.),(22.,19.)]);}
         Icon::Search=>{circle(p,(13.5,13.5),8.5);line(p,(20.,20.),(28.,28.));}
         Icon::Edit=>{path(p,&[(5.,20.),(22.,3.),(29.,10.),(12.,27.),(3.,29.),(5.,20.)]);line(p,(18.,7.),(25.,14.));}
         Icon::Settings=>{for y in [7.,16.,25.]{line(p,(4.,y),(28.,y));}for (x,y) in [(12.,7.),(23.,16.),(9.,25.)]{line(p,(x,y-3.),(x,y+3.));}}
@@ -70,6 +74,14 @@ pub fn compact(ui:&mut egui::Ui,icon:Icon,active:bool,enabled:bool,tip:&str)->bo
     let image=egui::Image::new(&texture).fit_to_exact_size(egui::vec2(19.,19.));
     let button=egui::Button::image(image).fill(fill).corner_radius(10).min_size(egui::vec2(38.,36.));
     ui.add_enabled(enabled,button).on_disabled_hover_text(tip).on_hover_text(tip).clicked()
+}
+pub fn menu<R>(ui:&mut egui::Ui,icon:Icon,active:bool,tip:&str,add_contents:impl FnOnce(&mut egui::Ui)->R)->bool{
+    let texture=texture(ui,icon);
+    let fill=if matches!(icon,Icon::ScreenOff|Icon::MicOff|Icon::CameraOff){egui::Color32::from_rgb(112,49,56)}else if active{crate::desktop::ACTIVE}else{ui.visuals().widgets.inactive.bg_fill};
+    let image=egui::Image::new(&texture).fit_to_exact_size(egui::vec2(19.,19.));
+    let button=egui::Button::image(image).fill(fill).corner_radius(10).min_size(egui::vec2(38.,36.));
+    let response=egui::menu::menu_custom_button(ui,button,add_contents);
+    let shown=response.inner.is_some();response.response.on_hover_text(tip);shown
 }
 pub fn indicator(ui:&mut egui::Ui,icon:Icon,active:bool,tip:&str){
     let texture=texture(ui,icon);let tint=if active{crate::desktop::ACCENT}else{egui::Color32::from_rgb(255,136,135)};

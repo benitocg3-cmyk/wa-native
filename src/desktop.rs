@@ -46,7 +46,7 @@ impl Features{
 }
 #[derive(Default)]
 pub struct Shell{
-    pub settings:bool,pub people:bool,pub people_query:String,pub peer:Option<i32>,pub fullscreen:bool,
+    pub settings:bool,pub actions:bool,pub action_prompted:bool,pub people:bool,pub people_query:String,pub peer:Option<i32>,pub fullscreen:bool,
     pub share_notice:Option<std::time::Instant>,pub show_advanced:bool,pub preferences_notice:String,
     pub attention:bool,last_attention:Option<std::time::Instant>,
     pub invite_sound:bool,last_ring:Option<std::time::Instant>,
@@ -54,7 +54,7 @@ pub struct Shell{
 }
 impl Shell{
     pub fn new()->Self{Self{attention:true,invite_sound:true,..Default::default()}}
-    pub fn leave(&mut self){self.people=false;self.peer=None;self.people_query.clear();self.share_notice=None;}
+    pub fn leave(&mut self){self.people=false;self.actions=false;self.action_prompted=false;self.peer=None;self.people_query.clear();self.share_notice=None;}
     /// Request standard taskbar/dock attention only for a background window.
     /// No message bodies or personal data are submitted to the OS.
     pub fn alert(&mut self,ctx:&egui::Context){

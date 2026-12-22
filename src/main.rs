@@ -918,15 +918,43 @@ impl NativeApp {
                 if ctx.input(|i|i.key_pressed(egui::Key::F4)){self.show_people();}
             }
         }
+        if self.joined{self.desktop_action_bar(ctx);return;}
         egui::TopBottomPanel::top("desktop_header").show(ctx,|ui|{
             ui.horizontal(|ui|{
-                desktop::dot(ui,if self.joined{desktop::ACCENT}else{Color32::from_rgb(143,156,169)});
-                ui.strong(if self.joined{self.title.chars().take(42).collect::<String>()}else{"WA Native".into()});
-                if !self.joined{ui.weak(if self.pending.is_some()||self.auth_pending.is_some()||self.session.is_some(){"Connexion…"}else{"Accueil"});}
+                ui.strong("WA Native");
+                ui.weak(if self.pending.is_some()||self.auth_pending.is_some()||self.session.is_some(){"Connexion…"}else{"Accueil"});
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     if icons::button(ui,icons::Icon::Settings,"Réglages",self.shell.settings,true,"Affichage, périphériques et diagnostics"){self.shell.settings=!self.shell.settings;}
-                    if self.joined{
-                        if ui.menu_button(self.player_name.chars().take(24).collect::<String>(),|ui|{
+                });
+            });
+        });
+    }
+    fn action_left(&mut self,ui:&mut egui::Ui){
+        if self.features.chat{
+            let unread=self.social.unread().saturating_add(if self.features.matrix{self.matrix.unread()}else{0});
+            let tip=if unread>0{format!("Conversations (F2) · {unread} non lus")}else{"Conversations (F2)".into()};
+            if icons::compact(ui,icons::Icon::Chat,self.social.visible||self.matrix.visible,true,&tip){self.show_chat();}
+            if unread>0{ui.colored_label(desktop::ACCENT,unread.to_string());}
+            if self.features.matrix&&self.matrix.connected(){
+                icons::menu(ui,icons::Icon::More,false,"Choisir la messagerie",|ui|{
+                    if ui.button(format!("À proximité · {}",self.social.unread())).clicked(){self.social.visible=true;self.matrix.visible=false;self.shell.people=false;ui.close_menu();}
+                    if ui.button(format!("Messagerie Matrix · {}",self.matrix.unread())).clicked(){self.matrix.visible=true;self.social.visible=false;self.shell.people=false;ui.close_menu();}
+                });
+            }
+        }
+        if self.features.people&&icons::compact(ui,icons::Icon::People,self.shell.people,true,&format!("Participants (F4) · {}",self.peers.len())){self.show_people();}
+    }
+    fn action_center(&mut self,ui:&mut egui::Ui){
+        if let Some(session)=&self.session{self.media.controls(ui,session);}
+        if icons::compact(ui,icons::Icon::Settings,self.shell.settings,true,"Réglages audio, vidéo et affichage"){self.shell.settings=!self.shell.settings;}
+        if let Some(session)=&self.session{
+            icons::menu(ui,icons::Icon::Smile,false,"Réactions et messages sur la carte",|ui|{self.social.reaction_ui(ui,session,self.features.say);});
+        }
+        if self.meetings.recording_active(self.media.active_room()){ui.colored_label(Color32::LIGHT_RED,"● REC").on_hover_text("Enregistrement en cours");}
+    }
+    fn action_right(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){
+        let profile_tip=format!("Mon profil · {}",self.player_name);
+        icons::menu(ui,icons::Icon::Profile,false,&profile_tip,|ui|{
                             ui.strong(&self.player_name);
                             if !self.profile_notice.is_empty(){ui.small(&self.profile_notice);}
                             ui.horizontal(|ui|{desktop::dot(ui,desktop::status_color(self.social.zone_status.unwrap_or(self.social.status)));ui.label("Disponibilité");});
@@ -943,52 +971,51 @@ impl NativeApp {
                                 self.status="Choisis ton compagnon puis rejoins la salle.".into();ui.close_menu();
                             }
                             if ui.button("Quitter la salle et libérer la session").clicked(){self.demo(ctx);self.status="Salle quittée.".into();ui.close_menu();}
-                        }).response.hovered(){ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
-                        if let Some(invite)=self.loaded.as_ref().and_then(|(room,_)|desktop::invitation(room)){
-                            let copied=self.shell.share_notice.is_some_and(|t|t.elapsed()<Duration::from_secs(3));
-                            if copied{ctx.request_repaint_after(Duration::from_secs(3));}
-                            if icons::button(ui,icons::Icon::Invite,if copied{"Lien copié"}else{"Inviter"},copied,true,"Copier le lien public de la salle (sans paramètres d’authentification)"){
-                                ctx.copy_text(invite);self.shell.share_notice=Some(Instant::now());
-                            }
-                        }
-                    }
+        });
+        icons::menu(ui,icons::Icon::Map,self.editor.visible||self.zone_controls.search_visible,"Carte et salons",|ui|{
+            if ui.button("Salons").clicked(){self.directory.open_rooms();ui.close_menu();}
+            if ui.button("Rechercher sur la carte (F3)").clicked(){self.zone_controls.search_visible=!self.zone_controls.search_visible;ui.close_menu();}
+            if self.editor.available()&&self.scene.editable&&ui.button(if self.editor.visible{"Fermer l’édition"}else if self.editor.allowed{"Éditer la carte"}else{"Décorer la carte"}).clicked(){
+                self.editor.visible=!self.editor.visible;
+                if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;self.shell.peer=None;}
+                ui.close_menu();
+            }
+            if let Some(invite)=self.loaded.as_ref().and_then(|(room,_)|desktop::invitation(room)){
+                let copied=self.shell.share_notice.is_some_and(|t|t.elapsed()<Duration::from_secs(3));
+                if ui.button(if copied{"Lien copié"}else{"Copier le lien d’invitation"}).clicked(){ctx.copy_text(invite);self.shell.share_notice=Some(Instant::now());}
+            }
+        });
+        if icons::compact(ui,icons::Icon::More,self.shell.actions,true,"Actions de conversation, de groupe et de la zone"){self.shell.actions=!self.shell.actions;}
+    }
+    fn desktop_action_bar(&mut self,ctx:&egui::Context){
+        self.editor.update_access(&self.scene,self.account_uuid.as_deref());
+        egui::TopBottomPanel::top("desktop_action_bar").show(ctx,|ui|{
+            if ui.available_width()>=940.{
+                ui.columns(3,|columns|{
+                    columns[0].horizontal(|ui|self.action_left(ui));
+                    columns[1].with_layout(egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Center),|ui|self.action_center(ui));
+                    columns[2].with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|self.action_right(ui,ctx));
                 });
-            });
+            }else{
+                ui.horizontal_wrapped(|ui|{
+                    self.action_left(ui);ui.separator();
+                    self.action_center(ui);ui.separator();
+                    self.action_right(ui,ctx);
+                });
+            }
         });
     }
-    fn desktop_dock(&mut self,ctx:&egui::Context){
-        self.editor.update_access(&self.scene,self.account_uuid.as_deref());
-        egui::TopBottomPanel::bottom("desktop_dock").show(ctx,|ui|{
-            if let Some(session)=&self.session{
-                egui::Frame::new().fill(egui::Color32::from_rgb(32,43,56)).corner_radius(10).inner_margin(6.).show(ui,|ui|{
-                    self.media.controls(ui,session);
+    fn context_actions(&mut self,ctx:&egui::Context){
+        if !self.joined{return;}
+        let prompt=self.presence.has_invites()||self.teleport.is_some();
+        if prompt&&!self.shell.action_prompted{self.shell.actions=true;}
+        self.shell.action_prompted=prompt;
+        if !self.shell.actions{return;}
+        let mut open=true;
+        egui::Window::new("Actions").id(egui::Id::new("native-context-actions")).open(&mut open).default_width(345.).collapsible(false).show(ctx,|ui|{
+            egui::ScrollArea::vertical().max_height((ctx.screen_rect().height()-110.).max(140.)).show(ui,|ui|{
+                if let Some(session)=&self.session{
                     self.media.control_notice(ui);
-                });
-                ui.add_space(3.);
-            }
-            ui.horizontal_wrapped(|ui|{
-                if self.features.chat{
-                    let unread=self.social.unread().saturating_add(if self.features.matrix{self.matrix.unread()}else{0});
-                    let chat_label=if unread>0{format!("Chat · {unread}")}else{"Chat".into()};
-                    if icons::button(ui,icons::Icon::Chat,chat_label,self.social.visible||self.matrix.visible,true,"Conversations (F2)"){self.show_chat();}
-                    if self.features.matrix&&self.matrix.connected(){
-                        ui.menu_button("Messages",|ui|{
-                            if ui.button(format!("À proximité · {}",self.social.unread())).clicked(){self.social.visible=true;self.matrix.visible=false;self.shell.people=false;ui.close_menu();}
-                            if ui.button(format!("Messagerie Matrix · {}",self.matrix.unread())).clicked(){self.matrix.visible=true;self.social.visible=false;self.shell.people=false;ui.close_menu();}
-                        });
-                    }
-                }
-                if self.features.people&&icons::button(ui,icons::Icon::People,format!("Participants · {}",self.peers.len()),self.shell.people,true,"Personnes visibles sur cette carte (F4)"){self.show_people();}
-                if ui.button("Salons").clicked(){self.directory.open_rooms();}
-                if icons::button(ui,icons::Icon::Search,"Rechercher",self.zone_controls.search_visible,true,"Rechercher un lieu ou un objet (F3)"){self.zone_controls.search_visible=!self.zone_controls.search_visible;}
-                if let Some(session)=&self.session{self.social.reaction_ui(ui,session,self.features.say);}
-                if self.editor.available()&&self.scene.editable&&icons::button(ui,icons::Icon::Edit,if self.editor.visible{"Fermer l’édition"}else if self.editor.allowed{"Éditer"}else{"Décorer"},self.editor.visible,true,"Créer ou modifier la carte"){
-                    self.editor.visible=!self.editor.visible;
-                    if self.editor.visible{self.shell.people=false;self.social.visible=false;self.matrix.visible=false;self.shell.peer=None;}
-                }
-            });
-            if let Some(session)=&self.session{
-                self.meetings.tick(ctx);
                 self.zones.broadcast.ui(ui);
                 if self.account_connected&&ui.button("Enregistrements").clicked(){self.recordings.visible=!self.recordings.visible;}
                 ui.horizontal_wrapped(|ui|{
@@ -1002,11 +1029,82 @@ impl NativeApp {
                     if self.media.sharing_screen(){if let Some(room)=active{self.meetings.screen_controls(ui,room,session);}}
                     if self.features.chat{self.meetings.toggle_activities(ui,&self.social.blocked_chat);}
                 });
-            }
+                }
+                    if let Some(session)=&self.session{
+                        self.presence.controls(ui,session,&self.peers,self.social.self_id);
+                        self.zone_controls.ui(ui,&self.scene,self.player_px,session);
+                        if let Some(member)=self.desks.ui(ui,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,&self.peers,self.features.people&&self.account_connected,session){self.directory.open_member(member);}
+                    }
+                    let pos = self.location(self.direction);
+                    let legacy=self.world.legacy_properties(pos.x as f32,pos.y as f32);
+                    for key in ["openWebsite","openTab"]{
+                        if let Some(link)=legacy.get(key).and_then(|v|v.as_str()){
+                            let target=url::Url::parse(&self.map_url).ok().and_then(|base|base.join(link).ok()).and_then(|url|network::validated_url(url.as_str()).ok());
+                            if let Some(target)=target{
+                                let label=legacy.get("openWebsiteTriggerMessage").and_then(|v|v.as_str()).unwrap_or("Ouvrir le lien de la carte");
+                                if ui.button(label).clicked(){if let Err(e)=auth::launch(&target){self.status=e;}}
+                            }
+                        }
+                    }
+                    for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)&&self.scene.can_enter(a)).take(128) {
+                        if !area.name.is_empty() { ui.label(&area.name); }
+                        for prop in &area.properties {
+                            if prop.get("type").and_then(|v|v.as_str())==Some("areaDescriptionProperties"){
+                                if let Some(desc)=prop.get("description").and_then(|v|v.as_str()).filter(|s|!s.is_empty()){ui.label(desc.chars().take(512).collect::<String>());}
+                            }
+                            if prop.get("type").and_then(|v| v.as_str())==Some("tooltipPropertyData") {
+                                if let Some(content)=prop.get("content").and_then(|v|v.as_str()) { ui.label(content); }
+                            }
+                            if prop.get("type").and_then(|v|v.as_str())==Some("openWebsite"){
+                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()){
+                                    if let Some(target)=objects::url(&self.map_url,link){
+                                        let label=prop.get("buttonLabel").and_then(|v|v.as_str()).filter(|s|!s.is_empty()).unwrap_or("Ouvrir le site");
+                                        if ui.button(label).clicked(){if let Err(e)=auth::launch(&target){self.status=e;}}
+                                    }
+                                }
+                            }else if prop.get("type").and_then(|v|v.as_str())==Some("openFile"){
+                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()){
+                                    let label=prop.get("buttonLabel").and_then(|v|v.as_str()).filter(|s|!s.is_empty()).unwrap_or("Ouvrir le fichier");
+                                    if ui.button(label).clicked(){
+                                        let name=prop.get("name").and_then(|v|v.as_str()).unwrap_or("");
+                                        if let Some(session)=&self.session{
+                                            if let Err(e)=self.files.open(ctx,&self.map_url,self.scene.document_root.as_ref(),link,name,session){self.status=e;}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                if let Some(target)=self.teleport.clone(){
+                    if ui.button("Rejoindre la destination").clicked(){
+                        self.travel(ctx,&target);
+                    }
+                }
+            });
         });
+        self.shell.actions=open;
+    }
+    fn announcement_window(&mut self,ctx:&egui::Context){
+        if !self.joined{return;}
+                    if let Some(message)=self.presence.announcements.front().cloned(){
+                        egui::Window::new("Annonce").id(egui::Id::new("native-announcement")).collapsible(false).default_width(350.).show(ctx,|ui|{
+                            ui.strong(if message.sender.is_empty(){"Annonce du salon".to_owned()}else{format!("Annonce · {}",message.sender)});
+                            ui.label(&message.text);
+                            if !message.join_url.is_empty(){
+                                let target=self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok()).and_then(|base|{
+                                    let u=base.join(&message.join_url).ok()?;
+                                    (u.origin()==base.origin()&&u.query().is_none()&&network::validated_url(u.as_str()).is_ok()).then_some(u)
+                                });
+                                if let Some(target)=target{
+                                    if ui.button("Rejoindre le lieu annoncé").clicked(){self.teleport=Some(target.to_string());self.presence.announcements.pop_front();}
+                                }
+                            }
+                            if ui.small_button("Fermer").clicked(){self.presence.announcements.pop_front();}
+                        });
+                    }
     }
     fn people_panel(&mut self,ctx:&egui::Context){
-        egui::SidePanel::right("desktop_people").default_width(260.).min_width(220.).resizable(true).show(ctx,|ui|{
+        egui::SidePanel::left("desktop_people").default_width(260.).min_width(220.).resizable(true).show(ctx,|ui|{
             ui.horizontal(|ui|{ui.heading("Participants");if ui.button("Fermer").clicked(){self.shell.people=false;}});
             ui.label(format!("{} personnes visibles",self.peers.len()));
             if self.account_connected&&ui.button("Chercher dans le monde").clicked(){self.directory.open_people();}
@@ -1462,6 +1560,9 @@ impl eframe::App for NativeApp {
             if self.joined{
                 self.social.update(ctx,session);
                 self.presence.update(ctx,Instant::now());
+                self.meetings.tick(ctx);
+                self.zone_controls.tick(ctx);
+                self.desks.tick(ctx,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,session);
                 self.media.poll(ctx,session,&self.social.rooms);
                 if let Some(user)=self.matrix.user.clone().filter(|_|self.features.chat&&self.features.matrix){
                     if self.matrix_announced.as_ref()!=Some(&user) && session.command(live::Command::ChatId(user.clone())).is_ok(){self.matrix_announced=Some(user);}
@@ -1517,7 +1618,6 @@ impl eframe::App for NativeApp {
         if self.meter.running() { ctx.request_repaint_after(Duration::from_millis(200)); }
 
         self.desktop_header(ctx);
-        if self.joined{self.desktop_dock(ctx);}
         if !self.joined{
         egui::SidePanel::left("connection").resizable(true).default_width(260.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1610,84 +1710,29 @@ impl eframe::App for NativeApp {
             else if self.features.people&&self.shell.people{self.people_panel(ctx);}
         }
         if let Some(session)=&self.session{if self.joined{let pos=self.location(self.direction);self.editor.ui(ctx,&mut self.scene,&self.world,&mut self.cache,session,pos.x,pos.y);}}
-        egui::CentralPanel::default().show(ctx, |ui| {
+        let panel=if self.joined{egui::CentralPanel::default().frame(egui::Frame::NONE)}else{egui::CentralPanel::default()};
+        let map_rect=panel.show(ctx, |ui| {
             if !self.joined{ui.heading(&self.title);ui.small(if self.remote{"Aperçu de la carte"}else{"Flèches, clic droit ou double-clic pour se déplacer."});}
-            if self.remote {
-                if self.joined {
-                    if let Some(session)=&self.session{
-                        self.presence.controls(ui,session,&self.peers,self.social.self_id);
-                        self.zone_controls.ui(ui,&self.scene,self.player_px,session);
-                        if let Some(member)=self.desks.ui(ui,&self.scene,self.player_px,self.account_uuid.as_deref(),&self.player_name,&self.peers,self.features.people&&self.account_connected,session){self.directory.open_member(member);}
-                    }
-                    if let Some(message)=self.presence.announcements.front().cloned(){
-                        ui.group(|ui|{
-                            ui.strong(if message.sender.is_empty(){"Annonce du salon".to_owned()}else{format!("Annonce · {}",message.sender)});
-                            ui.label(&message.text);
-                            if !message.join_url.is_empty(){
-                                let target=self.loaded.as_ref().and_then(|(room,_)|url::Url::parse(room).ok()).and_then(|base|{
-                                    let u=base.join(&message.join_url).ok()?;
-                                    (u.origin()==base.origin()&&u.query().is_none()&&network::validated_url(u.as_str()).is_ok()).then_some(u)
-                                });
-                                if let Some(target)=target{
-                                    if ui.button("Rejoindre le lieu annoncé").clicked(){self.teleport=Some(target.to_string());self.presence.announcements.pop_front();}
-                                }
-                            }
-                            if ui.small_button("Fermer").clicked(){self.presence.announcements.pop_front();}
-                        });
-                    }
-                    self.media.video_strip(ui,&self.meetings,&self.social.rooms);
-                    // Current-zone actions are bounded and scroll instead of covering the map.
-                    egui::ScrollArea::vertical().id_salt("context-actions").min_scrolled_height(0.).max_height(136.).show(ui,|ui|{
-                    let pos = self.location(self.direction);
-                    let legacy=self.world.legacy_properties(pos.x as f32,pos.y as f32);
-                    for key in ["openWebsite","openTab"]{
-                        if let Some(link)=legacy.get(key).and_then(|v|v.as_str()){
-                            let target=url::Url::parse(&self.map_url).ok().and_then(|base|base.join(link).ok()).and_then(|url|network::validated_url(url.as_str()).ok());
-                            if let Some(target)=target{
-                                let label=legacy.get("openWebsiteTriggerMessage").and_then(|v|v.as_str()).unwrap_or("Ouvrir le lien de la carte");
-                                if ui.button(label).clicked(){if let Err(e)=auth::launch(&target){self.status=e;}}
-                            }
-                        }
-                    }
-                    for area in self.scene.areas.iter().filter(|a| a.contains(pos.x as f32,pos.y as f32)&&self.scene.can_enter(a)).take(128) {
-                        if !area.name.is_empty() { ui.label(&area.name); }
-                        for prop in &area.properties {
-                            if prop.get("type").and_then(|v|v.as_str())==Some("areaDescriptionProperties"){
-                                if let Some(desc)=prop.get("description").and_then(|v|v.as_str()).filter(|s|!s.is_empty()){ui.label(desc.chars().take(512).collect::<String>());}
-                            }
-                            if prop.get("type").and_then(|v| v.as_str())==Some("tooltipPropertyData") {
-                                if let Some(content)=prop.get("content").and_then(|v|v.as_str()) { ui.label(content); }
-                            }
-                            if prop.get("type").and_then(|v|v.as_str())==Some("openWebsite"){
-                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()){
-                                    if let Some(target)=objects::url(&self.map_url,link){
-                                        let label=prop.get("buttonLabel").and_then(|v|v.as_str()).filter(|s|!s.is_empty()).unwrap_or("Ouvrir le site");
-                                        if ui.button(label).clicked(){if let Err(e)=auth::launch(&target){self.status=e;}}
-                                    }
-                                }
-                            }else if prop.get("type").and_then(|v|v.as_str())==Some("openFile"){
-                                if let Some(link)=prop.get("link").and_then(|v|v.as_str()){
-                                    let label=prop.get("buttonLabel").and_then(|v|v.as_str()).filter(|s|!s.is_empty()).unwrap_or("Ouvrir le fichier");
-                                    if ui.button(label).clicked(){
-                                        let name=prop.get("name").and_then(|v|v.as_str()).unwrap_or("");
-                                        if let Some(session)=&self.session{
-                                            if let Err(e)=self.files.open(ctx,&self.map_url,self.scene.document_root.as_ref(),link,name,session){self.status=e;}
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    });
-                }
-                if let Some(target)=self.teleport.clone(){
-                    if ui.button("Rejoindre la destination").clicked(){
-                        self.travel(ctx,&target);
-                    }
-                }
-            }
+            let rect=ui.available_rect_before_wrap();
             self.render_world(ui);
-        });
+            rect
+        }).inner;
+        if self.joined{
+            if let Some(width)=self.media.overlay_width(&self.social.rooms,map_rect.width()){
+                egui::Area::new(egui::Id::new("native-call-overlay")).order(egui::Order::Middle)
+                    .fixed_pos(egui::pos2(map_rect.right()-width-8.,map_rect.top()+8.)).show(ctx,|ui|{
+                    ui.set_max_width(width);
+                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(25,34,45,230)).corner_radius(8).inner_margin(6.).show(ui,|ui|{
+                        ui.set_width((width-12.).max(1.));
+                        self.media.video_strip(ui,&self.meetings,&self.social.rooms);
+                    });
+                });
+            }
+            self.context_actions(ctx);
+            self.announcement_window(ctx);
+        }else if let Some(target)=self.teleport.clone(){
+            egui::Window::new("Destination").collapsible(false).show(ctx,|ui|{if ui.button("Rejoindre la destination").clicked(){self.travel(ctx,&target);}});
+        }
         if self.joined&&self.features.chat{if let Some(session)=&self.session{self.meetings.activities_window(ctx,&self.social.rooms,&self.social.blocked_chat,session);}}
         let directory_action=if self.joined{if let (Some((room,_)),Some(session))=(&self.loaded,&self.session){self.directory.ui(ctx,room,self.account_connected&&self.features.people,self.features.chat&&self.features.matrix&&self.matrix.user.is_some(),session)}else{None}}else{None};
         if let Some(action)=directory_action{match action{

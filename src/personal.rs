@@ -58,12 +58,11 @@ impl Desks{
             _=>self.status="Confirmation de bureau inattendue.".into(),
         }
     }
-    pub fn ui(&mut self,ui:&mut egui::Ui,scene:&wam::Scene,pos:(f32,f32),uuid:Option<&str>,name:&str,peers:&BTreeMap<i32,protocol::Peer>,directory_allowed:bool,session:&live::Session)->Option<String>{
-        let mut member=None;
+    pub fn tick(&mut self,ctx:&egui::Context,scene:&wam::Scene,pos:(f32,f32),uuid:Option<&str>,name:&str,session:&live::Session){
         if self.pending.as_ref().is_some_and(|p|p.at.elapsed()>Duration::from_secs(25)){
             self.pending=None;self.status="Attribution non confirmée. Vérifie l’état du bureau avant de réessayer.".into();
         }
-        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(250));}
+        if self.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(250));}
         let near=|a:&wam::Area|a.contains(pos.0,pos.1)&&scene.can_enter(a);
         if let Some(target)=self.next.take(){
             if let Some((uuid,a))=uuid.zip(scene.areas.iter().find(|a|a.id==target&&near(a))){
@@ -73,6 +72,10 @@ impl Desks{
         if let Some(confirm)=self.confirm.as_ref(){
             if !scene.areas.iter().any(|a|a.id==confirm.target&&near(a)){self.confirm=None;}
         }
+    }
+    pub fn ui(&mut self,ui:&mut egui::Ui,scene:&wam::Scene,pos:(f32,f32),uuid:Option<&str>,name:&str,peers:&BTreeMap<i32,protocol::Peer>,directory_allowed:bool,session:&live::Session)->Option<String>{
+        let mut member=None;
+        let near=|a:&wam::Area|a.contains(pos.0,pos.1)&&scene.can_enter(a);
         let mut count=0;
         for a in scene.areas.iter().filter(|a|near(a)).filter(|a|property(a).is_some()).take(2){
             count+=1;let p=property(a).unwrap();
