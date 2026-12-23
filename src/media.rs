@@ -33,7 +33,7 @@ impl VideoTask{
             while let Some(frame)=stream.next().await{
                 if !alive.load(Ordering::Acquire){break;}
                 if paused.load(Ordering::Acquire)||last.elapsed()<Duration::from_millis(83){continue;}
-                let Some(resolution)=receive_request(&focus,&id,meta.screen_target.is_some())else{continue;};
+                let Some(resolution)=receive_request(&focus,&id,meta.owner.as_deref(),meta.screen_target.is_some())else{continue;};
                 let owned;
                 let buffer=if let Some(b)=frame.buffer.as_i420(){b}else{owned=frame.buffer.to_i420();&owned};
                 if let Some((size,rgb))=render_frame_at(buffer,frame.rotation,resolution){
@@ -55,25 +55,39 @@ impl VideoTask{
     pub(crate) fn mute(&self,on:bool){self.muted.store(on,Ordering::Release);}
 }
 impl Drop for VideoTask{fn drop(&mut self){self.valid.store(false,Ordering::Release);self.task.abort();}}
+// A slot exists before its first frame. Match both the Space id and account
+// UUID, so an off-screen publication is not permanently skipped just because
+// a texture does not exist yet. Unknown identities fail open until discovered.
 #[derive(Clone,Default,PartialEq,Eq)]
-pub(crate) struct VideoPolicy{selected:Option<String>,exclusive:bool,minimized:bool,pub(crate) quality:VideoSettings}
+struct Visibility{known:BTreeSet<(String,bool)>,shown:BTreeSet<(String,bool)>,ids:BTreeSet<String>}
+impl Visibility{
+    fn wants(&self,id:&str,owner:Option<&str>,screen:bool)->bool{
+        if self.ids.contains(id){return true;}
+        if id.starts_with("local-"){return false;}
+        owner.is_none_or(|owner|{let key=(owner.to_owned(),screen);!self.known.contains(&key)||self.shown.contains(&key)})
+    }
+}
+#[derive(Clone,Default,PartialEq,Eq)]
+pub(crate) struct VideoPolicy{selected:Option<String>,exclusive:bool,minimized:bool,visible:Option<Visibility>,thumbnail:Option<Resolution>,pub(crate) quality:VideoSettings}
 impl VideoPolicy{
-    fn displayed(&self,id:&str)->bool{!self.minimized&&(!self.exclusive||self.selected.as_deref()==Some(id))}
+    fn displayed(&self,id:&str,owner:Option<&str>,screen:bool)->bool{
+        !self.minimized&&(self.selected.as_deref()==Some(id)||!self.exclusive&&self.visible.as_ref().is_none_or(|v|v.wants(id,owner,screen)))
+    }
     fn receive(&self,id:&str,screen:bool)->Resolution{
-        if self.selected.as_deref()!=Some(id){return Resolution::P360;}
-        if screen{self.quality.receive_screen}else{self.quality.receive_camera}
+        let cap=if screen{self.quality.receive_screen}else{self.quality.receive_camera};
+        if self.selected.as_deref()==Some(id){return cap;}
+        let thumb=self.thumbnail.unwrap_or(Resolution::P360);
+        if thumb.dimensions().1>cap.dimensions().1{cap}else{thumb}
     }
     fn layer(&self,id:&str,screen:bool)->VideoQuality{
         match self.receive(id,screen){Resolution::P360=>VideoQuality::Low,Resolution::P480|Resolution::P720=>VideoQuality::Medium,_=>VideoQuality::High}
     }
 }
 pub(crate) type Focus=Arc<Mutex<VideoPolicy>>;
-// A hidden video has no resolution request: keep its negotiated track and
-// last thumbnail, but suspend network delivery / frame conversion if possible.
-pub(crate) fn receive_request(focus:&Focus,id:&str,screen:bool)->Option<Resolution>{focus.lock().map(|p|p.displayed(id).then(||p.receive(id,screen))).unwrap_or(Some(Resolution::P360))}
-pub(crate) fn preview_visible(focus:&Focus,id:&str)->bool{focus.lock().map(|p|p.displayed(id)).unwrap_or(true)}
+pub(crate) fn receive_request(focus:&Focus,id:&str,owner:Option<&str>,screen:bool)->Option<Resolution>{focus.lock().map(|p|p.displayed(id,owner,screen).then(||p.receive(id,screen))).unwrap_or(Some(Resolution::P360))}
+pub(crate) fn preview_visible(focus:&Focus,id:&str)->bool{focus.lock().map(|p|p.displayed(id,None,id=="local-screen")).unwrap_or(true)}
 pub(crate) fn preview_resolution(focus:&Focus,id:&str,screen:bool)->Resolution{
-    focus.lock().map(|p|if p.selected.as_deref()==Some(id){if screen{p.quality.send_screen}else{p.quality.send_camera}}else{Resolution::P360}).unwrap_or(Resolution::P360)
+    focus.lock().map(|p|if p.selected.as_deref()==Some(id){if screen{p.quality.send_screen}else{p.quality.send_camera}}else{p.thumbnail.unwrap_or(Resolution::P360)}).unwrap_or(Resolution::P360)
 }
 pub(crate) fn quality(focus:&Focus)->VideoSettings{focus.lock().map(|p|p.quality).unwrap_or_default()}
 
@@ -153,6 +167,54 @@ async fn stop_video(room:&Room,publication:&mut Option<VideoPublication>,frames:
     clear_frame(frames,id,ctx);
     if let Some(sid)=sid{let _=tokio::time::timeout(Duration::from_secs(3),room.local_participant().unpublish_track(&sid)).await;}
 }
+// Keep every server announcement, including those outside the visible grid.
+// A publication not yet subscribed is eligible whenever the user scrolls to it.
+// The generous metadata bound matches the 512-user Space roster; it does not
+// impose a four-video decoder limit on normal calls.
+const MAX_LIVE_PUBLICATIONS:usize=2048;
+struct LiveSubscription{
+    publication:RemoteTrackPublication,meta:VideoMeta,requested:Option<Instant>,enabled:Option<bool>,layer:Option<VideoQuality>,hidden_since:Option<Instant>,
+}
+fn register_live(entries:&mut BTreeMap<String,LiveSubscription>,publication:RemoteTrackPublication,owner:String,name:String,tx:&tokio::sync::mpsc::Sender<Update>,ctx:&egui::Context){
+    let key=publication.sid().to_string();
+    if let Some(entry)=entries.get_mut(&key){entry.publication=publication;return;}
+    if entries.len()>=MAX_LIVE_PUBLICATIONS{emit(tx,ctx,Update::Error("Trop de pistes média annoncées par le serveur.".into()));return;}
+    let screen=publication.source()==TrackSource::Screenshare;
+    let meta=VideoMeta{name,owner:Some(owner.clone()),screen_target:screen.then_some(owner)};
+    entries.insert(key,LiveSubscription{publication,meta,requested:None,enabled:None,layer:None,hidden_since:None});
+}
+fn reconcile_live(entries:&mut BTreeMap<String,LiveSubscription>,remote:&mut BTreeMap<String,VideoTask>,policy:&VideoPolicy,frames:&Frames,focus:&Focus,ctx:&egui::Context){
+    for (id,entry) in entries{
+        let p=&entry.publication;let video=p.kind()==TrackKind::Video;let screen=entry.meta.screen_target.is_some();
+        let wanted=!video||policy.displayed(id,entry.meta.owner.as_deref(),screen);
+        if wanted{entry.hidden_since=None;}else{entry.hidden_since.get_or_insert_with(Instant::now);}
+        if !p.is_subscribed(){
+            // Retry failed subscriptions without losing their server metadata.
+            if wanted&&entry.requested.is_none_or(|t|t.elapsed()>=Duration::from_secs(5)){
+                if video{p.set_video_quality(policy.layer(id,screen));}
+                p.set_subscribed(true);entry.requested=Some(Instant::now());entry.enabled=None;entry.layer=None;
+            }
+            continue;
+        }
+        if !video{continue;}
+        let layer=policy.layer(id,screen);
+        if entry.layer!=Some(layer){p.set_video_quality(layer);entry.layer=Some(layer);}
+        if entry.enabled!=Some(wanted){p.set_enabled(wanted);entry.enabled=Some(wanted);}
+        if !wanted{
+            remote.remove(id);
+            // Short scrolls retain the subscription; long-hidden tracks release
+            // their native decoder/network resources completely.
+            if entry.hidden_since.is_some_and(|t|t.elapsed()>=Duration::from_secs(8)){
+                p.set_subscribed(false);entry.requested=None;entry.enabled=None;entry.layer=None;
+            }
+            continue;
+        }
+        if p.is_muted(){if remote.remove(id).is_some(){clear_frame(frames,id,ctx);}continue;}
+        if remote.get(id).is_none_or(VideoTask::is_finished){
+            if let Some(RemoteTrack::Video(track))=p.track(){remote.insert(id.clone(),VideoTask::start(track.rtc_track(),id.clone(),entry.meta.clone(),frames.clone(),focus.clone(),ctx.clone(),false));}
+        }
+    }
+}
 async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc::Receiver<Command>,
     mut cancel:tokio::sync::watch::Receiver<bool>,frames:Frames,focus:Focus,tx:tokio::sync::mpsc::Sender<Update>,ctx:egui::Context)->Result<(),String>{
     let url=validated_server(&invitation.server_url)?;
@@ -175,34 +237,16 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
     let mut camera:Option<VideoPublication>=None;
     let mut screen:Option<VideoPublication>=None;
     let mut remote=BTreeMap::<String,VideoTask>::new();
-    let mut subscriptions=BTreeMap::<String,(TrackKind,bool)>::new();
-    let mut videos=BTreeMap::<String,(RemoteTrackPublication,VideoMeta)>::new();
+    let mut subscriptions=BTreeMap::<String,LiveSubscription>::new();
     let mut selected=VideoPolicy::default();
     let mut tick=tokio::time::interval(Duration::from_millis(500));
-    fn subscribe(publi:&RemoteTrackPublication,subscriptions:&mut BTreeMap<String,(TrackKind,bool)>){
-        let key=publi.sid().to_string();let kind=publi.kind();
-        if subscriptions.contains_key(&key){return;}
-        let screen=publi.source()==TrackSource::Screenshare;
-        let count=subscriptions.values().filter(|(k,s)|*k==kind&&*s==screen).count();
-        let cap=if kind==TrackKind::Video{4}else{12};
-        if count>=cap{return;}
-        if kind==TrackKind::Video{publi.set_video_quality(VideoQuality::Low);}
-        publi.set_subscribed(true);
-        subscriptions.insert(key,(kind,screen));
-    }
     loop{
         tokio::select!{
             _=cancel.changed()=>break,
             _=tick.tick()=>{
                 let wanted=focus.lock().map(|p|p.clone()).unwrap_or_default();
-                if wanted!=selected{
-                    for (id,(p,meta)) in &videos{
-                        if wanted.layer(id,meta.screen_target.is_some())!=selected.layer(id,meta.screen_target.is_some()){p.set_video_quality(wanted.layer(id,meta.screen_target.is_some()));}
-                        if wanted.displayed(id)!=selected.displayed(id){p.set_enabled(wanted.displayed(id));}
-                    }
-                    selected=wanted;
-                }
-                remote.retain(|_,task|!task.is_finished());
+                reconcile_live(&mut subscriptions,&mut remote,&wanted,&frames,&focus,&ctx);
+                selected=wanted;
                 if camera.as_ref().is_some_and(|p|!p.capture.alive.load(std::sync::atomic::Ordering::Acquire)){
                     state.camera=false;emit(&tx,&ctx,Update::State(state));stop_video(&room,&mut camera,&frames,&ctx,"local-camera").await;
                 }
@@ -257,43 +301,34 @@ async fn run(invitation:space::LiveKitInvitation,mut commands:tokio::sync::mpsc:
                 let Some(event)=event else{break;};
                 match event{
                     RoomEvent::Connected{participants_with_tracks}=>{
-                        for (_,tracks) in participants_with_tracks{for publication in tracks{subscribe(&publication,&mut subscriptions);}}
+                        for (participant,tracks) in participants_with_tracks{for publication in tracks{register_live(&mut subscriptions,publication,participant.identity().to_string(),participant.name(),&tx,&ctx);}}
                     }
-                    RoomEvent::TrackPublished{publication,..}=>subscribe(&publication,&mut subscriptions),
-                    RoomEvent::TrackSubscribed{track:RemoteTrack::Video(track),publication,participant}=>{
+                    RoomEvent::TrackPublished{publication,participant}=>register_live(&mut subscriptions,publication,participant.identity().to_string(),participant.name(),&tx,&ctx),
+                    RoomEvent::TrackSubscribed{publication,participant,..}=>{
                         let key=publication.sid().to_string();
-                        let screen=publication.source()==TrackSource::Screenshare;
-                        if videos.values().filter(|(_,m)|m.screen_target.is_some()==screen).count()>=4&&!videos.contains_key(&key){continue;}
-                        if let Some(old)=remote.remove(&key){drop(old);clear_frame(&frames,&key,&ctx);}
-                        publication.set_video_quality(selected.layer(&key,publication.source()==TrackSource::Screenshare));
-                        publication.set_enabled(selected.displayed(&key));
-                        let owner=Some(participant.identity().to_string());
-                        let meta=VideoMeta{name:participant.name(),owner,screen_target:(publication.source()==TrackSource::Screenshare).then(||participant.identity().to_string())};
-                        let task=VideoTask::start(track.rtc_track(),key.clone(),meta.clone(),frames.clone(),focus.clone(),ctx.clone(),publication.is_muted());
-                        remote.insert(key.clone(),task);videos.insert(key,(publication,meta));
+                        register_live(&mut subscriptions,publication,participant.identity().to_string(),participant.name(),&tx,&ctx);
+                        if let Some(entry)=subscriptions.get_mut(&key){entry.enabled=None;entry.layer=None;}
+                        if remote.remove(&key).is_some(){clear_frame(&frames,&key,&ctx);}
+                        reconcile_live(&mut subscriptions,&mut remote,&selected,&frames,&focus,&ctx);
                     }
                     RoomEvent::TrackMuted{publication,..}=>{
                         let key=publication.sid().to_string();
-                        if let Some(task)=remote.get(&key){task.mute(true);clear_frame(&frames,&key,&ctx);}
+                        if publication.kind()==TrackKind::Video{remote.remove(&key);clear_frame(&frames,&key,&ctx);}
                     }
-                    RoomEvent::TrackUnmuted{publication,..}=>{
+                    RoomEvent::TrackUnmuted{..}=>{}, // the periodic reconciliation resumes the current track
+                    RoomEvent::TrackUnsubscribed{publication,..}=>{
                         let key=publication.sid().to_string();
-                        if remote.get(&key).is_some_and(VideoTask::is_finished){remote.remove(&key);}
-                        if let Some(task)=remote.get(&key){task.mute(false);}
-                        else if let Some((p,meta))=videos.get(&key){
-                            if let Some(RemoteTrack::Video(track))=p.track(){
-                                remote.insert(key.clone(),VideoTask::start(track.rtc_track(),key,meta.clone(),frames.clone(),focus.clone(),ctx.clone(),false));
-                            }
-                        }
+                        let hidden=subscriptions.get_mut(&key).is_some_and(|entry|{entry.requested=None;entry.enabled=None;entry.layer=None;entry.hidden_since.is_some()});
+                        remote.remove(&key);if !hidden{clear_frame(&frames,&key,&ctx);}
                     }
-                    RoomEvent::TrackUnsubscribed{publication,..}|RoomEvent::TrackUnpublished{publication,..}=>{
+                    RoomEvent::TrackUnpublished{publication,..}=>{
                         let key=publication.sid().to_string();
-                        remote.remove(&key);subscriptions.remove(&key);videos.remove(&key);clear_frame(&frames,&key,&ctx);
+                        subscriptions.remove(&key);remote.remove(&key);clear_frame(&frames,&key,&ctx);
                     }
                     RoomEvent::ParticipantDisconnected(participant)=>{
                         let owner=participant.identity().to_string();
-                        let gone=videos.iter().filter(|(_,(_,meta))|meta.owner.as_deref()==Some(owner.as_str())).map(|(id,_)|id.clone()).collect::<Vec<_>>();
-                        for key in gone{remote.remove(&key);subscriptions.remove(&key);videos.remove(&key);clear_frame(&frames,&key,&ctx);}
+                        let gone=subscriptions.iter().filter(|(_,entry)|entry.meta.owner.as_deref()==Some(owner.as_str())).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+                        for key in gone{subscriptions.remove(&key);remote.remove(&key);clear_frame(&frames,&key,&ctx);}
                     }
                     RoomEvent::LocalTrackRepublished{track:LocalTrack::Audio(_),publication,..}=>emit(&tx,&ctx,Update::MicPublished(publication.sid().to_string())),
                     RoomEvent::Disconnected{..}=>break,
@@ -370,6 +405,7 @@ pub struct MediaUi{
     remote_screens:BTreeSet<String>,
     stopped_screens:BTreeSet<String>,
     enlarged:bool,
+    panel_size:[u32;2],
     publish_permissions:Option<(bool,bool,bool)>,
     last_permission_enforce:Option<Instant>,
 }
@@ -414,7 +450,7 @@ impl MediaUi{
                 self.desired.entry(room.clone()).or_insert(Transport::Direct);
                 if self.known.len()<8||self.known.contains_key(&room){
                     let peers=self.known.entry(room.clone()).or_default();
-                    if peers.len()<12||peers.contains_key(&user){peers.insert(user.clone(),start.connection_id.clone());}
+                    if peers.len()<crate::p2p::MAX_PEERS||peers.contains_key(&user){peers.insert(user.clone(),start.connection_id.clone());}
                 }
                 self.peer_event(room,p2p::Instruction::Start{user,name,connection:start.connection_id,initiator:start.initiator});
             }
@@ -514,7 +550,7 @@ impl MediaUi{
         if self.peers.len()>=8 && !self.peers.contains_key(&room){return;}
         let queue=self.peers.entry(room).or_default();
         if let p2p::Instruction::Disconnect(user)=&event{queue.retain(|e|e.user()!=user);}
-        else if queue.len()<128{queue.push(event);}
+        else if queue.len()<512{queue.push(event);}
     }
     pub fn leave(&mut self,room:&str){
         self.declined.remove(room);
@@ -525,14 +561,14 @@ impl MediaUi{
         if self.active.as_deref()==Some(room){self.begin_close(false);}
     }
     pub fn clear(&mut self){
-        let input=self.preferred_input.clone();let output=self.preferred_output.clone();let camera=self.camera_index;let auto=self.auto_listen;let bubbles=self.auto_bubbles;let quality=self.quality;
-        *self=Self::default();self.quality=quality;self.preferred_input=input;self.preferred_output=output;self.camera_index=camera;self.auto_listen=auto;self.auto_bubbles=bubbles;
+        let input=self.preferred_input.clone();let output=self.preferred_output.clone();let camera=self.camera_index;let auto=self.auto_listen;let bubbles=self.auto_bubbles;let quality=self.quality;let panel_size=self.panel_size;
+        *self=Self::default();self.quality=quality;self.preferred_input=input;self.preferred_output=output;self.camera_index=camera;self.auto_listen=auto;self.auto_bubbles=bubbles;self.panel_size=panel_size;
     }
     pub fn restore_preferences(&mut self,p:&crate::preferences::Settings){
-        self.preferred_input=p.mic.clone();self.preferred_output=p.speaker.clone();self.camera_index=p.camera;self.auto_listen=p.auto_listen;self.auto_bubbles=p.auto_bubbles;self.quality=p.video;
+        self.preferred_input=p.mic.clone();self.preferred_output=p.speaker.clone();self.camera_index=p.camera;self.auto_listen=p.auto_listen;self.auto_bubbles=p.auto_bubbles;self.quality=p.video;self.panel_size=p.camera_panel_size;
     }
     pub fn preferences(&self,p:&mut crate::preferences::Settings){
-        p.mic=self.preferred_input.clone();p.speaker=self.preferred_output.clone();p.camera=self.camera_index;p.auto_listen=self.auto_listen;p.auto_bubbles=self.auto_bubbles;p.video=self.quality;
+        p.mic=self.preferred_input.clone();p.speaker=self.preferred_output.clone();p.camera=self.camera_index;p.auto_listen=self.auto_listen;p.auto_bubbles=self.auto_bubbles;p.video=self.quality;p.camera_panel_size=self.panel_size;
     }
     pub fn benchmark_mode(&self)->String{if self.worker.is_none(){"no-media".into()}else{format!("{}-mic{}-cam{}-screen{}",if self.direct{"p2p"}else{"livekit"},self.state.mic as u8,self.state.camera as u8,self.state.screen as u8)}}
     fn finish_stop(&mut self){
@@ -561,9 +597,10 @@ impl MediaUi{
                     continue;
                 };
                 if (id=="local-screen"&&!self.state.screen)||(id=="local-camera"&&!self.state.camera){continue;}
+                if worker.focus.lock().is_ok_and(|p|!p.displayed(&id,frame.owner.as_deref(),frame.screen_target.is_some())){continue;}
                 let image=egui::ColorImage::from_rgb(frame.size,&frame.rgb);
                 if let Some((name,texture,target,owner))=self.textures.get_mut(&id){*name=frame.name;*target=frame.screen_target;*owner=frame.owner;texture.set(image,egui::TextureOptions::LINEAR);}
-                else if id=="local-screen"||id=="local-camera"||self.textures.iter().filter(|(k,(_,_,target,_))|!k.starts_with("local-")&&target.is_some()==frame.screen_target.is_some()).count()<4{
+                else{
                     self.textures.insert(id.clone(),(frame.name,ctx.load_texture(format!("video-{id}"),image,egui::TextureOptions::LINEAR),frame.screen_target,frame.owner));
                 }
             }
@@ -722,11 +759,11 @@ impl MediaUi{
         if !self.status.is_empty()&&(self.worker.is_some()||self.consent.is_some()){ui.small(&self.status);}
     }
     pub fn quality_settings(&mut self,ui:&mut egui::Ui){
-        quality_picker(ui,"receive-camera","Caméras reçues (agrandies)",&mut self.quality.receive_camera);
-        quality_picker(ui,"receive-screen","Écrans reçus (agrandis)",&mut self.quality.receive_screen);
+        quality_picker(ui,"receive-camera","Caméras reçues (maximum)",&mut self.quality.receive_camera);
+        quality_picker(ui,"receive-screen","Écrans reçus (maximum)",&mut self.quality.receive_screen);
         quality_picker(ui,"send-camera","Ma caméra (prochaine activation)",&mut self.quality.send_camera);
         quality_picker(ui,"send-screen","Mon partage (prochaine activation)",&mut self.quality.send_screen);
-        ui.small("La qualité reçue dépend aussi de la source et du réseau. Les vignettes restent en 360p. La 4K consomme davantage de ressources.");
+        ui.small("La qualité reçue dépend aussi de la source et du réseau. Les vignettes s’adaptent à la taille du panneau et les vidéos hors écran sont suspendues. La 4K consomme davantage de ressources.");
     }
     pub fn settings(&mut self,ui:&mut egui::Ui){
         self.quality_settings(ui);ui.separator();
@@ -755,58 +792,114 @@ impl MediaUi{
         }
     }
     pub fn sharing_screen(&self)->bool{self.state.screen&&!self.closing}
-    pub fn overlay_width(&self,rooms:&BTreeMap<String,space::Conversation>,available:f32)->Option<f32>{
-        let roster=self.active_room().and_then(|r|rooms.get(r));
-        let count=self.textures.len().max(roster.map_or(0,|r|r.users.len()));
-        if count==0{return None;}
-        Some((count.min(4) as f32*188.+16.).min((available-16.).max(80.)).min(768.))
+    fn call_tiles(&self,roster:Option<&space::Conversation>)->Vec<CallTile>{
+        let mut tiles=Vec::new();let mut claimed=BTreeSet::new();
+        if let Some(roster)=roster{
+            // Stable roster ordering prevents tiles jumping when the first frame
+            // arrives. Always reserve a camera slot even before its publication.
+            for user in roster.users.values(){
+                let own=user.id==roster.self_id;
+                let (mic,cam,sharing)=if own{(self.state.mic,self.state.camera,self.state.screen)}else{(user.microphone,user.camera,user.screen)};
+                let aliases=if user.uuid.is_empty()||user.uuid==user.id{vec![user.id.clone()]}else{vec![user.id.clone(),user.uuid.clone()]};
+                for screen in [false,true]{
+                    let id=if own{Some(if screen{"local-screen"}else{"local-camera"}.to_owned())}else{
+                        self.textures.iter().find(|(id,(_,_,target,owner))|!id.starts_with("local-")&&target.is_some()==screen&&owner.as_ref().is_some_and(|o|aliases.contains(o))).map(|(id,_)|id.clone())
+                    };
+                    if let Some(id)=&id{claimed.insert(id.clone());}
+                    if screen&&!sharing&&!id.as_ref().is_some_and(|id|self.textures.contains_key(id)){continue;}
+                    tiles.push(CallTile{id,aliases:aliases.clone(),screen,own,name:if own{"Moi".into()}else{user.name.clone()},mic,cam,availability:user.availability});
+                }
+            }
+        }
+        // A publication can arrive before the Space roster patch. Preserve its
+        // slot and show it rather than waiting forever for an identity match.
+        for (id,(name,_,target,owner)) in &self.textures{
+            if claimed.contains(id){continue;}
+            let own=id.starts_with("local-");let screen=target.is_some();
+            tiles.push(CallTile{id:Some(id.clone()),aliases:owner.iter().cloned().collect(),screen,own,name:name.clone(),mic:own&&self.state.mic,cam:if own{self.state.camera}else{!screen},availability:1});
+        }
+        if !tiles.iter().any(|t|t.own&&!t.screen)&&self.state.camera{tiles.push(CallTile::local(false,self.state));}
+        if !tiles.iter().any(|t|t.own&&t.screen)&&self.state.screen{tiles.push(CallTile::local(true,self.state));}
+        tiles
     }
-    pub fn video_strip(&mut self,ui:&mut egui::Ui,meetings:&crate::meeting::Meetings,rooms:&BTreeMap<String,space::Conversation>){
-        let room=self.active_room().map(str::to_owned);
-        let roster=room.as_deref().and_then(|r|rooms.get(r));
-        if self.textures.is_empty()&&roster.is_none(){return;}
-        let mut focus=None;let mut displayed=BTreeSet::new();let mut close_focus=false;
-        egui::ScrollArea::horizontal().id_salt("call-videos").max_height(155.).show(ui,|ui|{
-            ui.horizontal(|ui|{
-                for (id,(name,texture,target,owner)) in &self.textures{
-                    let local=id=="local-camera"||id=="local-screen";
-                    let user=roster.and_then(|r|if local{r.users.get(&r.self_id)}else{owner.as_ref().and_then(|o|r.users.get(o).or_else(||r.users.values().find(|u|&u.uuid==o&&!u.uuid.is_empty())))});
-                    if !local&&target.is_none()&&user.is_some_and(|u|!u.camera){close_focus|=self.focused_screen.as_ref()==Some(id);continue;}
-                    if let Some(user)=user{if target.is_none(){displayed.insert(user.id.clone());}}
-                    ui.vertical(|ui|{
-                        let size=texture.size_vec2();let factor=(180./size.x).min(106./size.y);
-                        let response=ui.add(egui::Image::new(texture).fit_to_exact_size(size*factor).sense(egui::Sense::click())).on_hover_text("Cliquer pour agrandir");
-                        if let (Some(room),Some(target))=(room.as_deref(),target.as_deref()){
-                            let target=if target.is_empty(){meetings.own(room).unwrap_or("")}else{target};
-                            if !target.is_empty(){meetings.paint_annotations(ui,response.rect,room,target);}
-                        }
-                        if response.clicked(){focus=Some(id.clone());}
-                        ui.horizontal(|ui|{
-                            ui.small(name.chars().take(24).collect::<String>());
-                            if local{media_badges(ui,self.state.mic,self.state.camera);}else if let Some(u)=user{media_badges(ui,u.microphone,u.camera);}
-                            if crate::icons::compact(ui,crate::icons::Icon::Expand,false,true,"Agrandir cette vidéo"){focus=Some(id.clone());}
-                        });
-                    });
-                }
-                if let Some(roster)=roster{
-                    for user in roster.users.values().filter(|u|!displayed.contains(&u.id)).take(24){
-                        let own=user.id==roster.self_id;
-                        let (mic,cam)=if own{(self.state.mic,self.state.camera)}else{(user.microphone,user.camera)};
-                        ui.vertical(|ui|{
-                            let (r,p)=ui.allocate_painter(egui::vec2(136.,106.),egui::Sense::hover());
-                            p.rect_filled(r.rect,8.,egui::Color32::from_rgb(39,51,64));
-                            let initial=user.name.chars().next().unwrap_or('?').to_uppercase().collect::<String>();
-                            p.circle_filled(r.rect.center()-egui::vec2(0.,8.),23.,crate::desktop::status_color(user.availability));
-                            p.text(r.rect.center()-egui::vec2(0.,8.),egui::Align2::CENTER_CENTER,initial,egui::FontId::proportional(24.),egui::Color32::from_rgb(20,29,39));
-                            p.text(r.rect.center()+egui::vec2(0.,28.),egui::Align2::CENTER_CENTER,if cam{"Vidéo en attente"}else{"Caméra coupée"},egui::FontId::proportional(11.),egui::Color32::LIGHT_GRAY);
-                            ui.horizontal(|ui|{ui.small(if own{"Moi".into()}else{user.name.chars().take(20).collect::<String>()});media_badges(ui,mic,cam);});
-                        });
-                    }
-                }
+    pub fn video_overlay(&mut self,ctx:&egui::Context,map:egui::Rect,meetings:&crate::meeting::Meetings,rooms:&BTreeMap<String,space::Conversation>){
+        let room=self.active_room().map(str::to_owned);let roster=room.as_deref().and_then(|r|rooms.get(r));
+        let tiles=self.call_tiles(roster);
+        if tiles.is_empty()||map.width()<50.||map.height()<60.{if let Some(w)=&self.worker{if let Ok(mut p)=w.focus.lock(){p.visible=None;}}return;}
+        let available=map.size()-egui::vec2(16.,16.);
+        let size=panel_dimensions(self.panel_size,tiles.len(),available);
+        egui::Area::new(egui::Id::new("native-call-overlay")).order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(map.right()-size.x-8.,map.top()+8.)).show(ctx,|ui|{
+            ui.set_max_width(size.x);
+            egui::Frame::new().fill(egui::Color32::from_rgba_unmultiplied(25,34,45,230)).corner_radius(8).inner_margin(6.).show(ui,|ui|{
+                ui.set_width((size.x-12.).max(1.));
+                self.video_grid(ui,meetings,room.as_deref(),roster,&tiles,(size.y-32.).max(24.));
+                // Bottom-left resize grip. The opposite corner remains anchored
+                // to the map, so horizontal and vertical dragging are independent.
+                let (rect,response)=ui.allocate_exact_size(egui::vec2(24.,14.),egui::Sense::click_and_drag());
+                let response=response.on_hover_cursor(egui::CursorIcon::ResizeNeSw).on_hover_text("Glisser pour redimensionner les caméras · double-clic pour réinitialiser");
+                let color=if response.hovered()||response.dragged(){egui::Color32::WHITE}else{egui::Color32::GRAY};
+                for n in [4.,8.,12.]{ui.painter().line_segment([egui::pos2(rect.left()+2.,rect.bottom()-n),egui::pos2(rect.left()+2.+n,rect.bottom())],egui::Stroke::new(1.5,color));}
+                if response.double_clicked(){self.panel_size=[0,0];ctx.request_repaint();}
+                else if response.dragged(){let delta=ui.input(|i|i.pointer.delta());let desired=egui::vec2(size.x-delta.x,size.y+delta.y);let resized=clamp_panel(desired,available);self.panel_size=[resized.x.round() as u32,resized.y.round() as u32];ctx.request_repaint();}
             });
         });
-        if close_focus{self.focused_screen=None;self.enlarged=false;}
+    }
+    fn video_grid(&mut self,ui:&mut egui::Ui,meetings:&crate::meeting::Meetings,room:Option<&str>,roster:Option<&space::Conversation>,tiles:&[CallTile],height:f32){
+        let width=(ui.available_width()-12.).max(32.); // reserve the vertical scrollbar
+        let spacing=ui.spacing().item_spacing.x;
+        let (columns,cell_width,cell_height)=grid_geometry(width,spacing,tiles.len());
+        let rows=tiles.len().div_ceil(columns);
+        let mut visibility=Visibility::default();let mut focus=None;
+        for tile in tiles{for alias in &tile.aliases{visibility.known.insert((alias.clone(),tile.screen));}}
+        egui::ScrollArea::vertical().id_salt("native-camera-grid").max_height(height).auto_shrink([false,false])
+            .show_rows(ui,cell_height,rows,|ui,range|{
+                for row in range{
+                    ui.horizontal(|ui|{
+                        for tile in &tiles[row*columns..((row+1)*columns).min(tiles.len())]{
+                            for alias in &tile.aliases{visibility.shown.insert((alias.clone(),tile.screen));}
+                            if let Some(id)=&tile.id{visibility.ids.insert(id.clone());}
+                            ui.allocate_ui_with_layout(egui::vec2(cell_width,cell_height),egui::Layout::top_down(egui::Align::Min),|ui|{
+                                ui.set_width(cell_width);let (rect,response)=ui.allocate_exact_size(egui::vec2(cell_width,(cell_height-26.).max(24.)),egui::Sense::click());
+                                ui.painter().rect_filled(rect,6.,egui::Color32::from_rgb(39,51,64));
+                                let texture=tile.id.as_ref().and_then(|id|self.textures.get(id));
+                                if let Some((_,texture,target,_))=texture{
+                                    let size=texture.size_vec2();let factor=(rect.width()/size.x).min(rect.height()/size.y);
+                                    let image_rect=egui::Rect::from_center_size(rect.center(),size*factor);
+                                    ui.painter().image(texture.id(),image_rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),egui::Color32::WHITE);
+                                    if let (Some(room),Some(target))=(room,target.as_deref()){
+                                        let target=if target.is_empty(){meetings.own(room).unwrap_or("")}else{target};
+                                        if !target.is_empty(){meetings.paint_annotations(ui,image_rect,room,target);}
+                                    }
+                                    if response.on_hover_text("Cliquer pour agrandir").clicked(){focus=tile.id.clone();}
+                                }else{
+                                    let initial=tile.name.chars().next().unwrap_or('?').to_uppercase().collect::<String>();
+                                    let radius=(rect.height()*0.22).clamp(8.,23.);
+                                    ui.painter().circle_filled(rect.center()-egui::vec2(0.,8.),radius,crate::desktop::status_color(tile.availability));
+                                    ui.painter().text(rect.center()-egui::vec2(0.,8.),egui::Align2::CENTER_CENTER,initial,egui::FontId::proportional(radius),egui::Color32::from_rgb(20,29,39));
+                                    let status=if tile.screen{"Partage en attente"}else if tile.cam{"Vidéo en attente"}else{"Caméra coupée"};
+                                    ui.painter().text(egui::pos2(rect.center().x,rect.bottom()-10.),egui::Align2::CENTER_CENTER,status,egui::FontId::proportional(11.),egui::Color32::LIGHT_GRAY);
+                                }
+                                ui.horizontal(|ui|{
+                                    let limit=((cell_width-44.)/7.).max(3.) as usize;
+                                    let name=if tile.screen{format!("Écran · {}",tile.name)}else{tile.name.clone()};
+                                    ui.small(name.chars().take(limit.min(28)).collect::<String>()).on_hover_text(name);
+                                    media_badges(ui,tile.mic,tile.cam);
+                                });
+                            });
+                        }
+                    });
+                }
+            });
         if let Some(id)=focus{self.focused_screen=Some(id);self.enlarged=false;}
+        // Free off-screen textures that have a roster-backed placeholder. An
+        // unmatched publication keeps its thumbnail so its slot cannot vanish.
+        self.textures.retain(|id,(_,_,target,owner)|{
+            if id.starts_with("local-")||self.focused_screen.as_ref()==Some(id){return true;}
+            let known=roster.is_some_and(|r|owner.as_deref().is_some_and(|o|r.users.contains_key(o)||r.users.values().any(|u|!u.uuid.is_empty()&&u.uuid==o)));
+            !known||visibility.wants(id,owner.as_deref(),target.is_some())
+        });
+        if let Some(w)=&self.worker{if let Ok(mut p)=w.focus.lock(){p.visible=Some(visibility);p.thumbnail=Some(thumbnail_quality(cell_width*ui.ctx().pixels_per_point()));p.selected=self.focused_screen.clone();p.exclusive=self.enlarged&&self.focused_screen.is_some();}}
     }
     pub fn screen_window(&mut self,ctx:&egui::Context,meetings:&mut crate::meeting::Meetings,session:&live::Session){
         let Some(id)=self.focused_screen.clone()else{return;};
@@ -834,6 +927,24 @@ impl MediaUi{
 
 }
 
+struct CallTile{id:Option<String>,aliases:Vec<String>,screen:bool,own:bool,name:String,mic:bool,cam:bool,availability:i32}
+impl CallTile{
+    fn local(screen:bool,state:State)->Self{Self{id:Some(if screen{"local-screen"}else{"local-camera"}.into()),aliases:vec![],screen,own:true,name:"Moi".into(),mic:state.mic,cam:state.camera,availability:1}}
+}
+fn clamp_panel(size:egui::Vec2,available:egui::Vec2)->egui::Vec2{
+    let max=available.max(egui::vec2(1.,1.));
+    egui::vec2(size.x.clamp(160_f32.min(max.x),max.x),size.y.clamp(106_f32.min(max.y),max.y))
+}
+fn panel_dimensions(saved:[u32;2],count:usize,available:egui::Vec2)->egui::Vec2{
+    let desired=if saved.contains(&0){egui::vec2(count.clamp(1,4) as f32*192.+24.,180.)}else{egui::vec2(saved[0] as f32,saved[1] as f32)};
+    clamp_panel(desired,available)
+}
+fn thumbnail_quality(width_px:f32)->Resolution{if width_px>640.{Resolution::P720}else{Resolution::P360}}
+fn grid_geometry(width:f32,spacing:f32,count:usize)->(usize,f32,f32){
+    let columns=(((width+spacing)/(176.+spacing)).floor() as usize).clamp(1,6).min(count.max(1));
+    let cell=((width-spacing*(columns-1) as f32)/columns as f32).max(24.);
+    (columns,cell,(cell*9./16.).max(24.)+26.)
+}
 fn quality_picker(ui:&mut egui::Ui,id:&str,label:&str,value:&mut Resolution){
     egui::ComboBox::from_id_salt(id).selected_text(format!("{label} · {}",value.label())).show_ui(ui,|ui|{
         for option in Resolution::ALL{ui.selectable_value(value,option,option.label());}
@@ -865,16 +976,40 @@ mod transition_tests{
     #[test]fn hidden_video_is_paused_without_affecting_focused_track(){
         let mut policy=VideoPolicy::default();policy.selected=Some("screen".into());policy.quality.receive_screen=Resolution::P2160;
         let focus=Arc::new(Mutex::new(policy.clone()));
-        assert_eq!(receive_request(&focus,"camera",false),Some(Resolution::P360));
+        assert_eq!(receive_request(&focus,"camera",None,false),Some(Resolution::P360));
         policy.exclusive=true;*focus.lock().unwrap()=policy.clone();
-        assert_eq!(receive_request(&focus,"camera",false),None);
-        assert_eq!(receive_request(&focus,"screen",true),Some(Resolution::P2160));
+        assert_eq!(receive_request(&focus,"camera",None,false),None);
+        assert_eq!(receive_request(&focus,"screen",None,true),Some(Resolution::P2160));
         assert!(!preview_visible(&focus,"local-camera"));
         policy.minimized=true;*focus.lock().unwrap()=policy.clone();
-        assert_eq!(receive_request(&focus,"screen",true),None);
+        assert_eq!(receive_request(&focus,"screen",None,true),None);
         policy.minimized=false;policy.exclusive=false;*focus.lock().unwrap()=policy;
-        assert_eq!(receive_request(&focus,"camera",false),Some(Resolution::P360));
-        assert_eq!(receive_request(&focus,"screen",true),Some(Resolution::P2160));
+        assert_eq!(receive_request(&focus,"camera",None,false),Some(Resolution::P360));
+        assert_eq!(receive_request(&focus,"screen",None,true),Some(Resolution::P2160));
+    }
+    #[test]fn fifth_and_later_cameras_have_stable_slots_before_any_frame(){
+        let mut ui=MediaUi::default();ui.ready=true;ui.active=Some("bubble".into());
+        let mut roster=space::Conversation{self_id:"u00".into(),..Default::default()};
+        for n in 0..15{let id=format!("u{n:02}");roster.users.insert(id.clone(),space::User{id,name:format!("User {n}"),uuid:format!("account-{n}"),camera:true,..Default::default()});}
+        roster.users.get_mut("u10").unwrap().screen=true;
+        let tiles=ui.call_tiles(Some(&roster));assert_eq!(tiles.len(),16);
+        assert_eq!(tiles.iter().filter(|t|!t.screen).count(),15);
+        let seventh=tiles.iter().find(|t|t.aliases.iter().any(|a|a=="u07")).unwrap();assert!(seventh.id.is_none());
+        let mut visible=Visibility::default();for t in &tiles{for a in &t.aliases{visible.known.insert((a.clone(),t.screen));}}
+        for a in &seventh.aliases{visible.shown.insert((a.clone(),false));}
+        assert!(visible.wants("p2p:u07:video",Some("u07"),false));assert!(visible.wants("livekit-new-track",Some("account-7"),false));
+        assert!(!visible.wants("livekit-hidden",Some("account-8"),false));
+        visible.shown.clear();visible.shown.insert(("account-8".into(),false));
+        assert!(visible.wants("livekit-hidden",Some("account-8"),false));assert!(visible.wants("new-unmatched",Some("unknown"),true));
+    }
+    #[test]fn resize_layout_keeps_all_rows_and_persists_size(){
+        let (cols,w,h)=grid_geometry(740.,8.,15);assert_eq!(cols,4);assert_eq!(15_usize.div_ceil(cols),4);assert!(w>160.&&h>100.);
+        let narrow=grid_geometry(200.,8.,15);assert_eq!(narrow.0,1);assert!(narrow.1>180.);
+        assert_eq!(panel_dimensions([900,600],15,egui::vec2(800.,500.)),egui::vec2(800.,500.));
+        let mut ui=MediaUi::default();ui.panel_size=[700,400];let mut settings=crate::preferences::Settings::default();ui.preferences(&mut settings);
+        ui.clear();assert_eq!(ui.panel_size,[700,400]);let mut restored=MediaUi::default();restored.restore_preferences(&settings);assert_eq!(restored.panel_size,[700,400]);
+        let mut policy=VideoPolicy::default();policy.thumbnail=Some(thumbnail_quality(950.));assert_eq!(policy.receive("thumb",false),Resolution::P720);
+        policy.quality.receive_camera=Resolution::P360;assert_eq!(policy.receive("thumb",false),Resolution::P360);
     }
     #[test]fn no_room_auto_activates_from_invitation(){
         let mut ui=MediaUi::default();

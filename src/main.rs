@@ -1752,16 +1752,7 @@ impl eframe::App for NativeApp {
             rect
         }).inner;
         if self.joined{
-            if let Some(width)=self.media.overlay_width(&self.social.rooms,map_rect.width()){
-                egui::Area::new(egui::Id::new("native-call-overlay")).order(egui::Order::Middle)
-                    .fixed_pos(egui::pos2(map_rect.right()-width-8.,map_rect.top()+8.)).show(ctx,|ui|{
-                    ui.set_max_width(width);
-                    egui::Frame::new().fill(Color32::from_rgba_unmultiplied(25,34,45,230)).corner_radius(8).inner_margin(6.).show(ui,|ui|{
-                        ui.set_width((width-12.).max(1.));
-                        self.media.video_strip(ui,&self.meetings,&self.social.rooms);
-                    });
-                });
-            }
+            self.media.video_overlay(ctx,map_rect,&self.meetings,&self.social.rooms);
             self.context_actions(ctx);
             self.announcement_window(ctx);
         }else if let Some(target)=self.teleport.clone(){

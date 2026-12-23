@@ -17,8 +17,8 @@ use serde_json::{Value,json};
 use std::{collections::BTreeMap,sync::atomic::Ordering,time::{Duration,Instant}};
 use tokio::sync::{mpsc,watch};
 use uuid::Uuid;
-const MAX_PEERS:usize=6;
-const MAX_SCREEN_PEERS:usize=4;
+pub(crate) const MAX_PEERS:usize=32;
+const MAX_SCREEN_PEERS:usize=MAX_PEERS;
 const MAX_CANDIDATES:usize=100;
 const MAX_TRANSCEIVERS:usize=48;
 type Key=(String,bool);
@@ -361,7 +361,6 @@ fn sync_remote_camera(key:&Key,peer:&mut Peer,videos:&mut BTreeMap<Key,VideoTask
     }
     if let Some(track)=incoming{
         if videos.get(key).is_some_and(|task|!task.is_finished()){return;}
-        if videos.keys().filter(|k|!k.1).count()>=4&&!videos.contains_key(key){return;}
         let meta=VideoMeta{name:peer.name.clone(),owner:Some(key.0.clone()),screen_target:None};
         videos.insert(key.clone(),VideoTask::start(track,frame_key(key),meta,frames.clone(),focus.clone(),ctx.clone(),false));
     }
@@ -491,7 +490,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                     request_missing_video(peer,key,&tx,&ctx);
                     if !key.1{sync_microphone(peer,&device,state.mic);}
                     sync_encoding(peer,if key.1{screen.as_ref()}else{camera.as_ref()},key.1);
-                    report(peer,media::receive_request(&focus,&frame_key(key),key.1));
+                    report(peer,media::receive_request(&focus,&frame_key(key),Some(key.0.as_str()),key.1));
                 }
             }
             command=commands.recv()=>{
@@ -503,7 +502,7 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                         if peers.get(&key).is_some_and(|p|p.connection==connection){continue;}
                         remove(&key,&mut peers,&mut videos,&frames,&tx,&ctx);
                         remove(&(user.clone(),true),&mut peers,&mut videos,&frames,&tx,&ctx);
-                        if peers.keys().filter(|k|!k.1).count()>=MAX_PEERS{continue;}
+                        if peers.keys().filter(|k|!k.1).count()>=MAX_PEERS{media::emit(&tx,&ctx,Update::Error("Limite de sécurité des connexions directes atteinte ; le serveur doit utiliser LiveKit pour les très grands groupes.".into()));continue;}
                         match peer(&device,&config,&key,connection.clone(),name.clone(),initiator,camera.as_ref().map(|c|&c.track),None,&callback){
                             Ok(mut p)=>{
                                 if initiator{if let Err(e)=offer(&mut p,&key,&tx,&ctx).await{media::emit(&tx,&ctx,Update::Error(e));continue;}}
@@ -579,7 +578,6 @@ pub(crate) async fn run(ice:space::IceServers,mut commands:mpsc::Receiver<Comman
                         if let Some(p)=peers.get_mut(&key).filter(|p|p.epoch==epoch){
                             if !key.1{sync_remote_camera(&key,p,&mut videos,&frames,&focus,&ctx);continue;}
                             p.remote_receiving=true;
-                            if videos.keys().filter(|k|k.1==key.1).count()>=4&&!videos.contains_key(&key){continue;}
                             // A new track on the same connection replaces the previous decoder.
                             if videos.contains_key(&key){remove_video(&key,&mut videos,&frames,&ctx);}
                             let name=if key.1{format!("{} · écran",p.name)}else{p.name.clone()};
